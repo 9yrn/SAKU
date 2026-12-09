@@ -1,0 +1,1683 @@
+pub mod db;
+pub mod ingest;
+pub mod llm;
+pub mod search;
+pub mod vault;
+pub mod vault_auth;
+
+use db::{
+    append_message, append_message_full, delete_agent_memory, delete_document_by_id,
+    delete_document_by_path, get_agent_growth, get_all_agent_growth, get_api_key_statuses,
+    get_bootstrap_state_with_vault, get_index_stats, get_json_or_default, get_messages,
+    get_setting, list_documents, list_watched_folders, normalize_avatar_id, now_unix, open_db,
+    record_agent_interaction, set_setting, teach_agent_memory, AgentGrowth, ApiKeyStatus,
+    BehaviorConfig, BootstrapState, ChatMessage, Citation, CollaborationTurn, ContextScope,
+    ConversationSummary, DocumentSummary, IndexStats, RoutingConfig, VaultActionRecord,
+};
+use ingest::{
+    extract_pdf_bytes, extract_pdf_text, spawn_folder_watcher, sync_folder, upsert_document,
+    MAX_INGEST_BYTES,
+};
+use llm::{
+    fetch_provider_models, load_persona_markdown, run_llm_completion, StreamEventPayload,
+};
+use notify::RecommendedWatcher;
+use rusqlite::params;
+use serde::Serialize;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+use tauri::menu::MenuBuilder;
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+use vault::{
+    classify_task_agent, create_structured_vault_file, delete_vault_file,
+    detect_local_markdown_vaults, extract_vault_save_blocks, html_to_clean_markdown,
+    import_code_repo_context, list_vault_tree, move_vault_file, parse_ics_to_markdown,
+    plan_friend_delegations, read_vault_file, rebuild_vault_index, run_dev_benchmarks,
+    sanitize_filename, scaffold_organized_vault, sync_growth_markdown, vault_bucket_rel,
+    write_vault_file, BenchmarkReport, DetectedAppSource, VaultTreeNode,
+};
+use vault_auth::{
+    compute_auth_status, disable_passcode, load_auth_config, lock_session, require_vault_unlocked,
+    setup_passcode, should_shield_ai_vault, unlock_with_passcode, update_auth_policy,
+    VaultAuthSession, VaultAuthStatus,
+};
+
+static DROP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub struct AppState {
+    pub db_path: PathBuf,
+    pub vault_path: PathBuf,
+    pub watcher: Mutex<Option<RecommendedWatcher>>,
+    pub vault_auth: Mutex<VaultAuthSession>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SyncResult {
+    pub indexed: usize,
+    pub skipped: usize,
+    pub stats: IndexStats,
+    pub documents: Vec<DocumentSummary>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VerifyProviderResult {
+    pub provider: String,
+    pub models: Vec<String>,
+    pub selected_model: String,
+    pub routing: RoutingConfig,
+    pub api_keys: Vec<ApiKeyStatus>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AutoRoutePreview {
+    pub avatar_id: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct QuickAccessStatus {
+    pub menu_bar_active: bool,
+    pub shortcut_active: bool,
+    pub shortcut_label: String,
+    pub note: String,
+}
+
+fn quick_shortcut() -> Shortcut {
+    Shortcut::new(Some(Modifiers::ALT), Code::Space)
+}
+
+fn do_toggle_quick_window(app: &AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("quick") {
+        if win.is_visible().unwrap_or(false) {
+            let _ = win.hide();
+        } else {
+            let _ = win.center();
+            let _ = win.show();
+            let _ = win.set_focus();
+        }
+        return Ok(());
+    }
+    Err("Quick SAKU window is not registered.".into())
+}
+
+fn do_open_main_window(app: &AppHandle) -> Result<(), String> {
+    if let Some(q) = app.get_webview_window("quick") {
+        let _ = q.hide();
+    }
+    if let Some(main) = app.get_webview_window("main") {
+        let _ = main.unminimize();
+        let _ = main.show();
+        let _ = main.set_focus();
+        return Ok(());
+    }
+    Err("Main window is not available.".into())
+}
+
+fn sync_quick_access(
+    app: &AppHandle,
+    menu_bar_enabled: bool,
+    shortcut_enabled: bool,
+) -> QuickAccessStatus {
+    if let Some(tray) = app.tray_by_id("saku-tray") {
+        let _ = tray.set_visible(menu_bar_enabled);
+    }
+    let sc = quick_shortcut();
+    let _ = app.global_shortcut().unregister(sc);
+    let mut shortcut_active = false;
+    let mut note = String::new();
+    if shortcut_enabled {
+        match app.global_shortcut().register(sc) {
+            Ok(_) => shortcut_active = true,
+            Err(err) => {
+                note = format!("Shortcut Option+Space unavailable ({err}); tray click still works.");
+            }
+        }
+    }
+    QuickAccessStatus {
+        menu_bar_active: menu_bar_enabled && app.tray_by_id("saku-tray").is_some(),
+        shortcut_active,
+        shortcut_label: "Option+Space".into(),
+        note,
+    }
+}
+
+#[tauri::command]
+fn toggle_quick_window(app: AppHandle) -> Result<(), String> {
+    do_toggle_quick_window(&app)
+}
+
+#[tauri::command]
+fn open_main_window(app: AppHandle) -> Result<(), String> {
+    do_open_main_window(&app)
+}
+
+#[tauri::command]
+fn configure_quick_access(
+    app: AppHandle,
+    menu_bar_enabled: bool,
+    shortcut_enabled: bool,
+) -> QuickAccessStatus {
+    sync_quick_access(&app, menu_bar_enabled, shortcut_enabled)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PersonaDoc {
+    pub avatar_id: String,
+    pub markdown: String,
+}
+
+fn reload_watcher(state: &AppState) {
+    let ollama_url = open_db(&state.db_path)
+        .ok()
+        .and_then(|c| get_json_or_default::<RoutingConfig>(&c, "routing").ok())
+        .map(|r| r.ollama_url);
+    let new_watcher = spawn_folder_watcher(state.db_path.clone(), ollama_url);
+    if let Ok(mut guard) = state.watcher.lock() {
+        *guard = new_watcher;
+    }
+}
+
+#[tauri::command]
+fn get_bootstrap(state: State<AppState>) -> Result<BootstrapState, String> {
+    let conn = open_db(&state.db_path)?;
+    let vault_str = state.vault_path.to_string_lossy().to_string();
+    get_bootstrap_state_with_vault(&conn, &vault_str)
+}
+
+#[tauri::command]
+async fn add_watched_folder(
+    state: State<'_, AppState>,
+    folder_path: String,
+) -> Result<SyncResult, String> {
+    let trimmed = folder_path.trim();
+    let folder = PathBuf::from(trimmed);
+    if !folder.is_dir() {
+        return Err(format!("Folder does not exist: {trimmed}"));
+    }
+    let canonical = folder
+        .canonicalize()
+        .map_err(|e| format!("resolve folder: {e}"))?;
+    let canonical_str = canonical.to_string_lossy().to_string();
+
+    let ollama_url = {
+        let conn = open_db(&state.db_path)?;
+        conn.execute(
+            "INSERT OR IGNORE INTO watched_folders(path, added_at) VALUES(?1, ?2)",
+            params![canonical_str, now_unix()],
+        )
+        .map_err(|e| format!("save watched folder: {e}"))?;
+        let routing: RoutingConfig = get_json_or_default(&conn, "routing")?;
+        routing.ollama_url
+    };
+
+    let (indexed, skipped) = sync_folder(&state.db_path, &canonical, Some(&ollama_url)).await?;
+    reload_watcher(&state);
+
+    let conn = open_db(&state.db_path)?;
+    Ok(SyncResult {
+        indexed,
+        skipped,
+        stats: get_index_stats(&conn)?,
+        documents: list_documents(&conn)?,
+    })
+}
+
+#[tauri::command]
+fn remove_watched_folder(
+    state: State<AppState>,
+    folder_path: String,
+) -> Result<SyncResult, String> {
+    let conn = open_db(&state.db_path)?;
+    conn.execute(
+        "DELETE FROM watched_folders WHERE path = ?1",
+        params![folder_path],
+    )
+    .map_err(|e| format!("delete watched folder: {e}"))?;
+
+    let prefix = format!("{}/", folder_path.trim_end_matches('/'));
+    let mut stmt = conn
+        .prepare("SELECT id, path_or_ref FROM documents WHERE source_kind = 'note'")
+        .map_err(|e| format!("query folder docs: {e}"))?;
+    let doc_ids: Vec<i64> = stmt
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+        .map_err(|e| format!("map folder docs: {e}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("collect folder docs: {e}"))?
+        .into_iter()
+        .filter(|(_, p)| p.starts_with(&prefix))
+        .map(|(id, _)| id)
+        .collect();
+    drop(stmt);
+
+    for id in doc_ids {
+        delete_document_by_id(&conn, id)?;
+    }
+
+    let stats = get_index_stats(&conn)?;
+    let documents = list_documents(&conn)?;
+    drop(conn);
+    reload_watcher(&state);
+
+    Ok(SyncResult {
+        indexed: 0,
+        skipped: 0,
+        stats,
+        documents,
+    })
+}
+
+#[tauri::command]
+async fn resync_sources(state: State<'_, AppState>) -> Result<SyncResult, String> {
+    let (folders, ollama_url) = {
+        let conn = open_db(&state.db_path)?;
+        let folders = list_watched_folders(&conn)?;
+        let routing: RoutingConfig = get_json_or_default(&conn, "routing")?;
+        (folders, routing.ollama_url)
+    };
+
+    let mut total_indexed = 0usize;
+    let mut total_skipped = 0usize;
+    for f in folders {
+        let p = Path::new(&f);
+        if p.is_dir() {
+            let (i, s) = sync_folder(&state.db_path, p, Some(&ollama_url)).await?;
+            total_indexed += i;
+            total_skipped += s;
+        }
+    }
+
+    let conn = open_db(&state.db_path)?;
+    Ok(SyncResult {
+        indexed: total_indexed,
+        skipped: total_skipped,
+        stats: get_index_stats(&conn)?,
+        documents: list_documents(&conn)?,
+    })
+}
+
+#[tauri::command]
+async fn ingest_dropbox_text(
+    state: State<'_, AppState>,
+    title: String,
+    text: String,
+) -> Result<SyncResult, String> {
+    let clean_text = text.trim();
+    if clean_text.is_empty() {
+        return Err("Drop Box text cannot be empty.".into());
+    }
+    let clean_title = if title.trim().is_empty() {
+        "Quick Drop Note".to_string()
+    } else {
+        title.trim().to_string()
+    };
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = DROP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let ref_id = format!("dropbox://note/{nanos}-{seq}");
+    let ollama_url = {
+        let conn = open_db(&state.db_path)?;
+        get_json_or_default::<RoutingConfig>(&conn, "routing")?.ollama_url
+    };
+
+    let indexed = upsert_document(
+        &state.db_path,
+        "dropbox",
+        &ref_id,
+        &clean_title,
+        clean_text,
+        Some(&ollama_url),
+    )
+    .await?;
+
+    let conn = open_db(&state.db_path)?;
+    Ok(SyncResult {
+        indexed: usize::from(indexed),
+        skipped: usize::from(!indexed),
+        stats: get_index_stats(&conn)?,
+        documents: list_documents(&conn)?,
+    })
+}
+
+#[tauri::command]
+async fn ingest_dropbox_file(
+    state: State<'_, AppState>,
+    file_path: String,
+) -> Result<SyncResult, String> {
+    let path = PathBuf::from(file_path.trim());
+    if !path.is_file() {
+        return Err(format!("File not found: {file_path}"));
+    }
+    let meta = std::fs::metadata(&path).map_err(|e| format!("stat file: {e}"))?;
+    if meta.len() as usize > MAX_INGEST_BYTES {
+        return Err("File exceeds 10 MB Milestone 1 limit.".into());
+    }
+
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let text = match ext.as_str() {
+        "pdf" => extract_pdf_text(&path)?,
+        "md" | "markdown" | "txt" | "json" | "csv" | "log" => {
+            std::fs::read_to_string(&path).map_err(|e| format!("read file: {e}"))?
+        }
+        other => {
+            return Err(format!(
+                "Unsupported file type '.{other}' in M1. Supported: .md, .txt, .pdf, .csv, .json"
+            ))
+        }
+    };
+
+    let title = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Dropped File")
+        .to_string();
+    let path_str = path.to_string_lossy().to_string();
+    let ollama_url = {
+        let conn = open_db(&state.db_path)?;
+        get_json_or_default::<RoutingConfig>(&conn, "routing")?.ollama_url
+    };
+
+    let indexed = upsert_document(
+        &state.db_path,
+        "dropbox",
+        &path_str,
+        &title,
+        &text,
+        Some(&ollama_url),
+    )
+    .await?;
+
+    let conn = open_db(&state.db_path)?;
+    Ok(SyncResult {
+        indexed: usize::from(indexed),
+        skipped: usize::from(!indexed),
+        stats: get_index_stats(&conn)?,
+        documents: list_documents(&conn)?,
+    })
+}
+
+#[tauri::command]
+fn delete_document(state: State<AppState>, doc_id: i64) -> Result<SyncResult, String> {
+    let conn = open_db(&state.db_path)?;
+    delete_document_by_id(&conn, doc_id)?;
+    Ok(SyncResult {
+        indexed: 0,
+        skipped: 0,
+        stats: get_index_stats(&conn)?,
+        documents: list_documents(&conn)?,
+    })
+}
+
+#[tauri::command]
+fn update_blocklist(state: State<AppState>, patterns: Vec<String>) -> Result<Vec<String>, String> {
+    let conn = open_db(&state.db_path)?;
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("begin blocklist tx: {e}"))?;
+    tx.execute("DELETE FROM blocklist", [])
+        .map_err(|e| format!("clear blocklist: {e}"))?;
+    let now = now_unix();
+    for pat in patterns {
+        let trimmed = pat.trim();
+        if !trimmed.is_empty() {
+            tx.execute(
+                "INSERT OR IGNORE INTO blocklist(pattern, added_at) VALUES(?1, ?2)",
+                params![trimmed, now],
+            )
+            .map_err(|e| format!("insert blocklist: {e}"))?;
+        }
+    }
+    tx.commit().map_err(|e| format!("commit blocklist: {e}"))?;
+    db::get_blocklist(&conn)
+}
+
+#[tauri::command]
+fn save_settings(
+    state: State<AppState>,
+    behavior: Option<BehaviorConfig>,
+    routing: Option<RoutingConfig>,
+    ui_prefs: Option<serde_json::Value>,
+) -> Result<(), String> {
+    let conn = open_db(&state.db_path)?;
+    if let Some(b) = behavior {
+        let json = serde_json::to_string(&b).map_err(|e| format!("encode behavior: {e}"))?;
+        set_setting(&conn, "behavior", &json)?;
+    }
+    if let Some(r) = routing {
+        let json = serde_json::to_string(&r).map_err(|e| format!("encode routing: {e}"))?;
+        set_setting(&conn, "routing", &json)?;
+    }
+    if let Some(u) = ui_prefs {
+        let json = serde_json::to_string(&u).map_err(|e| format!("encode ui_prefs: {e}"))?;
+        set_setting(&conn, "ui_prefs", &json)?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn save_api_key(
+    state: State<AppState>,
+    provider: String,
+    api_key: String,
+) -> Result<Vec<ApiKeyStatus>, String> {
+    let clean_provider = provider.trim().to_ascii_lowercase();
+    if !matches!(clean_provider.as_str(), "openai" | "anthropic" | "gemini") {
+        return Err(format!("Unknown provider: {provider}"));
+    }
+    let conn = open_db(&state.db_path)?;
+    set_setting(&conn, &format!("api_key:{clean_provider}"), api_key.trim())?;
+    get_api_key_statuses(&conn)
+}
+
+#[tauri::command]
+async fn verify_provider(
+    state: State<'_, AppState>,
+    provider: String,
+    api_key: Option<String>,
+    base_url: Option<String>,
+) -> Result<VerifyProviderResult, String> {
+    let clean_provider = provider.trim().to_ascii_lowercase();
+    if !matches!(
+        clean_provider.as_str(),
+        "ollama" | "openai" | "anthropic" | "gemini"
+    ) {
+        return Err(format!("Unknown provider: {provider}"));
+    }
+
+    let (mut routing, stored_key) = {
+        let conn = open_db(&state.db_path)?;
+        let routing: RoutingConfig = get_json_or_default(&conn, "routing")?;
+        let stored_key = if clean_provider == "ollama" {
+            None
+        } else {
+            get_setting(&conn, &format!("api_key:{clean_provider}"))?
+        };
+        (routing, stored_key)
+    };
+
+    if let Some(url) = base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if clean_provider == "ollama" {
+            routing.ollama_url = url.to_string();
+        } else if clean_provider == "openai" {
+            routing.openai_base_url = url.to_string();
+        }
+    }
+
+    let supplied_key = api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let effective_key = supplied_key.clone().or(stored_key);
+
+    let models = fetch_provider_models(
+        &clean_provider,
+        effective_key.as_deref(),
+        &routing.ollama_url,
+        &routing.openai_base_url,
+    )
+    .await?;
+
+    let conn = open_db(&state.db_path)?;
+    if clean_provider != "ollama" {
+        if let Some(k) = supplied_key {
+            set_setting(&conn, &format!("api_key:{clean_provider}"), &k)?;
+        }
+    }
+
+    if !routing.enabled_providers.contains(&clean_provider) {
+        routing.enabled_providers.push(clean_provider.clone());
+    }
+    routing
+        .provider_models
+        .insert(clean_provider.clone(), models.clone());
+
+    let existing_sel = routing
+        .selected_models
+        .get(&clean_provider)
+        .cloned()
+        .unwrap_or_default();
+    let selected_model = if !existing_sel.is_empty() && models.contains(&existing_sel) {
+        existing_sel
+    } else {
+        models[0].clone()
+    };
+    routing
+        .selected_models
+        .insert(clean_provider.clone(), selected_model.clone());
+
+    if routing.enabled_providers.len() == 1 || routing.default_provider == clean_provider {
+        routing.default_provider = clean_provider.clone();
+        routing.default_model = selected_model.clone();
+    }
+
+    let routing_json =
+        serde_json::to_string(&routing).map_err(|e| format!("encode routing: {e}"))?;
+    set_setting(&conn, "routing", &routing_json)?;
+
+    Ok(VerifyProviderResult {
+        provider: clean_provider,
+        models,
+        selected_model,
+        routing,
+        api_keys: get_api_key_statuses(&conn)?,
+    })
+}
+
+#[tauri::command]
+fn disable_provider(
+    state: State<AppState>,
+    provider: String,
+    clear_key: bool,
+) -> Result<BootstrapState, String> {
+    let clean_provider = provider.trim().to_ascii_lowercase();
+    let conn = open_db(&state.db_path)?;
+    let mut routing: RoutingConfig = get_json_or_default(&conn, "routing")?;
+    routing.enabled_providers.retain(|p| p != &clean_provider);
+    routing.provider_models.remove(&clean_provider);
+    routing.selected_models.remove(&clean_provider);
+    if clear_key && clean_provider != "ollama" {
+        set_setting(&conn, &format!("api_key:{clean_provider}"), "")?;
+    }
+    if routing.default_provider == clean_provider {
+        if let Some(next_p) = routing.enabled_providers.first().cloned() {
+            routing.default_provider = next_p.clone();
+            routing.default_model = routing.resolve_active_model(&next_p, None);
+        }
+    }
+    let routing_json =
+        serde_json::to_string(&routing).map_err(|e| format!("encode routing: {e}"))?;
+    set_setting(&conn, "routing", &routing_json)?;
+    let vault_str = state.vault_path.to_string_lossy().to_string();
+    get_bootstrap_state_with_vault(&conn, &vault_str)
+}
+
+#[tauri::command]
+async fn ingest_dropbox_bytes(
+    state: State<'_, AppState>,
+    title: String,
+    ext: String,
+    bytes: Vec<u8>,
+) -> Result<SyncResult, String> {
+    if bytes.len() > MAX_INGEST_BYTES {
+        return Err("File exceeds 10 MB Milestone 1 limit.".into());
+    }
+    let clean_ext = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    let text = match clean_ext.as_str() {
+        "pdf" => extract_pdf_bytes(&bytes)?,
+        "md" | "markdown" | "txt" | "json" | "csv" | "log" => {
+            String::from_utf8(bytes).map_err(|_| "File is not valid UTF-8 text.".to_string())?
+        }
+        other => {
+            return Err(format!(
+                "Unsupported file type '.{other}'. Supported: .md, .txt, .pdf, .csv, .json"
+            ))
+        }
+    };
+    let clean_title = if title.trim().is_empty() {
+        "Dropped File".to_string()
+    } else {
+        title.trim().to_string()
+    };
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = DROP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let ref_id = format!("dropbox://file/{nanos}-{seq}/{}", clean_title);
+    let ollama_url = {
+        let conn = open_db(&state.db_path)?;
+        get_json_or_default::<RoutingConfig>(&conn, "routing")?.ollama_url
+    };
+    let indexed = upsert_document(
+        &state.db_path,
+        "dropbox",
+        &ref_id,
+        &clean_title,
+        &text,
+        Some(&ollama_url),
+    )
+    .await?;
+    let conn = open_db(&state.db_path)?;
+    Ok(SyncResult {
+        indexed: usize::from(indexed),
+        skipped: usize::from(!indexed),
+        stats: get_index_stats(&conn)?,
+        documents: list_documents(&conn)?,
+    })
+}
+
+#[tauri::command]
+fn get_conversation_messages(
+    state: State<AppState>,
+    conversation_id: String,
+) -> Result<Vec<ChatMessage>, String> {
+    let conn = open_db(&state.db_path)?;
+    get_messages(&conn, &conversation_id)
+}
+
+#[tauri::command]
+fn delete_conversation(
+    state: State<AppState>,
+    conversation_id: String,
+) -> Result<Vec<ConversationSummary>, String> {
+    let conn = open_db(&state.db_path)?;
+    conn.execute(
+        "DELETE FROM conversations WHERE id = ?1",
+        params![conversation_id],
+    )
+    .map_err(|e| format!("delete conversation: {e}"))?;
+    db::list_conversations(&conn)
+}
+
+#[tauri::command]
+async fn global_search(
+    state: State<'_, AppState>,
+    query: String,
+    recency_bias: Option<u8>,
+) -> Result<Vec<Citation>, String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ollama_url = {
+        let conn = open_db(&state.db_path)?;
+        get_json_or_default::<RoutingConfig>(&conn, "routing")?.ollama_url
+    };
+    let (qvec, backend) = search::embed_text(trimmed, Some(&ollama_url)).await;
+    let conn = open_db(&state.db_path)?;
+    let shield_vault = {
+        let mut session = state
+            .vault_auth
+            .lock()
+            .map_err(|_| "vault auth lock poisoned".to_string())?;
+        should_shield_ai_vault(&conn, &mut session, now_unix())
+    };
+    let mut results = search::hybrid_search(
+        &conn,
+        trimmed,
+        &qvec,
+        &backend,
+        recency_bias.unwrap_or(50),
+        10,
+    )?;
+    if shield_vault {
+        let vault_prefix = state.vault_path.to_string_lossy().to_string();
+        results.retain(|c| !c.path_or_ref.starts_with(&vault_prefix));
+    }
+    Ok(results)
+}
+
+#[tauri::command]
+fn auto_classify_prompt(prompt: String) -> AutoRoutePreview {
+    let (avatar_id, reason) = classify_task_agent(&prompt);
+    AutoRoutePreview { avatar_id, reason }
+}
+
+#[tauri::command]
+fn get_persona_profiles() -> Vec<PersonaDoc> {
+    ["saku", "ren", "nori", "mika", "kumo"]
+        .into_iter()
+        .map(|id| PersonaDoc {
+            avatar_id: id.to_string(),
+            markdown: load_persona_markdown(id),
+        })
+        .collect()
+}
+
+#[tauri::command]
+fn teach_friend_memory(
+    state: State<AppState>,
+    avatar_id: String,
+    note: String,
+) -> Result<Vec<AgentGrowth>, String> {
+    let conn = open_db(&state.db_path)?;
+    let updated = teach_agent_memory(&conn, &avatar_id, &note)?;
+    let _ = sync_growth_markdown(&state.vault_path, &updated);
+    get_all_agent_growth(&conn)
+}
+
+#[tauri::command]
+fn delete_friend_memory(
+    state: State<AppState>,
+    avatar_id: String,
+    memory_id: String,
+) -> Result<Vec<AgentGrowth>, String> {
+    let conn = open_db(&state.db_path)?;
+    let updated = delete_agent_memory(&conn, &avatar_id, &memory_id)?;
+    let _ = sync_growth_markdown(&state.vault_path, &updated);
+    get_all_agent_growth(&conn)
+}
+
+#[tauri::command]
+fn detect_everyday_sources() -> Vec<DetectedAppSource> {
+    detect_local_markdown_vaults()
+}
+
+#[tauri::command]
+async fn connect_web_url(state: State<'_, AppState>, url: String) -> Result<SyncResult, String> {
+    let clean_url = url.trim();
+    if !clean_url.starts_with("http://") && !clean_url.starts_with("https://") {
+        return Err("Enter a valid http:// or https:// URL.".into());
+    }
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .timeout(std::time::Duration::from_secs(10))
+        .user_agent("SAKU-Local-Clipper/0.1")
+        .build()
+        .map_err(|e| format!("HTTP client error: {e}"))?;
+    let resp = client
+        .get(clean_url)
+        .send()
+        .await
+        .map_err(|e| format!("Could not fetch URL: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Webpage returned HTTP {}", resp.status()));
+    }
+    let html = resp
+        .text()
+        .await
+        .map_err(|e| format!("Read webpage error: {e}"))?;
+    let (title, md) = html_to_clean_markdown(clean_url, &html);
+    let slug = sanitize_filename(&title);
+    let file_path = state
+        .vault_path
+        .join(vault_bucket_rel("apps/web-clips"))
+        .join(format!("{slug}.md"));
+    std::fs::create_dir_all(file_path.parent().unwrap())
+        .map_err(|e| format!("create web-clips dir: {e}"))?;
+    std::fs::write(&file_path, &md).map_err(|e| format!("save web clip: {e}"))?;
+    let _ = rebuild_vault_index(&state.vault_path);
+
+    let ollama_url = {
+        let conn = open_db(&state.db_path)?;
+        get_json_or_default::<RoutingConfig>(&conn, "routing")?.ollama_url
+    };
+    let path_str = file_path.to_string_lossy().to_string();
+    let indexed = upsert_document(
+        &state.db_path,
+        "note",
+        &path_str,
+        &title,
+        &md,
+        Some(&ollama_url),
+    )
+    .await?;
+    let conn = open_db(&state.db_path)?;
+    Ok(SyncResult {
+        indexed: usize::from(indexed),
+        skipped: usize::from(!indexed),
+        stats: get_index_stats(&conn)?,
+        documents: list_documents(&conn)?,
+    })
+}
+
+#[tauri::command]
+async fn import_app_context_file(
+    state: State<'_, AppState>,
+    app_kind: String,
+    file_path: String,
+) -> Result<SyncResult, String> {
+    let src = PathBuf::from(file_path.trim());
+    if !src.is_file() {
+        return Err(format!("File not found: {file_path}"));
+    }
+    let meta = std::fs::metadata(&src).map_err(|e| format!("stat file: {e}"))?;
+    if meta.len() as usize > MAX_INGEST_BYTES {
+        return Err("File exceeds 10 MB limit.".into());
+    }
+    let ext = src
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let raw_name = src
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("app-import")
+        .to_string();
+
+    let (sub_dir, clean_md) = match ext.as_str() {
+        "ics" => {
+            let text = std::fs::read_to_string(&src).map_err(|e| format!("read ics: {e}"))?;
+            (vault_bucket_rel("apps/calendar"), parse_ics_to_markdown(&text))
+        }
+        "html" | "htm" => {
+            let html = std::fs::read_to_string(&src).map_err(|e| format!("read html: {e}"))?;
+            let (_, md) = html_to_clean_markdown(&file_path, &html);
+            (vault_bucket_rel("apps/web-clips"), md)
+        }
+        "pdf" => (vault_bucket_rel("apps/chat-exports"), extract_pdf_text(&src)?),
+        _ => {
+            let text = std::fs::read_to_string(&src).map_err(|e| format!("read file: {e}"))?;
+            let bucket = match app_kind.trim().to_ascii_lowercase().as_str() {
+                "calendar" => vault_bucket_rel("apps/calendar"),
+                "web" => vault_bucket_rel("apps/web-clips"),
+                _ => vault_bucket_rel("apps/chat-exports"),
+            };
+            (bucket, format!("# {raw_name}\nSource App: {app_kind}\n\n{text}\n"))
+        }
+    };
+
+    let dest = state
+        .vault_path
+        .join(sub_dir)
+        .join(format!("{}.md", sanitize_filename(&raw_name)));
+    std::fs::create_dir_all(dest.parent().unwrap())
+        .map_err(|e| format!("create app dir: {e}"))?;
+    std::fs::write(&dest, &clean_md).map_err(|e| format!("write app import: {e}"))?;
+    let _ = rebuild_vault_index(&state.vault_path);
+
+    let ollama_url = {
+        let conn = open_db(&state.db_path)?;
+        get_json_or_default::<RoutingConfig>(&conn, "routing")?.ollama_url
+    };
+    let dest_str = dest.to_string_lossy().to_string();
+    let indexed = upsert_document(
+        &state.db_path,
+        "note",
+        &dest_str,
+        &raw_name,
+        &clean_md,
+        Some(&ollama_url),
+    )
+    .await?;
+    let conn = open_db(&state.db_path)?;
+    Ok(SyncResult {
+        indexed: usize::from(indexed),
+        skipped: usize::from(!indexed),
+        stats: get_index_stats(&conn)?,
+        documents: list_documents(&conn)?,
+    })
+}
+
+#[tauri::command]
+async fn connect_code_project(
+    state: State<'_, AppState>,
+    folder_path: String,
+) -> Result<SyncResult, String> {
+    let repo_dir = PathBuf::from(folder_path.trim());
+    let (repo_name, out_path) = import_code_repo_context(&repo_dir, &state.vault_path)?;
+    let md = std::fs::read_to_string(&out_path).map_err(|e| format!("read project md: {e}"))?;
+    let ollama_url = {
+        let conn = open_db(&state.db_path)?;
+        get_json_or_default::<RoutingConfig>(&conn, "routing")?.ollama_url
+    };
+    let out_str = out_path.to_string_lossy().to_string();
+    let indexed = upsert_document(
+        &state.db_path,
+        "note",
+        &out_str,
+        &format!("Project: {repo_name}"),
+        &md,
+        Some(&ollama_url),
+    )
+    .await?;
+    let conn = open_db(&state.db_path)?;
+    Ok(SyncResult {
+        indexed: usize::from(indexed),
+        skipped: usize::from(!indexed),
+        stats: get_index_stats(&conn)?,
+        documents: list_documents(&conn)?,
+    })
+}
+
+#[tauri::command]
+async fn capture_daily_note(
+    state: State<'_, AppState>,
+    title: String,
+    text: String,
+    bucket: Option<String>,
+) -> Result<SyncResult, String> {
+    let clean_text = text.trim();
+    if clean_text.is_empty() {
+        return Err("Note text cannot be empty.".into());
+    }
+    let clean_title = if title.trim().is_empty() {
+        "Quick Note".to_string()
+    } else {
+        title.trim().to_string()
+    };
+    let folder = vault_bucket_rel(bucket.as_deref().unwrap_or("inbox"));
+    let seq = DROP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dest = state
+        .vault_path
+        .join(folder)
+        .join(format!("{}-{seq}.md", sanitize_filename(&clean_title)));
+    std::fs::create_dir_all(dest.parent().unwrap())
+        .map_err(|e| format!("create vault bucket: {e}"))?;
+    let md = format!("# {clean_title}\n\n{clean_text}\n");
+    std::fs::write(&dest, &md).map_err(|e| format!("write vault note: {e}"))?;
+    let _ = rebuild_vault_index(&state.vault_path);
+
+    let ollama_url = {
+        let conn = open_db(&state.db_path)?;
+        get_json_or_default::<RoutingConfig>(&conn, "routing")?.ollama_url
+    };
+    let dest_str = dest.to_string_lossy().to_string();
+    let indexed = upsert_document(
+        &state.db_path,
+        "note",
+        &dest_str,
+        &clean_title,
+        &md,
+        Some(&ollama_url),
+    )
+    .await?;
+    let conn = open_db(&state.db_path)?;
+    Ok(SyncResult {
+        indexed: usize::from(indexed),
+        skipped: usize::from(!indexed),
+        stats: get_index_stats(&conn)?,
+        documents: list_documents(&conn)?,
+    })
+}
+
+fn ensure_vault_gate(state: &State<'_, AppState>) -> Result<(), String> {
+    let conn = open_db(&state.db_path)?;
+    let mut session = state
+        .vault_auth
+        .lock()
+        .map_err(|_| "vault auth lock poisoned".to_string())?;
+    require_vault_unlocked(&conn, &mut session, now_unix())
+}
+
+#[tauri::command]
+fn vault_auth_status(state: State<AppState>) -> Result<VaultAuthStatus, String> {
+    let conn = open_db(&state.db_path)?;
+    let cfg = load_auth_config(&conn)?;
+    let mut session = state
+        .vault_auth
+        .lock()
+        .map_err(|_| "vault auth lock poisoned".to_string())?;
+    Ok(compute_auth_status(cfg.as_ref(), &mut session, now_unix()))
+}
+
+#[tauri::command]
+fn vault_auth_setup(
+    state: State<AppState>,
+    passcode: String,
+    auto_lock_minutes: u32,
+    shield_ai_when_locked: bool,
+) -> Result<VaultAuthStatus, String> {
+    let conn = open_db(&state.db_path)?;
+    let mut session = state
+        .vault_auth
+        .lock()
+        .map_err(|_| "vault auth lock poisoned".to_string())?;
+    setup_passcode(
+        &conn,
+        &mut session,
+        &passcode,
+        auto_lock_minutes,
+        shield_ai_when_locked,
+        now_unix(),
+    )
+}
+
+#[tauri::command]
+fn vault_auth_unlock(state: State<AppState>, passcode: String) -> Result<VaultAuthStatus, String> {
+    let conn = open_db(&state.db_path)?;
+    let mut session = state
+        .vault_auth
+        .lock()
+        .map_err(|_| "vault auth lock poisoned".to_string())?;
+    unlock_with_passcode(&conn, &mut session, &passcode, now_unix())
+}
+
+#[tauri::command]
+fn vault_auth_lock(state: State<AppState>) -> Result<VaultAuthStatus, String> {
+    let conn = open_db(&state.db_path)?;
+    let cfg = load_auth_config(&conn)?;
+    let mut session = state
+        .vault_auth
+        .lock()
+        .map_err(|_| "vault auth lock poisoned".to_string())?;
+    lock_session(&mut session);
+    Ok(compute_auth_status(cfg.as_ref(), &mut session, now_unix()))
+}
+
+#[tauri::command]
+fn vault_auth_update_policy(
+    state: State<AppState>,
+    auto_lock_minutes: u32,
+    shield_ai_when_locked: bool,
+) -> Result<VaultAuthStatus, String> {
+    let conn = open_db(&state.db_path)?;
+    let mut session = state
+        .vault_auth
+        .lock()
+        .map_err(|_| "vault auth lock poisoned".to_string())?;
+    update_auth_policy(
+        &conn,
+        &mut session,
+        auto_lock_minutes,
+        shield_ai_when_locked,
+        now_unix(),
+    )
+}
+
+#[tauri::command]
+fn vault_auth_disable(
+    state: State<AppState>,
+    current_passcode: String,
+) -> Result<VaultAuthStatus, String> {
+    let conn = open_db(&state.db_path)?;
+    let mut session = state
+        .vault_auth
+        .lock()
+        .map_err(|_| "vault auth lock poisoned".to_string())?;
+    disable_passcode(&conn, &mut session, &current_passcode, now_unix())
+}
+
+#[tauri::command]
+fn vault_list_tree(state: State<AppState>) -> Result<Vec<VaultTreeNode>, String> {
+    ensure_vault_gate(&state)?;
+    list_vault_tree(&state.vault_path)
+}
+
+#[tauri::command]
+fn vault_read_file(state: State<AppState>, rel_path: String) -> Result<String, String> {
+    ensure_vault_gate(&state)?;
+    read_vault_file(&state.vault_path, &rel_path)
+}
+
+#[tauri::command]
+async fn vault_write_file(
+    state: State<'_, AppState>,
+    rel_path: String,
+    content: String,
+) -> Result<Vec<VaultTreeNode>, String> {
+    ensure_vault_gate(&state)?;
+    let abs = write_vault_file(&state.vault_path, &rel_path, &content)?;
+    let ollama_url = {
+        let conn = open_db(&state.db_path)?;
+        get_json_or_default::<RoutingConfig>(&conn, "routing")?.ollama_url
+    };
+    let title = abs
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Vault Note")
+        .to_string();
+    let abs_str = abs.to_string_lossy().to_string();
+    let _ = upsert_document(
+        &state.db_path,
+        "note",
+        &abs_str,
+        &title,
+        &content,
+        Some(&ollama_url),
+    )
+    .await;
+    list_vault_tree(&state.vault_path)
+}
+
+#[tauri::command]
+async fn vault_create_file(
+    state: State<'_, AppState>,
+    folder_rel: String,
+    title: String,
+    body: String,
+) -> Result<(String, Vec<VaultTreeNode>), String> {
+    ensure_vault_gate(&state)?;
+    let (rel_path, abs, full_md) =
+        create_structured_vault_file(&state.vault_path, &folder_rel, &title, &body)?;
+    let ollama_url = {
+        let conn = open_db(&state.db_path)?;
+        get_json_or_default::<RoutingConfig>(&conn, "routing")?.ollama_url
+    };
+    let abs_str = abs.to_string_lossy().to_string();
+    let _ = upsert_document(
+        &state.db_path,
+        "note",
+        &abs_str,
+        &title,
+        &full_md,
+        Some(&ollama_url),
+    )
+    .await;
+    let tree = list_vault_tree(&state.vault_path)?;
+    Ok((rel_path, tree))
+}
+
+#[tauri::command]
+async fn vault_move_file(
+    state: State<'_, AppState>,
+    from_rel: String,
+    to_folder_rel: String,
+    new_name: Option<String>,
+) -> Result<(String, Vec<VaultTreeNode>), String> {
+    ensure_vault_gate(&state)?;
+    let old_abs = vault::resolve_vault_rel_path(&state.vault_path, &from_rel)?;
+    let old_str = old_abs.to_string_lossy().to_string();
+    let (new_rel, new_abs) =
+        move_vault_file(&state.vault_path, &from_rel, &to_folder_rel, new_name.as_deref())?;
+    let content = std::fs::read_to_string(&new_abs).unwrap_or_default();
+    let ollama_url = {
+        let conn = open_db(&state.db_path)?;
+        let _ = delete_document_by_path(&conn, &old_str);
+        get_json_or_default::<RoutingConfig>(&conn, "routing")?.ollama_url
+    };
+    let title = new_abs
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Vault Note")
+        .to_string();
+    let new_str = new_abs.to_string_lossy().to_string();
+    let _ = upsert_document(
+        &state.db_path,
+        "note",
+        &new_str,
+        &title,
+        &content,
+        Some(&ollama_url),
+    )
+    .await;
+    let tree = list_vault_tree(&state.vault_path)?;
+    Ok((new_rel, tree))
+}
+
+#[tauri::command]
+fn vault_delete_file(
+    state: State<AppState>,
+    rel_path: String,
+) -> Result<Vec<VaultTreeNode>, String> {
+    ensure_vault_gate(&state)?;
+    let abs = delete_vault_file(&state.vault_path, &rel_path)?;
+    let conn = open_db(&state.db_path)?;
+    let _ = delete_document_by_path(&conn, &abs.to_string_lossy());
+    list_vault_tree(&state.vault_path)
+}
+
+#[tauri::command]
+fn vault_rebuild_index(state: State<AppState>) -> Result<Vec<VaultTreeNode>, String> {
+    ensure_vault_gate(&state)?;
+    rebuild_vault_index(&state.vault_path)?;
+    list_vault_tree(&state.vault_path)
+}
+
+#[tauri::command]
+fn run_benchmarks() -> Result<BenchmarkReport, String> {
+    run_dev_benchmarks()
+}
+
+#[tauri::command]
+async fn send_chat_message(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    conversation_id: String,
+    prompt: String,
+    behavior: BehaviorConfig,
+    provider_override: Option<String>,
+    model_override: Option<String>,
+    context_scope: Option<ContextScope>,
+    auto_route: Option<bool>,
+    autonomous_handoffs: Option<bool>,
+    allow_vault_writes: Option<bool>,
+) -> Result<ChatMessage, String> {
+    let clean_prompt = prompt.trim();
+    if clean_prompt.is_empty() {
+        return Err("Message cannot be empty.".into());
+    }
+
+    let mut effective_behavior = behavior.clone();
+    let (routed_avatar, route_reason) = if auto_route == Some(true) {
+        let (picked, reason) = classify_task_agent(clean_prompt);
+        effective_behavior.avatar_id = picked.clone();
+        match picked.as_str() {
+            "ren" => {
+                effective_behavior.mode = "think".into();
+                effective_behavior.directness = 35;
+                effective_behavior.rigor = 35;
+            }
+            "nori" => {
+                effective_behavior.mode = "deep".into();
+                effective_behavior.directness = 30;
+                effective_behavior.rigor = 95;
+            }
+            "mika" => {
+                effective_behavior.mode = "brief".into();
+                effective_behavior.directness = 85;
+                effective_behavior.proactivity = 90;
+            }
+            "kumo" => {
+                effective_behavior.mode = "ghost".into();
+                effective_behavior.directness = 98;
+                effective_behavior.proactivity = 10;
+            }
+            _ => {
+                effective_behavior.mode = "think".into();
+                effective_behavior.directness = 48;
+                effective_behavior.proactivity = 65;
+            }
+        }
+        (picked, Some(reason))
+    } else {
+        let norm = normalize_avatar_id(&behavior.avatar_id).to_string();
+        effective_behavior.avatar_id = norm.clone();
+        (norm, None)
+    };
+
+    let (routing, effective_provider, api_key, growth) = {
+        let conn = open_db(&state.db_path)?;
+        let routing: RoutingConfig = get_json_or_default(&conn, "routing")?;
+        let eff_provider = provider_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(routing.default_provider.as_str())
+            .to_string();
+        let key = get_setting(&conn, &format!("api_key:{eff_provider}"))?;
+        let growth = get_agent_growth(&conn, &routed_avatar)?;
+        append_message(
+            &conn,
+            &conversation_id,
+            "user",
+            clean_prompt,
+            &[],
+            &effective_behavior.mode,
+        )?;
+        (routing, eff_provider, key, growth)
+    };
+
+    if auto_route == Some(true) {
+        let _ = app.emit(
+            "saku://chat-stream",
+            StreamEventPayload {
+                conversation_id: conversation_id.clone(),
+                state: "assigned".into(),
+                agent_id: Some(routed_avatar.clone()),
+                route_reason: route_reason.clone(),
+                ..Default::default()
+            },
+        );
+    }
+
+    let _ = app.emit(
+        "saku://chat-stream",
+        StreamEventPayload {
+            conversation_id: conversation_id.clone(),
+            state: "retrieving".into(),
+            ..Default::default()
+        },
+    );
+
+    let (qvec, qbackend) = search::embed_text(clean_prompt, Some(&routing.ollama_url)).await;
+    let (citations, history) = {
+        let conn = open_db(&state.db_path)?;
+        let shield_vault = {
+            let mut session = state
+                .vault_auth
+                .lock()
+                .map_err(|_| "vault auth lock poisoned".to_string())?;
+            should_shield_ai_vault(&conn, &mut session, now_unix())
+        };
+        let mut citations = search::hybrid_search_scoped(
+            &conn,
+            clean_prompt,
+            &qvec,
+            &qbackend,
+            effective_behavior.recency_bias,
+            8,
+            context_scope.as_ref(),
+        )?;
+        if shield_vault {
+            let vault_prefix = state.vault_path.to_string_lossy().to_string();
+            citations.retain(|c| !c.path_or_ref.starts_with(&vault_prefix));
+        }
+        let all_msgs = get_messages(&conn, &conversation_id)?;
+        let start = all_msgs.len().saturating_sub(14);
+        (citations, all_msgs[start..].to_vec())
+    };
+
+    let _ = app.emit(
+        "saku://chat-stream",
+        StreamEventPayload {
+            conversation_id: conversation_id.clone(),
+            state: "retrieving".into(),
+            citations: Some(citations.clone()),
+            ..Default::default()
+        },
+    );
+
+    let shared_notes = context_scope
+        .as_ref()
+        .map(|s| s.shared_notes.as_slice())
+        .unwrap_or(&[]);
+
+    // Plan multi-friend autonomous handoffs (explicit @mentions or smart multi-skill delegation, max 2 hops)
+    let handoff_plan = plan_friend_delegations(
+        &routed_avatar,
+        clean_prompt,
+        autonomous_handoffs.unwrap_or(false),
+    );
+    let mut collab_turns: Vec<CollaborationTurn> = Vec::new();
+    for (delegate_id, subtask) in handoff_plan {
+        let delegate_growth = {
+            let conn = open_db(&state.db_path)?;
+            get_agent_growth(&conn, &delegate_id)?
+        };
+        let mut delegate_behavior = effective_behavior.clone();
+        delegate_behavior.avatar_id = delegate_id.clone();
+        delegate_behavior.mode = "brief".into();
+        delegate_behavior.directness = 72;
+        delegate_behavior.max_tokens_override = Some(420);
+        let delegate_history = vec![ChatMessage {
+            id: 0,
+            conversation_id: conversation_id.clone(),
+            role: "user".into(),
+            content: subtask.clone(),
+            citations: vec![],
+            created_at: now_unix(),
+            agent_id: None,
+            route_reason: None,
+            collab_turns: vec![],
+            vault_actions: vec![],
+        }];
+        if let Ok(delegate_reply) = run_llm_completion(
+            &app,
+            &conversation_id,
+            &routing,
+            &delegate_behavior,
+            api_key.as_deref(),
+            &delegate_history,
+            &citations,
+            Some(&effective_provider),
+            model_override.as_deref(),
+            shared_notes,
+            Some(&delegate_growth),
+            false,
+            &[],
+            false,
+        )
+        .await
+        {
+            if let Ok(conn) = open_db(&state.db_path) {
+                if let Ok(g) = record_agent_interaction(&conn, &delegate_id, &subtask) {
+                    let _ = sync_growth_markdown(&state.vault_path, &g);
+                }
+            }
+            let turn = CollaborationTurn {
+                from_avatar: routed_avatar.clone(),
+                to_avatar: delegate_id,
+                request: subtask,
+                response: delegate_reply.trim().to_string(),
+            };
+            let _ = app.emit(
+                "saku://chat-stream",
+                StreamEventPayload {
+                    conversation_id: conversation_id.clone(),
+                    state: "collab".into(),
+                    collab_turn: Some(turn.clone()),
+                    ..Default::default()
+                },
+            );
+            collab_turns.push(turn);
+        }
+    }
+
+    let allow_writes = allow_vault_writes.unwrap_or(false);
+    match run_llm_completion(
+        &app,
+        &conversation_id,
+        &routing,
+        &effective_behavior,
+        api_key.as_deref(),
+        &history,
+        &citations,
+        Some(&effective_provider),
+        model_override.as_deref(),
+        shared_notes,
+        Some(&growth),
+        allow_writes,
+        &collab_turns,
+        true,
+    )
+    .await
+    {
+        Ok(raw_reply_text) => {
+            let (reply_text, pending_saves) = if allow_writes {
+                extract_vault_save_blocks(&raw_reply_text)
+            } else {
+                (raw_reply_text, Vec::new())
+            };
+
+            let mut vault_actions: Vec<VaultActionRecord> = Vec::new();
+            for (bucket, title, body) in pending_saves {
+                let seq = DROP_SEQ.fetch_add(1, Ordering::Relaxed);
+                let org_bucket = vault_bucket_rel(&bucket).to_string();
+                let dest = state
+                    .vault_path
+                    .join(&org_bucket)
+                    .join(format!("{}-{seq}.md", sanitize_filename(&title)));
+                if std::fs::create_dir_all(dest.parent().unwrap()).is_ok() {
+                    let md = format!("# {title}\n\n{body}\n");
+                    if std::fs::write(&dest, &md).is_ok() {
+                        let _ = rebuild_vault_index(&state.vault_path);
+                        let dest_str = dest.to_string_lossy().to_string();
+                        let _ = upsert_document(
+                            &state.db_path,
+                            "note",
+                            &dest_str,
+                            &title,
+                            &md,
+                            Some(&routing.ollama_url),
+                        )
+                        .await;
+                        let rec = VaultActionRecord {
+                            title,
+                            bucket: org_bucket,
+                            path: dest_str,
+                        };
+                        let _ = app.emit(
+                            "saku://chat-stream",
+                            StreamEventPayload {
+                                conversation_id: conversation_id.clone(),
+                                state: "vault_action".into(),
+                                vault_action: Some(rec.clone()),
+                                ..Default::default()
+                            },
+                        );
+                        vault_actions.push(rec);
+                    }
+                }
+            }
+
+            let conn = open_db(&state.db_path)?;
+            let updated_growth = record_agent_interaction(&conn, &routed_avatar, clean_prompt)?;
+            let _ = sync_growth_markdown(&state.vault_path, &updated_growth);
+            let saved = append_message_full(
+                &conn,
+                &conversation_id,
+                "assistant",
+                &reply_text,
+                &citations,
+                &effective_behavior.mode,
+                Some(&routed_avatar),
+                route_reason.as_deref(),
+                &collab_turns,
+                &vault_actions,
+            )?;
+            let _ = app.emit(
+                "saku://chat-stream",
+                StreamEventPayload {
+                    conversation_id,
+                    state: "done".into(),
+                    citations: Some(citations),
+                    ..Default::default()
+                },
+            );
+            Ok(saved)
+        }
+        Err(err) => {
+            let _ = app.emit(
+                "saku://chat-stream",
+                StreamEventPayload {
+                    conversation_id,
+                    state: "error".into(),
+                    error: Some(err.clone()),
+                    ..Default::default()
+                },
+            );
+            Err(err)
+        }
+    }
+}
+
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, shortcut, event| {
+                    if event.state() == ShortcutState::Pressed && shortcut == &quick_shortcut() {
+                        let _ = do_toggle_quick_window(app);
+                    }
+                })
+                .build(),
+        )
+        .on_window_event(|window, event| {
+            if window.label() == "quick" {
+                if let WindowEvent::Focused(false) = event {
+                    let _ = window.hide();
+                }
+            }
+        })
+        .setup(|app| {
+            let data_dir = app
+                .path()
+                .app_data_dir()
+                .map_err(|e| format!("resolve app_data_dir: {e}"))?;
+            let vault_path = scaffold_organized_vault(&data_dir)
+                .map_err(|e| format!("scaffold context vault: {e}"))?;
+            let db_path = data_dir.join("saku.db");
+            let conn = open_db(&db_path).map_err(|e| format!("init db: {e}"))?;
+            let vault_str = vault_path.to_string_lossy().to_string();
+            let _ = conn.execute(
+                "INSERT OR IGNORE INTO watched_folders(path, added_at) VALUES(?1, ?2)",
+                params![vault_str, now_unix()],
+            );
+            if let Ok(all_growth) = get_all_agent_growth(&conn) {
+                for g in all_growth {
+                    let _ = sync_growth_markdown(&vault_path, &g);
+                }
+            }
+            let ollama_url = get_json_or_default::<RoutingConfig>(&conn, "routing")
+                .map(|r| r.ollama_url)
+                .ok();
+            let ui_prefs_val = get_json_or_default::<serde_json::Value>(&conn, "ui_prefs")
+                .unwrap_or_else(|_| serde_json::json!({}));
+            let menu_bar_enabled = ui_prefs_val
+                .get("menu_bar_enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let quick_shortcut_enabled = ui_prefs_val
+                .get("quick_shortcut_enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            drop(conn);
+
+            let watcher = spawn_folder_watcher(db_path.clone(), ollama_url);
+            app.manage(AppState {
+                db_path,
+                vault_path,
+                watcher: Mutex::new(watcher),
+                vault_auth: Mutex::new(VaultAuthSession::default()),
+            });
+
+            if let Ok(tray_menu) = MenuBuilder::new(app)
+                .text("quick", "Quick SAKU (Option+Space)")
+                .text("open", "Open Full SAKU")
+                .separator()
+                .text("quit", "Quit SAKU")
+                .build()
+            {
+                let mut builder = TrayIconBuilder::with_id("saku-tray")
+                    .menu(&tray_menu)
+                    .tooltip("SAKU — Quick Access")
+                    .on_menu_event(|app, event| match event.id.as_ref() {
+                        "quick" => {
+                            let _ = do_toggle_quick_window(app);
+                        }
+                        "open" => {
+                            let _ = do_open_main_window(app);
+                        }
+                        "quit" => app.exit(0),
+                        _ => {}
+                    })
+                    .on_tray_icon_event(|tray, event| {
+                        if let TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        } = event
+                        {
+                            let _ = do_toggle_quick_window(tray.app_handle());
+                        }
+                    });
+                if let Some(icon) = app.default_window_icon().cloned() {
+                    builder = builder.icon(icon);
+                }
+                let _ = builder.build(app);
+            }
+            let _ = sync_quick_access(app.handle(), menu_bar_enabled, quick_shortcut_enabled);
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_bootstrap,
+            add_watched_folder,
+            remove_watched_folder,
+            resync_sources,
+            ingest_dropbox_text,
+            ingest_dropbox_file,
+            ingest_dropbox_bytes,
+            delete_document,
+            update_blocklist,
+            save_settings,
+            save_api_key,
+            verify_provider,
+            disable_provider,
+            get_conversation_messages,
+            delete_conversation,
+            global_search,
+            send_chat_message,
+            auto_classify_prompt,
+            get_persona_profiles,
+            teach_friend_memory,
+            delete_friend_memory,
+            detect_everyday_sources,
+            connect_web_url,
+            import_app_context_file,
+            connect_code_project,
+            capture_daily_note,
+            run_benchmarks,
+            toggle_quick_window,
+            open_main_window,
+            configure_quick_access,
+            vault_auth_status,
+            vault_auth_setup,
+            vault_auth_unlock,
+            vault_auth_lock,
+            vault_auth_update_policy,
+            vault_auth_disable,
+            vault_list_tree,
+            vault_read_file,
+            vault_write_file,
+            vault_create_file,
+            vault_move_file,
+            vault_delete_file,
+            vault_rebuild_index,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running SAKU");
+}

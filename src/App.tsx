@@ -1,0 +1,1279 @@
+import React, { useEffect, useRef, useState } from "react";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { open } from "@tauri-apps/plugin-dialog";
+import { MotionConfig } from "motion/react";
+import {
+  FolderKanban,
+  Home,
+  Lock,
+  MessageSquare,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Search,
+  Settings,
+} from "lucide-react";
+import { api } from "./bridge";
+import {
+  FRIENDS_CATALOG,
+  applyFriendToBehavior,
+  getFriendProfile,
+  normalizeAvatarId,
+} from "./avatars/friends";
+import { CharacterAvatar } from "./components/CharacterAvatar";
+import { HomeBentoView } from "./components/HomeBentoView";
+import { OnboardingModal } from "./components/OnboardingModal";
+import { SettingsView, type SettingsTab } from "./components/SettingsView";
+import { SourcesView } from "./components/SourcesView";
+import { VaultExplorerView } from "./components/VaultExplorerView";
+import { WorkspaceView, type AgentPaneState } from "./components/WorkspaceView";
+import { applyThemeCssVars, resolveTheme } from "./themes/presets";
+import {
+  DEFAULT_AVATAR_CUSTOMIZATIONS,
+  DEFAULT_UI_PREFS,
+  type AgentGrowth,
+  type ApiKeyStatus,
+  type AppView,
+  type AvatarId,
+  type BehaviorConfig,
+  type ChatMessage,
+  type Citation,
+  type ContextScope,
+  type ConversationSummary,
+  type DetectedAppSource,
+  type DocumentSummary,
+  type IndexStats,
+  type PersonaDoc,
+  type ProviderId,
+  type RoutingConfig,
+  type SharedNote,
+  type StreamEventPayload,
+  type UiPrefs,
+} from "./types";
+
+const DEFAULT_BEHAVIOR: BehaviorConfig = {
+  mode: "think",
+  directness: 45,
+  proactivity: 55,
+  recency_bias: 55,
+  rigor: 60,
+  model_tier: "reasoning",
+  temperature_override: null,
+  max_tokens_override: null,
+  reasoning_effort: "medium",
+  avatar_id: "saku",
+  personality_prompt: "",
+};
+
+const DEFAULT_ROUTING: RoutingConfig = {
+  default_provider: "ollama",
+  default_model: "llama3.2:latest",
+  ollama_url: "http://127.0.0.1:11434",
+  openai_base_url: "https://api.openai.com/v1",
+  fast_model: "llama3.2:latest",
+  reasoning_model: "llama3.2:latest",
+  heavy_model: "llama3.2:latest",
+  enabled_providers: [],
+  provider_models: {},
+  selected_models: {},
+};
+
+function createPane(
+  avatarId: AvatarId,
+  baseBehavior: BehaviorConfig,
+  routing: RoutingConfig,
+  isAuto = false,
+  autonomousHandoffs = true,
+): AgentPaneState {
+  const provider = routing.default_provider;
+  const model =
+    routing.selected_models[provider] ||
+    routing.provider_models[provider]?.[0] ||
+    routing.default_model ||
+    "";
+  return {
+    paneId: isAuto ? "auto" : crypto.randomUUID(),
+    conversationId: isAuto ? "auto-conv" : crypto.randomUUID(),
+    avatarId,
+    providerOverride: provider,
+    modelOverride: model,
+    behavior: applyFriendToBehavior(baseBehavior, avatarId),
+    messages: [],
+    streamingText: "",
+    streamingCitations: [],
+    streamingCollabTurns: [],
+    assignedAgentId: null,
+    assignedReason: null,
+    avatarState: "idle",
+    sending: false,
+    errorMsg: null,
+    isAuto,
+    autonomousHandoffs,
+  };
+}
+
+export const App: React.FC = () => {
+  const [view, setView] = useState<AppView>("home");
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>("ai");
+  const [bootLoaded, setBootLoaded] = useState(false);
+  const [showOnboarding, setShowOnboarding] = useState(false);
+
+  const [conversations, setConversations] = useState<ConversationSummary[]>([]);
+  const [syncing, setSyncing] = useState(false);
+
+  const [stats, setStats] = useState<IndexStats>({
+    doc_count: 0,
+    chunk_count: 0,
+    watched_folders: [],
+    embedding_backend: "local-hash",
+  });
+  const [documents, setDocuments] = useState<DocumentSummary[]>([]);
+  const [blocklist, setBlocklist] = useState<string[]>([]);
+  const [behavior, setBehavior] = useState<BehaviorConfig>(DEFAULT_BEHAVIOR);
+  const [routing, setRouting] = useState<RoutingConfig>(DEFAULT_ROUTING);
+  const [apiKeys, setApiKeys] = useState<ApiKeyStatus[]>([]);
+  const [uiPrefs, setUiPrefs] = useState<UiPrefs>(DEFAULT_UI_PREFS);
+  const [agentGrowth, setAgentGrowth] = useState<AgentGrowth[]>([]);
+  const [personaDocs, setPersonaDocs] = useState<PersonaDoc[]>([]);
+  const [detectedSources, setDetectedSources] = useState<DetectedAppSource[]>([]);
+  const [vaultPath, setVaultPath] = useState("");
+
+  const [panes, setPanes] = useState<AgentPaneState[]>(() => [
+    createPane("saku", DEFAULT_BEHAVIOR, DEFAULT_ROUTING),
+  ]);
+  const [autoPane, setAutoPane] = useState<AgentPaneState>(() =>
+    createPane("saku", DEFAULT_BEHAVIOR, DEFAULT_ROUTING, true),
+  );
+  const [activeTabId, setActiveTabId] = useState<string>(() => "first");
+
+  const [selectedDocIds, setSelectedDocIds] = useState<number[]>([]);
+  const [selectedFolders, setSelectedFolders] = useState<string[]>([]);
+  const [sharedNotes, setSharedNotes] = useState<SharedNote[]>([]);
+
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchResults, setSearchResults] = useState<Citation[]>([]);
+
+  const panesRef = useRef(panes);
+  panesRef.current = panes;
+  const autoPaneRef = useRef(autoPane);
+  autoPaneRef.current = autoPane;
+  const routingRef = useRef(routing);
+  routingRef.current = routing;
+
+  const syncPaneRouting = (
+    list: AgentPaneState[],
+    next: RoutingConfig,
+    switchedProvider?: ProviderId,
+    switchedModel?: string,
+  ): AgentPaneState[] =>
+    list.map((p, idx) => {
+      let providerOverride = p.providerOverride;
+      let modelOverride = p.modelOverride;
+
+      if (switchedProvider && switchedModel) {
+        const singlePane = list.length === 1 && idx === 0;
+        const sameProvider = providerOverride === switchedProvider;
+        const invalidProvider =
+          !providerOverride ||
+          (next.enabled_providers.length > 0 &&
+            !next.enabled_providers.includes(providerOverride));
+        if (singlePane || sameProvider || invalidProvider) {
+          providerOverride = switchedProvider;
+          modelOverride = switchedModel;
+        }
+      }
+
+      const effProv = (providerOverride || next.default_provider) as ProviderId;
+      const validModels = next.provider_models[effProv] ?? [];
+      const providerEnabled =
+        next.enabled_providers.length === 0 || next.enabled_providers.includes(effProv);
+
+      if (!providerEnabled && next.enabled_providers.length > 0) {
+        const fallbackProv = next.default_provider;
+        const fallbackList = next.provider_models[fallbackProv] ?? [];
+        return {
+          ...p,
+          providerOverride: fallbackProv,
+          modelOverride:
+            next.selected_models[fallbackProv] || fallbackList[0] || next.default_model,
+        };
+      }
+
+      if (validModels.length > 0 && (!modelOverride || !validModels.includes(modelOverride))) {
+        return {
+          ...p,
+          providerOverride: effProv,
+          modelOverride: next.selected_models[effProv] || validModels[0],
+        };
+      }
+
+      return { ...p, providerOverride, modelOverride };
+    });
+
+  const applyRoutingUpdate = (
+    next: RoutingConfig,
+    switchedProvider?: ProviderId,
+    switchedModel?: string,
+  ) => {
+    routingRef.current = next;
+    setRouting(next);
+    const updatedPanes = syncPaneRouting(
+      panesRef.current,
+      next,
+      switchedProvider,
+      switchedModel,
+    );
+    panesRef.current = updatedPanes;
+    setPanes(updatedPanes);
+
+    const updatedAuto = syncPaneRouting(
+      [autoPaneRef.current],
+      next,
+      switchedProvider,
+      switchedModel,
+    )[0];
+    autoPaneRef.current = updatedAuto;
+    setAutoPane(updatedAuto);
+  };
+
+  useEffect(() => {
+    api
+      .getBootstrap()
+      .then((boot) => {
+        const rawPrefs = (boot.ui_prefs ?? {}) as Partial<UiPrefs> & {
+          avatar_customizations?: Record<string, UiPrefs["avatar_customizations"]["saku"]>;
+        };
+        const rawCustom = (rawPrefs.avatar_customizations ?? {}) as Record<
+          string,
+          UiPrefs["avatar_customizations"]["saku"]
+        >;
+        const migratedRen = rawCustom.ren ?? rawCustom.leo;
+        const mergedPrefs: UiPrefs = {
+          ...DEFAULT_UI_PREFS,
+          ...rawPrefs,
+          default_avatar: normalizeAvatarId(rawPrefs.default_avatar),
+          workspace_layout: rawPrefs.workspace_layout ?? "tabs",
+          avatar_customizations: {
+            ...DEFAULT_AVATAR_CUSTOMIZATIONS,
+            ...rawCustom,
+            ...(migratedRen ? { ren: { ...migratedRen, characterId: "ren" } } : {}),
+          },
+        };
+        const mergedRouting: RoutingConfig = {
+          ...DEFAULT_ROUTING,
+          ...boot.routing,
+          enabled_providers: boot.routing.enabled_providers ?? [],
+          provider_models: boot.routing.provider_models ?? {},
+          selected_models: boot.routing.selected_models ?? {},
+        };
+        const initialPane = createPane(
+          mergedPrefs.default_avatar,
+          boot.behavior,
+          mergedRouting,
+          false,
+          mergedPrefs.autonomous_handoffs,
+        );
+        const initialAuto = createPane(
+          mergedPrefs.default_avatar,
+          boot.behavior,
+          mergedRouting,
+          true,
+          mergedPrefs.autonomous_handoffs,
+        );
+
+        setConversations(boot.conversations);
+        setStats(boot.stats);
+        setDocuments(boot.documents);
+        setBlocklist(boot.blocklist);
+        setBehavior(boot.behavior);
+        routingRef.current = mergedRouting;
+        setRouting(mergedRouting);
+        setApiKeys(boot.api_keys);
+        setUiPrefs(mergedPrefs);
+        setAgentGrowth(boot.agent_growth ?? []);
+        setVaultPath(boot.vault_path ?? "");
+        panesRef.current = [initialPane];
+        setPanes([initialPane]);
+        autoPaneRef.current = initialAuto;
+        setAutoPane(initialAuto);
+        setActiveTabId(initialPane.paneId);
+        setShowOnboarding(!mergedPrefs.onboarding_completed);
+        setBootLoaded(true);
+
+        api.getPersonaProfiles().then(setPersonaDocs).catch(() => {});
+        api.detectEverydaySources().then(setDetectedSources).catch(() => {});
+      })
+      .catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        setPanes((prev) =>
+          prev.map((p, idx) => (idx === 0 ? { ...p, avatarState: "error", errorMsg: msg } : p)),
+        );
+        setBootLoaded(true);
+      });
+  }, []);
+
+  useEffect(() => {
+    const theme = resolveTheme(uiPrefs.active_theme, uiPrefs.custom_themes);
+    applyThemeCssVars(
+      theme,
+      uiPrefs.density,
+      uiPrefs.mode_reactive_accent,
+      behavior.mode,
+      uiPrefs.font_preset,
+    );
+    document.documentElement.dataset.reducedMotion = uiPrefs.reduced_motion ? "true" : "false";
+  }, [uiPrefs, behavior.mode]);
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    const applyStreamEvent = (pane: AgentPaneState, ev: StreamEventPayload): AgentPaneState => {
+      if (pane.conversationId !== ev.conversation_id) return pane;
+      if (ev.state === "assigned" && ev.agent_id) {
+        return {
+          ...pane,
+          assignedAgentId: normalizeAvatarId(ev.agent_id),
+          assignedReason: ev.route_reason ?? pane.assignedReason ?? null,
+        };
+      }
+      if (ev.state === "collab" && ev.collab_turn) {
+        return {
+          ...pane,
+          streamingCollabTurns: [...pane.streamingCollabTurns, ev.collab_turn],
+        };
+      }
+      if (ev.state === "retrieving") {
+        return {
+          ...pane,
+          avatarState: "retrieving" as const,
+          streamingCitations: ev.citations ?? pane.streamingCitations,
+        };
+      }
+      if (ev.state === "generating") {
+        return { ...pane, avatarState: "generating" as const };
+      }
+      if (ev.state === "delta" && ev.delta) {
+        return { ...pane, streamingText: pane.streamingText + ev.delta };
+      }
+      if (ev.state === "done") {
+        return { ...pane, avatarState: "idle" as const };
+      }
+      if (ev.state === "error") {
+        return {
+          ...pane,
+          avatarState: "error" as const,
+          errorMsg: ev.error ?? pane.errorMsg,
+        };
+      }
+      return pane;
+    };
+
+    api
+      .onChatStream((ev) => {
+        if (disposed) return;
+        setPanes((prev) => prev.map((pane) => applyStreamEvent(pane, ev)));
+        setAutoPane((prev) => applyStreamEvent(prev, ev));
+      })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+          return;
+        }
+        unlisten = fn;
+      })
+      .catch(() => {
+        // Ignored outside Tauri webview
+      });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    getCurrentWebview()
+      .onDragDropEvent(async (event) => {
+        if (disposed) return;
+        if (event.payload.type === "enter" || event.payload.type === "over") {
+          setPanes((prev) => prev.map((p) => ({ ...p, avatarState: "drop_active" })));
+        } else if (event.payload.type === "leave") {
+          setPanes((prev) =>
+            prev.map((p) => (p.avatarState === "drop_active" ? { ...p, avatarState: "idle" } : p)),
+          );
+        } else if (event.payload.type === "drop") {
+          setPanes((prev) => prev.map((p) => ({ ...p, avatarState: "idle" })));
+          for (const path of event.payload.paths) {
+            try {
+              const res = await api.ingestDropboxFile(path);
+              setStats(res.stats);
+              setDocuments(res.documents);
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              setPanes((prev) =>
+                prev.map((p, idx) => (idx === 0 ? { ...p, avatarState: "error", errorMsg: msg } : p)),
+              );
+            }
+          }
+        }
+      })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+          return;
+        }
+        unlisten = fn;
+      })
+      .catch(() => {
+        // Ignored outside Tauri webview
+      });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setSearchOpen((v) => !v);
+      } else if (e.key === "Escape") {
+        setSearchOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  useEffect(() => {
+    if (!searchOpen) return;
+    const trimmed = searchQuery.trim();
+    if (!trimmed) {
+      setSearchResults([]);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      api
+        .globalSearch(trimmed, behavior.recency_bias)
+        .then(setSearchResults)
+        .catch(() => setSearchResults([]));
+    }, 160);
+    return () => window.clearTimeout(timer);
+  }, [searchQuery, searchOpen, behavior.recency_bias]);
+
+  const saveUiPrefs = async (next: UiPrefs) => {
+    setUiPrefs(next);
+    await api.saveSettings({ uiPrefs: next });
+    try {
+      await api.configureQuickAccess(next.menu_bar_enabled, next.quick_shortcut_enabled);
+    } catch {
+      // Ignored in tests or non-desktop webview
+    }
+  };
+
+  const handleVerifyProvider = async (
+    provider: ProviderId,
+    apiKey?: string,
+    baseUrl?: string,
+  ) => {
+    const res =
+      baseUrl !== undefined
+        ? await api.verifyProvider(provider, apiKey, baseUrl)
+        : await api.verifyProvider(provider, apiKey);
+    setApiKeys(res.api_keys);
+    applyRoutingUpdate(res.routing);
+    return res;
+  };
+
+  const handleDisableProvider = async (provider: ProviderId, clearKey: boolean) => {
+    const boot = await api.disableProvider(provider, clearKey);
+    const nextRouting: RoutingConfig = {
+      ...DEFAULT_ROUTING,
+      ...boot.routing,
+      enabled_providers: boot.routing.enabled_providers ?? [],
+      provider_models: boot.routing.provider_models ?? {},
+      selected_models: boot.routing.selected_models ?? {},
+    };
+    setApiKeys(boot.api_keys);
+    applyRoutingUpdate(nextRouting);
+  };
+
+  const updateSingleOrMultiPane = (
+    paneId: string,
+    updater: (pane: AgentPaneState) => AgentPaneState,
+  ) => {
+    if (paneId === "auto") {
+      setAutoPane((prev) => {
+        const next = updater(prev);
+        autoPaneRef.current = next;
+        return next;
+      });
+    } else {
+      setPanes((prev) => {
+        const next = prev.map((p) => (p.paneId === paneId ? updater(p) : p));
+        panesRef.current = next;
+        return next;
+      });
+    }
+  };
+
+  const sendInPane = async (paneId: string, prompt: string) => {
+    const isAuto = paneId === "auto";
+    const target = isAuto
+      ? autoPaneRef.current
+      : panesRef.current.find((p) => p.paneId === paneId);
+    if (!target) return;
+
+    setView("workspace");
+    if (uiPrefs.workspace_layout === "tabs") {
+      setActiveTabId(paneId);
+    }
+
+    const convId = target.conversationId;
+    const optimisticUser: ChatMessage = {
+      id: Date.now() + Math.floor(Math.random() * 1000),
+      conversation_id: convId,
+      role: "user",
+      content: prompt,
+      citations: [],
+      created_at: Math.floor(Date.now() / 1000),
+    };
+
+    updateSingleOrMultiPane(paneId, (p) => ({
+      ...p,
+      sending: true,
+      errorMsg: null,
+      streamingText: "",
+      streamingCitations: [],
+      streamingCollabTurns: [],
+      assignedAgentId: null,
+      assignedReason: null,
+      messages: [...p.messages, optimisticUser],
+    }));
+
+    const contextScope: ContextScope = {
+      doc_ids: selectedDocIds.length > 0 ? selectedDocIds : undefined,
+      folders: selectedFolders.length > 0 ? selectedFolders : undefined,
+      shared_notes: sharedNotes,
+    };
+
+    try {
+      const saved = await api.sendChatMessage(convId, prompt, target.behavior, {
+        providerOverride: target.providerOverride || routingRef.current.default_provider,
+        modelOverride: target.modelOverride || routingRef.current.default_model,
+        contextScope,
+        autoRoute: isAuto ? true : undefined,
+        autonomousHandoffs: target.autonomousHandoffs,
+        allowVaultWrites: uiPrefs.allow_vault_writes,
+      });
+      updateSingleOrMultiPane(paneId, (p) => ({
+        ...p,
+        sending: false,
+        avatarState: "idle",
+        streamingText: "",
+        streamingCitations: [],
+        streamingCollabTurns: [],
+        assignedAgentId: null,
+        assignedReason: null,
+        messages: [...p.messages, saved],
+      }));
+      const boot = await api.getBootstrap();
+      setConversations(boot.conversations);
+      setStats(boot.stats);
+      setDocuments(boot.documents);
+      if (boot.agent_growth) setAgentGrowth(boot.agent_growth);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      updateSingleOrMultiPane(paneId, (p) => ({
+        ...p,
+        sending: false,
+        avatarState: "error",
+        errorMsg: msg,
+      }));
+    }
+  };
+
+  const handleBroadcastPrompt = (prompt: string) => {
+    for (const p of panesRef.current) {
+      void sendInPane(p.paneId, prompt);
+    }
+  };
+
+  const addPane = () => {
+    if (panes.length >= 4) return;
+    const used = new Set(panes.map((p) => p.avatarId));
+    const nextFriend =
+      FRIENDS_CATALOG.find((f) => !used.has(f.id))?.id ??
+      FRIENDS_CATALOG[panes.length % FRIENDS_CATALOG.length].id;
+    const created = createPane(nextFriend, behavior, routingRef.current);
+    setPanes((prev) => {
+      const next = [...prev, created];
+      panesRef.current = next;
+      return next;
+    });
+    setActiveTabId(created.paneId);
+  };
+
+  const openFriendChat = (avatarId: AvatarId) => {
+    const existing = panesRef.current.find((p) => p.avatarId === avatarId);
+    if (existing) {
+      setActiveTabId(existing.paneId);
+      setView("workspace");
+      return;
+    }
+    if (panesRef.current.length < 4) {
+      const created = createPane(avatarId, behavior, routingRef.current);
+      setPanes((prev) => {
+        const next = [...prev, created];
+        panesRef.current = next;
+        return next;
+      });
+      setActiveTabId(created.paneId);
+    } else if (panesRef.current[0]) {
+      updateSingleOrMultiPane(panesRef.current[0].paneId, (p) => ({
+        ...p,
+        avatarId,
+        behavior: applyFriendToBehavior(p.behavior, avatarId),
+      }));
+      setActiveTabId(panesRef.current[0].paneId);
+    }
+    setView("workspace");
+  };
+
+  const handleDropTextOrFiles = async (text: string, files: FileList | null) => {
+    try {
+      if (files && files.length > 0) {
+        for (const f of Array.from(files)) {
+          const ext = f.name.split(".").pop()?.toLowerCase() ?? "txt";
+          if (ext === "pdf") {
+            const bytes = Array.from(new Uint8Array(await f.arrayBuffer()));
+            const res = await api.ingestDropboxBytes(f.name, "pdf", bytes);
+            setStats(res.stats);
+            setDocuments(res.documents);
+          } else {
+            const content = await f.text();
+            const res = await api.ingestDropboxText(f.name, content);
+            setStats(res.stats);
+            setDocuments(res.documents);
+          }
+        }
+      } else if (text.trim()) {
+        const res = await api.ingestDropboxText("Dropped Snippet", text);
+        setStats(res.stats);
+        setDocuments(res.documents);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setPanes((prev) =>
+        prev.map((p, idx) => (idx === 0 ? { ...p, avatarState: "error", errorMsg: msg } : p)),
+      );
+    }
+  };
+
+  const pickDropFile = async () => {
+    const selected = await open({
+      multiple: false,
+      filters: [{ name: "Documents", extensions: ["md", "markdown", "txt", "pdf", "csv", "json"] }],
+    });
+    if (typeof selected === "string") {
+      const res = await api.ingestDropboxFile(selected);
+      setStats(res.stats);
+      setDocuments(res.documents);
+    }
+  };
+
+  const pickFolder = async () => {
+    const selected = await open({ directory: true, multiple: false });
+    if (typeof selected === "string") {
+      setSyncing(true);
+      try {
+        const res = await api.addWatchedFolder(selected);
+        setStats(res.stats);
+        setDocuments(res.documents);
+      } finally {
+        setSyncing(false);
+      }
+    }
+  };
+
+  const openConversation = async (id: string) => {
+    const msgs = await api.getConversationMessages(id);
+    if (panesRef.current[0]) {
+      updateSingleOrMultiPane(panesRef.current[0].paneId, (p) => ({
+        ...p,
+        conversationId: id,
+        messages: msgs,
+        streamingText: "",
+        streamingCitations: [],
+        errorMsg: null,
+      }));
+      setActiveTabId(panesRef.current[0].paneId);
+    }
+    setView("workspace");
+  };
+
+  const navItems: Array<{ id: AppView; label: string; icon: React.ReactNode }> = [
+    { id: "home", label: "Home", icon: <Home size={18} /> },
+    { id: "workspace", label: "Workspace", icon: <MessageSquare size={18} /> },
+    { id: "vault", label: "Vault", icon: <Lock size={18} /> },
+    { id: "sources", label: "Sources", icon: <FolderKanban size={18} /> },
+    { id: "settings", label: "Settings", icon: <Settings size={18} /> },
+  ];
+
+  return (
+    <MotionConfig reducedMotion={uiPrefs.reduced_motion ? "always" : "user"}>
+      <div className="app-shell">
+        <aside
+          className={`nav-rail ${uiPrefs.rail_expanded ? "expanded" : "compact"}`}
+          aria-label="Primary navigation"
+        >
+          <div>
+            <div className="rail-brand">
+              {uiPrefs.rail_expanded && (
+                <div className="rail-logo">
+                  <svg width="20" height="20" viewBox="0 0 40 40" aria-hidden="true">
+                    <path
+                      d="M20 4 C22 15 25 18 36 20 C25 22 22 25 20 36 C18 25 15 22 4 20 C15 18 18 15 20 4 Z"
+                      fill="var(--accent)"
+                    />
+                  </svg>
+                  <span>SAKU</span>
+                </div>
+              )}
+              <button
+                type="button"
+                className="btn-ghost"
+                aria-label={uiPrefs.rail_expanded ? "Collapse navigation rail" : "Expand navigation rail"}
+                style={{ color: "var(--text-on-rail)" }}
+                onClick={() =>
+                  saveUiPrefs({ ...uiPrefs, rail_expanded: !uiPrefs.rail_expanded })
+                }
+              >
+                {uiPrefs.rail_expanded ? <PanelLeftClose size={17} /> : <PanelLeftOpen size={17} />}
+              </button>
+            </div>
+
+            <nav className="rail-nav">
+              {navItems.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  title={item.label}
+                  className={`rail-item ${view === item.id ? "active" : ""}`}
+                  onClick={() => setView(item.id)}
+                >
+                  {item.icon}
+                  {uiPrefs.rail_expanded && <span>{item.label}</span>}
+                </button>
+              ))}
+            </nav>
+          </div>
+
+          {uiPrefs.rail_expanded ? (
+            <div className="rail-status-card">
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <strong>Local Vault</strong>
+                <span style={{ color: "var(--accent)" }}>●</span>
+              </div>
+              <span style={{ opacity: 0.82 }}>
+                {stats.doc_count} docs · {panes.length} {panes.length === 1 ? "friend" : "friends"}
+              </span>
+            </div>
+          ) : (
+            <CharacterAvatar
+              avatarId={uiPrefs.default_avatar}
+              customization={uiPrefs.avatar_customizations[uiPrefs.default_avatar]}
+              reducedMotion={true}
+              size={36}
+            />
+          )}
+        </aside>
+
+        <main className="main-stage">
+          <header className="top-header">
+            <button
+              type="button"
+              className="search-trigger"
+              onClick={() => setSearchOpen(true)}
+            >
+              <span style={{ display: "inline-flex", gap: 6, alignItems: "center" }}>
+                <Search size={15} /> Search notes, apps & dropped files...
+              </span>
+              <span className="pill">⌘K</span>
+            </button>
+
+            <div style={{ display: "flex", gap: "0.45rem", alignItems: "center" }}>
+              <span className="pill">
+                {routing.enabled_providers.length > 0
+                  ? `${routing.enabled_providers.length} AI ${routing.enabled_providers.length === 1 ? "provider" : "providers"}`
+                  : "Setup AI"}
+              </span>
+              <span className="pill">{stats.doc_count} docs</span>
+            </div>
+          </header>
+
+          <div className="view-scroll">
+            {view === "home" && (
+              <HomeBentoView
+                userName={uiPrefs.user_name}
+                activeFriendId={uiPrefs.default_avatar}
+                avatarCustomizations={uiPrefs.avatar_customizations}
+                agentGrowth={agentGrowth}
+                reducedMotion={uiPrefs.reduced_motion}
+                routing={routing}
+                stats={stats}
+                conversations={conversations}
+                syncing={syncing}
+                onNewChat={() => setView("workspace")}
+                onQuickAutoAsk={(prompt) => {
+                  setActiveTabId("auto");
+                  void sendInPane("auto", prompt);
+                }}
+                onOpenFriendChat={openFriendChat}
+                onOpenConversation={openConversation}
+                onDeleteConversation={async (id) => {
+                  const list = await api.deleteConversation(id);
+                  setConversations(list);
+                }}
+                onGoSources={() => setView("sources")}
+                onGoSettings={(tab = "ai") => {
+                  setSettingsTab(tab);
+                  setView("settings");
+                }}
+                onQuickDropNote={() => setView("sources")}
+                onDropTextOrFiles={handleDropTextOrFiles}
+                onResync={async () => {
+                  setSyncing(true);
+                  try {
+                    const res = await api.resyncSources();
+                    setStats(res.stats);
+                    setDocuments(res.documents);
+                  } finally {
+                    setSyncing(false);
+                  }
+                }}
+              />
+            )}
+
+            {view === "workspace" && (
+              <WorkspaceView
+                layout={uiPrefs.workspace_layout}
+                panes={panes}
+                autoPane={autoPane}
+                activeTabId={activeTabId}
+                routing={routing}
+                stats={stats}
+                documents={documents}
+                conversations={conversations}
+                avatarCustomizations={uiPrefs.avatar_customizations}
+                agentGrowth={agentGrowth}
+                reducedMotion={uiPrefs.reduced_motion}
+                selectedDocIds={selectedDocIds}
+                selectedFolders={selectedFolders}
+                sharedNotes={sharedNotes}
+                onSelectTab={setActiveTabId}
+                onToggleLayout={(nextLayout) =>
+                  saveUiPrefs({ ...uiPrefs, workspace_layout: nextLayout })
+                }
+                onAddPane={addPane}
+                onClosePane={(paneId) => {
+                  if (panes.length <= 1) return;
+                  const next = panes.filter((p) => p.paneId !== paneId);
+                  panesRef.current = next;
+                  setPanes(next);
+                  if (activeTabId === paneId && next[0]) {
+                    setActiveTabId(next[0].paneId);
+                  }
+                }}
+                onChangePaneFriend={(paneId, avatarId) =>
+                  updateSingleOrMultiPane(paneId, (p) => ({ ...p, avatarId }))
+                }
+                onChangePaneBehavior={(paneId, next) => {
+                  setBehavior(next);
+                  updateSingleOrMultiPane(paneId, (p) => ({ ...p, behavior: next }));
+                  api.saveSettings({ behavior: next }).catch((err) => {
+                    const msg = err instanceof Error ? err.message : String(err);
+                    updateSingleOrMultiPane(paneId, (p) => ({ ...p, errorMsg: msg }));
+                  });
+                }}
+                onChangePaneModel={(paneId, provider, model) => {
+                  updateSingleOrMultiPane(paneId, (p) => ({
+                    ...p,
+                    providerOverride: provider,
+                    modelOverride: model,
+                  }));
+
+                  if (provider && model) {
+                    const cur = routingRef.current;
+                    const isPrimary =
+                      paneId === "auto" ||
+                      panesRef.current.length === 1 ||
+                      panesRef.current[0]?.paneId === paneId;
+                    const nextRouting: RoutingConfig = {
+                      ...cur,
+                      default_provider: isPrimary ? provider : cur.default_provider,
+                      default_model: isPrimary ? model : cur.default_model,
+                      selected_models: { ...cur.selected_models, [provider]: model },
+                    };
+                    routingRef.current = nextRouting;
+                    setRouting(nextRouting);
+                    api.saveSettings({ routing: nextRouting }).catch((err) => {
+                      const msg = err instanceof Error ? err.message : String(err);
+                      updateSingleOrMultiPane(paneId, (p) => ({ ...p, errorMsg: msg }));
+                    });
+                  }
+                }}
+                onNewPaneChat={(paneId) =>
+                  updateSingleOrMultiPane(paneId, (p) => ({
+                    ...p,
+                    conversationId: crypto.randomUUID(),
+                    messages: [],
+                    streamingText: "",
+                    streamingCitations: [],
+                    streamingCollabTurns: [],
+                    assignedAgentId: null,
+                    assignedReason: null,
+                    errorMsg: null,
+                  }))
+                }
+                onTogglePaneAutonomy={(paneId) =>
+                  updateSingleOrMultiPane(paneId, (p) => ({
+                    ...p,
+                    autonomousHandoffs: !p.autonomousHandoffs,
+                  }))
+                }
+                onLoadConversationInPane={async (paneId, convId) => {
+                  const msgs = await api.getConversationMessages(convId);
+                  updateSingleOrMultiPane(paneId, (p) => ({
+                    ...p,
+                    conversationId: convId,
+                    messages: msgs,
+                    errorMsg: null,
+                  }));
+                }}
+                onSendInPane={sendInPane}
+                onBroadcastPrompt={handleBroadcastPrompt}
+                onTypingPulse={(paneId, active) =>
+                  updateSingleOrMultiPane(paneId, (p) =>
+                    !p.sending ? { ...p, avatarState: active ? "typing" : "idle" } : p,
+                  )
+                }
+                onPinMessage={(avatarId, content) => {
+                  const friend = getFriendProfile(avatarId);
+                  setSharedNotes((prev) => {
+                    if (prev.some((n) => n.content === content)) {
+                      return prev.filter((n) => n.content !== content);
+                    }
+                    return [
+                      ...prev,
+                      {
+                        id: crypto.randomUUID(),
+                        author_name: friend.name,
+                        avatar_id: avatarId,
+                        content,
+                      },
+                    ];
+                  });
+                }}
+                onTeachMemory={async (avatarId, note) => {
+                  const updated = await api.teachFriendMemory(avatarId, note);
+                  setAgentGrowth(updated);
+                }}
+                onDeleteMemory={async (avatarId, memoryId) => {
+                  const updated = await api.deleteFriendMemory(avatarId, memoryId);
+                  setAgentGrowth(updated);
+                }}
+                onToggleDoc={(docId) =>
+                  setSelectedDocIds((prev) =>
+                    prev.includes(docId) ? prev.filter((id) => id !== docId) : [...prev, docId],
+                  )
+                }
+                onToggleFolder={(folder) =>
+                  setSelectedFolders((prev) =>
+                    prev.includes(folder)
+                      ? prev.filter((f) => f !== folder)
+                      : [...prev, folder],
+                  )
+                }
+                onSelectAllDocs={() => {
+                  setSelectedDocIds([]);
+                  setSelectedFolders([]);
+                }}
+                onAddSharedNote={(content) =>
+                  setSharedNotes((prev) => [
+                    ...prev,
+                    {
+                      id: crypto.randomUUID(),
+                      author_name: uiPrefs.user_name || "You",
+                      avatar_id: uiPrefs.default_avatar,
+                      content,
+                    },
+                  ])
+                }
+                onRemoveSharedNote={(id) =>
+                  setSharedNotes((prev) => prev.filter((n) => n.id !== id))
+                }
+                onAttachFile={pickDropFile}
+                onOpenSettings={(tab = "ai") => {
+                  setSettingsTab(tab);
+                  setView("settings");
+                }}
+                onOpenSources={() => setView("sources")}
+              />
+            )}
+
+            {view === "vault" && (
+              <VaultExplorerView
+                vaultPath={vaultPath}
+                uiPrefs={uiPrefs}
+                onVaultMutated={async () => {
+                  const boot = await api.getBootstrap();
+                  setStats(boot.stats);
+                  setDocuments(boot.documents);
+                }}
+              />
+            )}
+
+            {view === "sources" && (
+              <SourcesView
+                stats={stats}
+                documents={documents}
+                blocklist={blocklist}
+                detectedSources={detectedSources}
+                vaultPath={vaultPath}
+                syncing={syncing}
+                onAddFolderPath={async (path) => {
+                  setSyncing(true);
+                  try {
+                    const res = await api.addWatchedFolder(path);
+                    setStats(res.stats);
+                    setDocuments(res.documents);
+                  } finally {
+                    setSyncing(false);
+                  }
+                }}
+                onPickFolder={pickFolder}
+                onRemoveFolder={async (path) => {
+                  const res = await api.removeWatchedFolder(path);
+                  setStats(res.stats);
+                  setDocuments(res.documents);
+                }}
+                onResync={async () => {
+                  setSyncing(true);
+                  try {
+                    const res = await api.resyncSources();
+                    setStats(res.stats);
+                    setDocuments(res.documents);
+                  } finally {
+                    setSyncing(false);
+                  }
+                }}
+                onDropText={async (title, text, bucket = "inbox") => {
+                  const res = await api.captureDailyNote(title, text, bucket);
+                  setStats(res.stats);
+                  setDocuments(res.documents);
+                }}
+                onPickDropFile={pickDropFile}
+                onDeleteDoc={async (id) => {
+                  const res = await api.deleteDocument(id);
+                  setStats(res.stats);
+                  setDocuments(res.documents);
+                }}
+                onUpdateBlocklist={async (patterns) => {
+                  const next = await api.updateBlocklist(patterns);
+                  setBlocklist(next);
+                }}
+                onConnectWebUrl={async (url) => {
+                  const res = await api.connectWebUrl(url);
+                  setStats(res.stats);
+                  setDocuments(res.documents);
+                }}
+                onImportAppFile={async (appKind) => {
+                  const selected = await open({
+                    multiple: false,
+                    filters: [
+                      {
+                        name: "App Exports",
+                        extensions: ["ics", "txt", "json", "csv", "md", "html", "htm", "pdf"],
+                      },
+                    ],
+                  });
+                  if (typeof selected === "string") {
+                    const res = await api.importAppContextFile(appKind, selected);
+                    setStats(res.stats);
+                    setDocuments(res.documents);
+                  }
+                }}
+                onConnectCodeProject={async () => {
+                  const selected = await open({ directory: true, multiple: false });
+                  if (typeof selected === "string") {
+                    const res = await api.connectCodeProject(selected);
+                    setStats(res.stats);
+                    setDocuments(res.documents);
+                  }
+                }}
+                onRefreshDetected={async () => {
+                  const found = await api.detectEverydaySources();
+                  setDetectedSources(found);
+                }}
+              />
+            )}
+
+            {view === "settings" && (
+              <SettingsView
+                routing={routing}
+                apiKeys={apiKeys}
+                uiPrefs={uiPrefs}
+                agentGrowth={agentGrowth}
+                personaDocs={personaDocs}
+                initialTab={settingsTab}
+                onSaveRouting={async (next) => {
+                  const prov = next.default_provider;
+                  const mod = next.selected_models[prov] || next.default_model;
+                  applyRoutingUpdate(next, prov, mod);
+                  await api.saveSettings({ routing: next });
+                }}
+                onVerifyProvider={handleVerifyProvider}
+                onDisableProvider={handleDisableProvider}
+                onSaveUiPrefs={saveUiPrefs}
+                onReplayOnboarding={() => setShowOnboarding(true)}
+                onRunBenchmarks={() => api.runBenchmarks()}
+              />
+            )}
+          </div>
+        </main>
+
+        {bootLoaded && showOnboarding && (
+          <OnboardingModal
+            uiPrefs={uiPrefs}
+            routing={routing}
+            onVerifyProvider={handleVerifyProvider}
+            onSelectProviderModel={async (provider, model) => {
+              const cur = routingRef.current;
+              const next: RoutingConfig = {
+                ...cur,
+                default_provider: provider,
+                default_model: model,
+                selected_models: { ...cur.selected_models, [provider]: model },
+              };
+              applyRoutingUpdate(next, provider, model);
+              await api.saveSettings({ routing: next });
+            }}
+            onPickFolder={pickFolder}
+            onAddStarterNote={async () => {
+              const res = await api.ingestDropboxText(
+                "SAKU Starter Brief",
+                "# Welcome Project Brief\n- Goal: Organize notes and brainstorm with Saku & Friends.\n- Milestone 1: Connect a local folder or drop PDFs.\n- Milestone 2: Pin takeaways to Shared Local Context.",
+              );
+              setStats(res.stats);
+              setDocuments(res.documents);
+            }}
+            onComplete={async (nextPrefs) => {
+              await saveUiPrefs(nextPrefs);
+              setPanes((prev) =>
+                prev.map((p, idx) =>
+                  idx === 0
+                    ? {
+                        ...p,
+                        avatarId: nextPrefs.default_avatar,
+                        behavior: applyFriendToBehavior(p.behavior, nextPrefs.default_avatar),
+                      }
+                    : p,
+                ),
+              );
+              setShowOnboarding(false);
+            }}
+          />
+        )}
+
+        {searchOpen && (
+          <div
+            className="modal-scrim"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Global hybrid search"
+            onClick={() => setSearchOpen(false)}
+          >
+            <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+              <input
+                autoFocus
+                className="field-input"
+                placeholder="Search across indexed notes & Drop Box..."
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+              />
+              <div style={{ marginTop: "0.75rem", display: "grid", gap: "0.5rem" }}>
+                {searchResults.length === 0 ? (
+                  <p className="muted-copy" style={{ margin: 0 }}>
+                    {searchQuery.trim()
+                      ? "No matching snippets found."
+                      : "Type to search your local knowledge index."}
+                  </p>
+                ) : (
+                  searchResults.map((r) => (
+                    <div
+                      key={`${r.doc_id}-${r.start_line}`}
+                      style={{
+                        padding: "0.65rem 0.75rem",
+                        borderRadius: 12,
+                        background: "var(--bg-card-muted)",
+                      }}
+                    >
+                      <div style={{ display: "flex", justifyContent: "space-between", fontSize: "0.86rem", fontWeight: 600 }}>
+                        <span>
+                          {r.doc_title} · {r.heading}
+                        </span>
+                        <span className="muted-copy">
+                          L{r.start_line}–{r.end_line}
+                        </span>
+                      </div>
+                      <p className="muted-copy" style={{ margin: "0.3rem 0 0.45rem", fontSize: "0.8rem" }}>
+                        {r.snippet.slice(0, 220)}
+                        {r.snippet.length > 220 ? "..." : ""}
+                      </p>
+                      <div style={{ display: "flex", gap: "0.4rem" }}>
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          style={{ padding: "0.25rem 0.6rem", fontSize: "0.75rem" }}
+                          onClick={() => {
+                            setSearchOpen(false);
+                            setSelectedDocIds((prev) =>
+                              prev.includes(r.doc_id) ? prev : [...prev, r.doc_id],
+                            );
+                            if (panes[0]) {
+                              setActiveTabId(panes[0].paneId);
+                              void sendInPane(
+                                panes[0].paneId,
+                                `Summarize "${r.doc_title}" (${r.heading}) and highlight key takeaways.`,
+                              );
+                            }
+                          }}
+                        >
+                          Ask in Workspace
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-ghost"
+                          style={{ padding: "0.25rem 0.6rem", fontSize: "0.75rem" }}
+                          onClick={() => {
+                            setSearchOpen(false);
+                            setView("sources");
+                          }}
+                        >
+                          Open Sources
+                        </button>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    </MotionConfig>
+  );
+};

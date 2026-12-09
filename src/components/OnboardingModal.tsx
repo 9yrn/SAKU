@@ -1,0 +1,396 @@
+import React, { useState } from "react";
+import { motion } from "motion/react";
+import { CheckCircle2, FolderPlus, StickyNote } from "lucide-react";
+import type {
+  AvatarCustomization,
+  AvatarId,
+  ProviderId,
+  RoutingConfig,
+  UiPrefs,
+  VerifyProviderResult,
+} from "../types";
+import { AvatarStudio } from "./AvatarStudio";
+
+interface OnboardingModalProps {
+  uiPrefs: UiPrefs;
+  routing: RoutingConfig;
+  onVerifyProvider: (
+    provider: ProviderId,
+    apiKey?: string,
+    baseUrl?: string,
+  ) => Promise<VerifyProviderResult>;
+  onSelectProviderModel: (provider: ProviderId, model: string) => Promise<void>;
+  onPickFolder: () => Promise<void>;
+  onAddStarterNote: () => Promise<void>;
+  onComplete: (nextPrefs: UiPrefs) => Promise<void>;
+}
+
+const PROVIDERS: Array<{
+  id: ProviderId;
+  label: string;
+  subtitle: string;
+  hint?: string;
+}> = [
+  { id: "gemini", label: "Gemini", subtitle: "Google AI Studio or Vertex Gemini API key", hint: "AIza..." },
+  { id: "ollama", label: "Ollama", subtitle: "Private local models running on your Mac" },
+  { id: "openai", label: "OpenAI", subtitle: "GPT models using your OpenAI API key", hint: "sk-..." },
+  { id: "anthropic", label: "Anthropic", subtitle: "Claude models using your Anthropic API key", hint: "sk-ant-..." },
+];
+
+export const OnboardingModal: React.FC<OnboardingModalProps> = ({
+  uiPrefs,
+  routing,
+  onVerifyProvider,
+  onSelectProviderModel,
+  onPickFolder,
+  onAddStarterNote,
+  onComplete,
+}) => {
+  const [step, setStep] = useState(0);
+  const [direction, setDirection] = useState<1 | -1>(1);
+  const [activeProvider, setActiveProvider] = useState<ProviderId>("gemini");
+  const [userName, setUserName] = useState(uiPrefs.user_name || "");
+  const [starterFriend, setStarterFriend] = useState<AvatarId>(uiPrefs.default_avatar || "saku");
+  const [customizations, setCustomizations] = useState<Record<AvatarId, AvatarCustomization>>(
+    uiPrefs.avatar_customizations,
+  );
+  const [keyDrafts, setKeyDrafts] = useState<Record<string, string>>({});
+  const [busyProvider, setBusyProvider] = useState<string | null>(null);
+  const [providerMsg, setProviderMsg] = useState<string | null>(null);
+  const [sampleAdded, setSampleAdded] = useState(false);
+  const [menuBarEnabled, setMenuBarEnabled] = useState(uiPrefs.menu_bar_enabled ?? true);
+  const [shortcutEnabled, setShortcutEnabled] = useState(uiPrefs.quick_shortcut_enabled ?? true);
+  const [autonomousHandoffs, setAutonomousHandoffs] = useState(uiPrefs.autonomous_handoffs ?? true);
+  const [allowVaultWrites, setAllowVaultWrites] = useState(uiPrefs.allow_vault_writes ?? true);
+
+  const reducedMotion = uiPrefs.reduced_motion;
+
+  const goStep = (next: number) => {
+    setDirection(next > step ? 1 : -1);
+    setStep(next);
+  };
+
+  const verify = async (prov: ProviderId) => {
+    setBusyProvider(prov);
+    setProviderMsg(null);
+    try {
+      const res = await onVerifyProvider(prov, keyDrafts[prov]);
+      setProviderMsg(`Enabled ${prov} (${res.models.length} models ready).`);
+    } catch (err) {
+      setProviderMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyProvider(null);
+    }
+  };
+
+  const finish = async () => {
+    await onComplete({
+      ...uiPrefs,
+      user_name: userName.trim() || "Friend",
+      default_avatar: starterFriend,
+      avatar_customizations: customizations,
+      menu_bar_enabled: menuBarEnabled,
+      quick_shortcut_enabled: menuBarEnabled ? shortcutEnabled : false,
+      autonomous_handoffs: autonomousHandoffs,
+      allow_vault_writes: allowVaultWrites,
+      onboarding_completed: true,
+    });
+  };
+
+  const currentProviderMeta = PROVIDERS.find((p) => p.id === activeProvider) ?? PROVIDERS[0];
+  const currentProviderModels = routing.provider_models[activeProvider] ?? [];
+  const currentProviderEnabled = routing.enabled_providers.includes(activeProvider);
+
+  return (
+    <div className="modal-scrim" role="dialog" aria-modal="true" aria-label="Welcome to SAKU">
+      <motion.div
+        initial={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.96 }}
+        animate={{ opacity: 1, scale: 1 }}
+        transition={{ type: "spring", bounce: 0, duration: 0.34 }}
+        className="modal-card onboarding-card"
+      >
+        <div className="onboarding-progress" aria-hidden="true">
+          {[0, 1, 2, 3].map((idx) => (
+            <span key={idx} className={`progress-dot ${idx === step ? "active" : idx < step ? "done" : ""}`} />
+          ))}
+        </div>
+
+        <motion.div
+          key={step}
+          initial={reducedMotion ? false : { opacity: 0, x: direction * 12 }}
+          animate={{ opacity: 1, x: 0 }}
+          transition={
+            reducedMotion
+              ? { duration: 0 }
+              : { type: "spring", bounce: 0, duration: 0.26 }
+          }
+          className="onboarding-step"
+        >
+            {step === 0 && (
+              <>
+                <div className="onboarding-eyebrow">Step 1 of 4 · How SAKU Works</div>
+                <div className="onboarding-welcome-hero">
+                  <div className="onboarding-orbit-mark" aria-hidden="true">
+                    <svg width="36" height="36" viewBox="0 0 40 40">
+                      <rect x="2" y="2" width="36" height="36" rx="10" fill="#1D1536" />
+                      <ellipse cx="20" cy="22" rx="13" ry="5" transform="rotate(-16 20 22)" fill="none" stroke="#9B85F5" strokeWidth="1.8" />
+                      <circle cx="20" cy="20" r="7" fill="#FFFDF8" />
+                      <circle cx="17.5" cy="19.5" r="1.4" fill="#1D1536" />
+                      <circle cx="22.5" cy="19.5" r="1.4" fill="#1D1536" />
+                      <path d="M29 7 L30 9.5 L32.5 10.5 L30 11.5 L29 14 L28 11.5 L25.5 10.5 L28 9.5 Z" fill="#FCD34D" />
+                    </svg>
+                  </div>
+                  <h1 className="display-title" style={{ textAlign: "center" }}>
+                    Meet SAKU
+                  </h1>
+                  <p className="muted-copy" style={{ margin: 0, textAlign: "center", maxWidth: 460 }}>
+                    Your private, local-first workspace on Mac. Connect notes, pick a companion, and keep your models under your own keys.
+                  </p>
+                </div>
+
+                <label className="onboarding-name-field">
+                  <span>What should Saku call you?</span>
+                  <input
+                    autoFocus
+                    className="field-input"
+                    placeholder="Your first name"
+                    value={userName}
+                    onChange={(e) => setUserName(e.target.value)}
+                  />
+                </label>
+
+                <div className="onboarding-highlights">
+                  <span>Local Vault stays on disk</span>
+                  <span>Bring your own AI keys or Ollama</span>
+                  <span>5 companions share context</span>
+                </div>
+              </>
+            )}
+
+            {step === 1 && (
+              <>
+                <div className="onboarding-eyebrow">Step 2 of 4 · Choose Your Starter Friend</div>
+                <h2 className="section-title" style={{ fontSize: "1.35rem", textAlign: "center" }}>
+                  Pick a companion
+                </h2>
+                <AvatarStudio
+                  compact
+                  activeFriendId={starterFriend}
+                  customizations={customizations}
+                  reducedMotion={uiPrefs.reduced_motion}
+                  onSelectFriend={setStarterFriend}
+                  onChangeCustomization={(id, next) =>
+                    setCustomizations((prev) => ({ ...prev, [id]: next }))
+                  }
+                />
+              </>
+            )}
+
+            {step === 2 && (
+              <>
+                <div className="onboarding-eyebrow">Step 3 of 4 · Connect AI Provider</div>
+                <h2 className="section-title" style={{ fontSize: "1.35rem", textAlign: "center" }}>
+                  Enable an AI provider
+                </h2>
+                <p className="muted-copy" style={{ margin: 0, textAlign: "center" }}>
+                  Choose one provider to verify now — you can add more anytime in Settings.
+                </p>
+
+                <div className="segmented-row" role="tablist" aria-label="AI Providers" style={{ width: "100%" }}>
+                  {PROVIDERS.map((p) => {
+                    const enabled = routing.enabled_providers.includes(p.id);
+                    return (
+                      <button
+                        key={p.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={activeProvider === p.id}
+                        className={`seg-btn ${activeProvider === p.id ? "active" : ""}`}
+                        style={{ flex: 1 }}
+                        onClick={() => {
+                          setActiveProvider(p.id);
+                          setProviderMsg(null);
+                        }}
+                      >
+                        {p.label}
+                        {enabled && <CheckCircle2 size={12} />}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {providerMsg && (
+                  <div className="onboarding-status-banner" role="status">
+                    {providerMsg}
+                  </div>
+                )}
+
+                <div className="provider-focus-card">
+                  <div style={{ display: "grid", gap: "0.2rem" }}>
+                    <strong>{currentProviderMeta.label}</strong>
+                    <span className="muted-copy" style={{ fontSize: "0.8rem" }}>
+                      {activeProvider === "ollama"
+                        ? `${currentProviderMeta.subtitle} (${routing.ollama_url})`
+                        : currentProviderMeta.subtitle}
+                    </span>
+                  </div>
+
+                  {activeProvider === "ollama" ? (
+                    <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                      <button
+                        type="button"
+                        className="btn-primary"
+                        disabled={busyProvider === "ollama"}
+                        onClick={() => verify("ollama")}
+                      >
+                        {busyProvider === "ollama" ? "Checking..." : "Detect Ollama"}
+                      </button>
+                    </div>
+                  ) : (
+                    <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", alignItems: "center" }}>
+                      <input
+                        type="password"
+                        className="field-input"
+                        style={{ flex: 1, minWidth: 200 }}
+                        placeholder={`Paste ${currentProviderMeta.label} API key (${currentProviderMeta.hint})`}
+                        value={keyDrafts[activeProvider] ?? ""}
+                        onChange={(e) => setKeyDrafts({ ...keyDrafts, [activeProvider]: e.target.value })}
+                      />
+                      <button
+                        type="button"
+                        className="btn-primary"
+                        disabled={busyProvider === activeProvider}
+                        onClick={() => verify(activeProvider)}
+                      >
+                        {busyProvider === activeProvider ? "Checking..." : `Verify & Enable ${currentProviderMeta.label}`}
+                      </button>
+                    </div>
+                  )}
+
+                  {currentProviderEnabled && currentProviderModels.length > 0 && (
+                    <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", paddingTop: "0.35rem", borderTop: "1px solid var(--border-subtle)" }}>
+                      <CheckCircle2 size={15} style={{ color: "var(--accent)", flexShrink: 0 }} />
+                      <span className="muted-copy" style={{ fontSize: "0.78rem", whiteSpace: "nowrap" }}>
+                        {currentProviderModels.length} models:
+                      </span>
+                      <select
+                        className="field-input"
+                        style={{ flex: 1 }}
+                        aria-label={`Default ${activeProvider} model`}
+                        value={routing.selected_models[activeProvider] ?? currentProviderModels[0]}
+                        onChange={(e) => onSelectProviderModel(activeProvider, e.target.value)}
+                      >
+                        {currentProviderModels.map((m) => (
+                          <option key={m} value={m}>
+                            {m}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
+
+            {step === 3 && (
+              <>
+                <div className="onboarding-eyebrow">Step 4 of 4 · Permissions, Quick Access & Knowledge</div>
+                <h2 className="section-title" style={{ fontSize: "1.35rem", textAlign: "center" }}>
+                  Permissions & starter context
+                </h2>
+                <p className="muted-copy" style={{ margin: 0, textAlign: "center" }}>
+                  Set your defaults below — every option stays editable in Settings.
+                </p>
+
+                <div className="apple-inset-group">
+                  <label className="apple-inset-row">
+                    <div>
+                      <strong>Menu Bar Quick Access + Option+Space</strong>
+                      <div className="muted-copy" style={{ fontSize: "0.76rem" }}>
+                        Summon the floating Quick SAKU window from your menu bar or shortcut.
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={menuBarEnabled}
+                      onChange={(e) => {
+                        setMenuBarEnabled(e.target.checked);
+                        setShortcutEnabled(e.target.checked);
+                      }}
+                    />
+                  </label>
+
+                  <label className="apple-inset-row">
+                    <div>
+                      <strong>Autonomous Friend Handoffs</strong>
+                      <div className="muted-copy" style={{ fontSize: "0.76rem" }}>
+                        Let companions tag specialists when a task spans research, creative, or planning.
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={autonomousHandoffs}
+                      onChange={(e) => setAutonomousHandoffs(e.target.checked)}
+                    />
+                  </label>
+
+                  <label className="apple-inset-row">
+                    <div>
+                      <strong>Local Vault Auto-Save</strong>
+                      <div className="muted-copy" style={{ fontSize: "0.76rem" }}>
+                        Save requested summaries and project drafts directly inside your local Vault.
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={allowVaultWrites}
+                      onChange={(e) => setAllowVaultWrites(e.target.checked)}
+                    />
+                  </label>
+                </div>
+
+                <div style={{ display: "flex", gap: "0.65rem", flexWrap: "wrap", justifyContent: "center" }}>
+                  <button type="button" className="btn-secondary" onClick={onPickFolder}>
+                    <FolderPlus size={15} /> Link Notes Folder
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    disabled={sampleAdded}
+                    onClick={async () => {
+                      await onAddStarterNote();
+                      setSampleAdded(true);
+                    }}
+                  >
+                    <StickyNote size={15} /> {sampleAdded ? "Sample Brief Added ✓" : "Add Sample Project Brief"}
+                  </button>
+                </div>
+              </>
+            )}
+          </motion.div>
+
+        <div className="onboarding-footer">
+          <button type="button" className="btn-ghost" onClick={finish}>
+            Skip for now
+          </button>
+          <div style={{ display: "flex", gap: "0.5rem" }}>
+            {step > 0 && (
+              <button type="button" className="btn-secondary" onClick={() => goStep(step - 1)}>
+                Back
+              </button>
+            )}
+            {step < 3 ? (
+              <button type="button" className="btn-primary" onClick={() => goStep(step + 1)}>
+                Continue
+              </button>
+            ) : (
+              <button type="button" className="btn-primary" onClick={finish}>
+                Finish Setup
+              </button>
+            )}
+          </div>
+        </div>
+      </motion.div>
+    </div>
+  );
+};

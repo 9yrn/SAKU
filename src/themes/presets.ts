@@ -1,0 +1,250 @@
+import type { FontPreset, SlashMode, ThemeTokens } from "../types";
+
+export const BUILTIN_THEMES: ThemeTokens[] = [
+  {
+    id: "cupertino-daylight",
+    name: "Cupertino Daylight (Apple HIG)",
+    appearance: "light",
+    colors: {
+      bgCanvas: "#f5f5f7",
+      bgCard: "#ffffff",
+      bgCardMuted: "#eceef2",
+      bgRail: "#1c1d22",
+      bgChrome: "rgba(255, 255, 255, 0.78)",
+      borderSubtle: "rgba(29, 29, 31, 0.1)",
+      textPrimary: "#1d1d1f",
+      textMuted: "#51545d",
+      textOnRail: "#f5f5f7",
+      textOnAccent: "#ffffff",
+      accent: "#0066cc",
+      accentSoft: "rgba(0, 102, 204, 0.12)",
+      accentFeature: "#5856d6",
+      vaultAccent: "#9a5b00",
+      warning: "#c92a2a",
+    },
+    radii: { card: 20, pill: 999 },
+    spacing: { cardPad: 20 },
+  },
+  {
+    id: "macos-dark-glass",
+    name: "macOS Dark Glass",
+    appearance: "dark",
+    colors: {
+      bgCanvas: "#0f1116",
+      bgCard: "#181b23",
+      bgCardMuted: "#222733",
+      bgRail: "#13151c",
+      bgChrome: "rgba(24, 27, 35, 0.78)",
+      borderSubtle: "rgba(255, 255, 255, 0.11)",
+      textPrimary: "#f5f7fa",
+      textMuted: "#9ba3b5",
+      textOnRail: "#f5f7fa",
+      textOnAccent: "#09111e",
+      accent: "#4da3ff",
+      accentSoft: "rgba(77, 163, 255, 0.16)",
+      accentFeature: "#a88bff",
+      vaultAccent: "#fbbf24",
+      warning: "#fb7185",
+    },
+    radii: { card: 20, pill: 999 },
+    spacing: { cardPad: 20 },
+  },
+  {
+    id: "saku-obsidian-lavender",
+    name: "SAKU Obsidian / Lavender",
+    appearance: "dark",
+    colors: {
+      bgCanvas: "#0d0e17",
+      bgCard: "#161827",
+      bgCardMuted: "#1d2033",
+      bgRail: "#121320",
+      bgChrome: "rgba(22, 24, 39, 0.76)",
+      borderSubtle: "rgba(167, 139, 250, 0.18)",
+      textPrimary: "#f2f3fa",
+      textMuted: "#a4a8c4",
+      textOnRail: "#eef0fb",
+      textOnAccent: "#0d0e17",
+      accent: "#b69cff",
+      accentSoft: "rgba(182, 156, 255, 0.16)",
+      accentFeature: "#967cff",
+      vaultAccent: "#f59e0b",
+      warning: "#fb7185",
+    },
+    radii: { card: 20, pill: 999 },
+    spacing: { cardPad: 20 },
+  },
+];
+
+export const FONT_PRESET_OPTIONS: Array<{
+  id: FontPreset;
+  label: string;
+  sample: string;
+  sans: string;
+  display: string;
+}> = [
+  {
+    id: "rounded",
+    label: "Friendly Rounded",
+    sample: "Plus Jakarta + SF Pro Rounded",
+    sans: '"Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif',
+    display: '"SF Pro Rounded", "ui-rounded", "Plus Jakarta Sans", -apple-system, sans-serif',
+  },
+  {
+    id: "humanist",
+    label: "Modern Humanist",
+    sample: "Plus Jakarta Sans",
+    sans: '"Plus Jakarta Sans", "Avenir Next", "Segoe UI", system-ui, sans-serif',
+    display: '"Plus Jakarta Sans", "Avenir Next", system-ui, sans-serif',
+  },
+  {
+    id: "editorial",
+    label: "Editorial Serif",
+    sample: "New York / Georgia Headings",
+    sans: '"Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, system-ui, sans-serif',
+    display: '"New York", "Iowan Old Style", Georgia, ui-serif, serif',
+  },
+  {
+    id: "system",
+    label: "Classic macOS",
+    sample: "SF Pro System Font",
+    sans: '-apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif',
+    display: '-apple-system, BlinkMacSystemFont, "SF Pro Display", system-ui, sans-serif',
+  },
+];
+
+export function resolveTheme(themeId: string, customThemes: ThemeTokens[]): ThemeTokens {
+  return (
+    customThemes.find((t) => t.id === themeId) ??
+    BUILTIN_THEMES.find((t) => t.id === themeId) ??
+    BUILTIN_THEMES[0]
+  );
+}
+
+export function validateThemeJson(raw: unknown): ThemeTokens {
+  if (!raw || typeof raw !== "object") {
+    throw new Error("Theme JSON must be an object.");
+  }
+  const obj = raw as Partial<ThemeTokens>;
+  if (!obj.id || typeof obj.id !== "string") throw new Error("Theme requires string 'id'.");
+  if (!obj.name || typeof obj.name !== "string") throw new Error("Theme requires string 'name'.");
+  if (obj.appearance !== "dark" && obj.appearance !== "light") {
+    throw new Error("Theme 'appearance' must be 'dark' or 'light'.");
+  }
+  const requiredColorKeys: Array<keyof ThemeTokens["colors"]> = [
+    "bgCanvas",
+    "bgCard",
+    "bgCardMuted",
+    "bgRail",
+    "bgChrome",
+    "borderSubtle",
+    "textPrimary",
+    "textMuted",
+    "textOnRail",
+    "textOnAccent",
+    "accent",
+    "accentSoft",
+    "accentFeature",
+    "vaultAccent",
+    "warning",
+  ];
+  if (!obj.colors || typeof obj.colors !== "object") {
+    throw new Error("Theme requires 'colors' object.");
+  }
+  for (const key of requiredColorKeys) {
+    if (typeof obj.colors[key] !== "string" || !obj.colors[key]) {
+      throw new Error(`Theme colors.${key} must be a non-empty color string.`);
+    }
+  }
+  return {
+    id: obj.id,
+    name: obj.name,
+    appearance: obj.appearance,
+    colors: obj.colors,
+    radii: {
+      card: typeof obj.radii?.card === "number" ? obj.radii.card : 20,
+      pill: typeof obj.radii?.pill === "number" ? obj.radii.pill : 999,
+    },
+    spacing: {
+      cardPad: typeof obj.spacing?.cardPad === "number" ? obj.spacing.cardPad : 20,
+    },
+  };
+}
+
+function hexToRgb(hex: string): [number, number, number] | null {
+  const clean = hex.trim().replace("#", "");
+  if (!/^[0-9a-fA-F]{6}$/.test(clean)) return null;
+  return [
+    parseInt(clean.slice(0, 2), 16),
+    parseInt(clean.slice(2, 4), 16),
+    parseInt(clean.slice(4, 6), 16),
+  ];
+}
+
+function relLuminance([r, g, b]: [number, number, number]): number {
+  const f = (c: number) => {
+    const s = c / 255;
+    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+}
+
+export function contrastRatio(hexA: string, hexB: string): number {
+  const a = hexToRgb(hexA);
+  const b = hexToRgb(hexB);
+  if (!a || !b) return 0;
+  const la = relLuminance(a);
+  const lb = relLuminance(b);
+  const [hi, lo] = la >= lb ? [la, lb] : [lb, la];
+  return (hi + 0.05) / (lo + 0.05);
+}
+
+function bestTextForBackground(bgHex: string, preferred: string): string {
+  if (contrastRatio(preferred, bgHex) >= 4.5) return preferred;
+  const whiteRatio = contrastRatio("#ffffff", bgHex);
+  const darkRatio = contrastRatio("#0b0e18", bgHex);
+  return whiteRatio >= darkRatio ? "#ffffff" : "#0b0e18";
+}
+
+export function applyThemeCssVars(
+  theme: ThemeTokens,
+  density: "spacious" | "compact",
+  modeReactiveAccent: boolean,
+  mode: SlashMode,
+  fontPreset: FontPreset = "rounded",
+): void {
+  const root = document.documentElement;
+  const c = theme.colors;
+  let activeAccent = c.accent;
+  if (modeReactiveAccent) {
+    if (mode === "brief") activeAccent = c.accentFeature;
+    else if (mode === "deep") activeAccent = c.accent;
+    else if (mode === "ghost") activeAccent = c.textPrimary;
+  }
+
+  const activeTextOnAccent = bestTextForBackground(activeAccent, c.textOnAccent);
+  const font =
+    FONT_PRESET_OPTIONS.find((f) => f.id === fontPreset) ?? FONT_PRESET_OPTIONS[0];
+
+  root.style.setProperty("--bg-canvas", c.bgCanvas);
+  root.style.setProperty("--bg-card", c.bgCard);
+  root.style.setProperty("--bg-card-muted", c.bgCardMuted);
+  root.style.setProperty("--bg-rail", c.bgRail);
+  root.style.setProperty("--bg-chrome", c.bgChrome);
+  root.style.setProperty("--border-subtle", c.borderSubtle);
+  root.style.setProperty("--text-primary", c.textPrimary);
+  root.style.setProperty("--text-muted", c.textMuted);
+  root.style.setProperty("--text-on-rail", c.textOnRail);
+  root.style.setProperty("--text-on-accent", activeTextOnAccent);
+  root.style.setProperty("--accent", activeAccent);
+  root.style.setProperty("--accent-soft", c.accentSoft);
+  root.style.setProperty("--accent-feature", c.accentFeature);
+  root.style.setProperty("--vault-accent", c.vaultAccent);
+  root.style.setProperty("--warning", c.warning);
+  root.style.setProperty("--radius-card", `${theme.radii.card}px`);
+  root.style.setProperty("--radius-pill", `${theme.radii.pill}px`);
+  root.style.setProperty("--font-sans", font.sans);
+  root.style.setProperty("--font-display", font.display);
+  const pad = density === "compact" ? Math.max(12, theme.spacing.cardPad - 6) : theme.spacing.cardPad;
+  root.style.setProperty("--card-pad", `${pad}px`);
+  root.dataset.appearance = theme.appearance;
+}

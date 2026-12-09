@@ -1,0 +1,74 @@
+import { useEffect, useRef, useState } from "react";
+
+/**
+ * Continuous delta-time requestAnimationFrame stream smoother.
+ * Keeps a single loop alive across incoming chunks so tokens flow evenly on word
+ * boundaries instead of restarting or stuttering mid-sentence.
+ */
+export function useSmoothStream(targetText: string, active: boolean, reducedMotion: boolean): string {
+  const [displayed, setDisplayed] = useState(targetText);
+  const displayedLenRef = useRef(targetText.length);
+  const targetRef = useRef(targetText);
+  targetRef.current = targetText;
+
+  useEffect(() => {
+    if (!targetText) {
+      displayedLenRef.current = 0;
+      setDisplayed("");
+      return;
+    }
+    if (reducedMotion || !active) {
+      displayedLenRef.current = targetText.length;
+      setDisplayed(targetText);
+    }
+  }, [targetText, active, reducedMotion]);
+
+  useEffect(() => {
+    if (reducedMotion || !active) {
+      return;
+    }
+
+    let rafId = 0;
+    let lastTime = performance.now();
+    let carry = 0;
+
+    const tick = (now: number) => {
+      const dtSec = Math.min(0.05, Math.max(0.004, (now - lastTime) / 1000));
+      lastTime = now;
+
+      const target = targetRef.current;
+      const curLen = displayedLenRef.current;
+
+      if (curLen < target.length) {
+        const backlog = target.length - curLen;
+        // Scale reveal pace smoothly with buffered backlog while gliding at a comfortable base rate.
+        const charsPerSec = Math.min(950, 58 + backlog * 4.5);
+        carry += charsPerSec * dtSec;
+        const advance = Math.floor(carry);
+        if (advance >= 1) {
+          carry -= advance;
+          let nextLen = Math.min(target.length, curLen + advance);
+          // Nudge gently onto a whitespace boundary when close to keep whole words crisp.
+          if (nextLen < target.length) {
+            const lookahead = target.slice(nextLen, nextLen + 5);
+            const spaceOffset = lookahead.search(/\s/);
+            if (spaceOffset > 0 && spaceOffset <= 3) {
+              nextLen = Math.min(target.length, nextLen + spaceOffset);
+            }
+          }
+          displayedLenRef.current = nextLen;
+          setDisplayed(target.slice(0, nextLen));
+        }
+      }
+
+      rafId = window.requestAnimationFrame(tick);
+    };
+
+    rafId = window.requestAnimationFrame(tick);
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+    };
+  }, [active, reducedMotion]);
+
+  return reducedMotion || !active ? targetText : displayed;
+}

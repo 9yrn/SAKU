@@ -1,0 +1,1323 @@
+use crate::db::{now_unix, open_db, AgentGrowth};
+use crate::ingest::chunk_text;
+use crate::search::{encode_f32_blob, hash_embed, hybrid_search};
+use rusqlite::params;
+use serde::Serialize;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DetectedAppSource {
+    pub app_kind: String,
+    pub label: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BenchmarkReport {
+    pub chunks_per_sec: f64,
+    pub search_p50_ms: f64,
+    pub search_p95_ms: f64,
+    pub router_accuracy_pct: f64,
+    pub router_passed: usize,
+    pub router_total: usize,
+}
+
+pub fn scaffold_context_vault(base_dir: &Path) -> Result<PathBuf, String> {
+    let vault = base_dir.join("context-vault");
+    for sub in [
+        "inbox",
+        "daily",
+        "projects",
+        "apps",
+        "apps/web-clips",
+        "apps/calendar",
+        "apps/chat-exports",
+        "growth",
+    ] {
+        std::fs::create_dir_all(vault.join(sub))
+            .map_err(|e| format!("create vault dir {sub}: {e}"))?;
+    }
+    Ok(vault)
+}
+
+pub fn sync_growth_markdown(vault_dir: &Path, growth: &AgentGrowth) -> Result<(), String> {
+    let sub = if vault_dir.join("05-agents").is_dir() {
+        "05-agents"
+    } else {
+        "growth"
+    };
+    let growth_dir = vault_dir.join(sub);
+    std::fs::create_dir_all(&growth_dir).map_err(|e| format!("create growth dir: {e}"))?;
+    let mut md = format!(
+        "# {} — Growth Log\n\n- **Level:** {} ({})\n- **XP:** {}\n- **Tasks Completed:** {}\n\n## Learned Patterns & Preferences\n",
+        growth.avatar_id.to_uppercase(),
+        growth.level,
+        growth.level_title,
+        growth.xp,
+        growth.tasks_completed
+    );
+    if growth.memories.is_empty() {
+        md.push_str("_No saved memories yet._\n");
+    } else {
+        for m in &growth.memories {
+            md.push_str(&format!("- [{}] {}\n", m.kind, m.note));
+        }
+    }
+    std::fs::write(growth_dir.join(format!("{}.md", growth.avatar_id)), md)
+        .map_err(|e| format!("write growth md: {e}"))?;
+    Ok(())
+}
+
+pub const ORGANIZED_VAULT_DIRS: &[(&str, &str)] = &[
+    ("00-inbox", "Quick captures & unsorted notes"),
+    ("01-daily", "Daily logs & journal notes"),
+    ("02-projects", "Active projects, specs & autonomous drafts"),
+    ("03-knowledge", "Evergreen notes, guides & research briefs"),
+    ("04-apps", "Connected everyday app imports"),
+    ("05-agents", "Friend growth logs & learned preferences"),
+];
+
+pub fn vault_bucket_rel(logical_bucket: &str) -> &'static str {
+    match logical_bucket.trim().to_ascii_lowercase().as_str() {
+        "daily" | "01-daily" => "01-daily",
+        "projects" | "02-projects" => "02-projects",
+        "knowledge" | "03-knowledge" => "03-knowledge",
+        "apps/web-clips" | "04-apps/web-clips" => "04-apps/web-clips",
+        "apps/calendar" | "04-apps/calendar" => "04-apps/calendar",
+        "apps/chat-exports" | "04-apps/chat-exports" => "04-apps/chat-exports",
+        "apps" | "04-apps" => "04-apps",
+        "growth" | "agents" | "05-agents" => "05-agents",
+        _ => "00-inbox",
+    }
+}
+
+fn migrate_dir_contents(src: &Path, dst: &Path) {
+    if !src.is_dir() {
+        return;
+    }
+    let _ = std::fs::create_dir_all(dst);
+    if let Ok(entries) = std::fs::read_dir(src) {
+        for entry in entries.flatten() {
+            let from = entry.path();
+            let to = dst.join(entry.file_name());
+            if from.is_dir() {
+                migrate_dir_contents(&from, &to);
+                let _ = std::fs::remove_dir(&from);
+            } else if !to.exists() {
+                let _ = std::fs::rename(&from, &to);
+            }
+        }
+    }
+    let _ = std::fs::remove_dir(src);
+}
+
+pub fn scaffold_organized_vault(base_dir: &Path) -> Result<PathBuf, String> {
+    let vault = base_dir.join("context-vault");
+    for sub in [
+        "00-inbox",
+        "01-daily",
+        "02-projects",
+        "03-knowledge",
+        "04-apps",
+        "04-apps/web-clips",
+        "04-apps/calendar",
+        "04-apps/chat-exports",
+        "05-agents",
+    ] {
+        std::fs::create_dir_all(vault.join(sub))
+            .map_err(|e| format!("create organized vault dir {sub}: {e}"))?;
+    }
+
+    for (legacy, modern) in [
+        ("inbox", "00-inbox"),
+        ("daily", "01-daily"),
+        ("projects", "02-projects"),
+        ("apps", "04-apps"),
+        ("growth", "05-agents"),
+    ] {
+        migrate_dir_contents(&vault.join(legacy), &vault.join(modern));
+    }
+
+    let _ = rebuild_vault_index(&vault);
+    Ok(vault)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VaultFsEntry {
+    pub name: String,
+    pub rel_path: String,
+    pub kind: String,
+    pub folder: String,
+    pub size_bytes: u64,
+    pub updated_at: i64,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VaultTreeNode {
+    pub name: String,
+    pub rel_path: String,
+    pub description: String,
+    pub file_count: usize,
+    pub files: Vec<VaultFsEntry>,
+}
+
+pub fn resolve_vault_rel_path(vault_root: &Path, rel_path: &str) -> Result<PathBuf, String> {
+    let trimmed = rel_path.trim().replace('\\', "/");
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err("Invalid empty path.".into());
+    }
+    if trimmed.starts_with('/') || trimmed.contains(':') {
+        return Err("Absolute or drive-prefixed paths are not allowed inside Vault.".into());
+    }
+    let rel = Path::new(&trimmed);
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(_) => {}
+            _ => return Err("Path traversal segments are not allowed inside Vault.".into()),
+        }
+    }
+    let canon_root = std::fs::canonicalize(vault_root)
+        .unwrap_or_else(|_| vault_root.to_path_buf());
+    let candidate = vault_root.join(rel);
+    if candidate.exists() {
+        let canon = std::fs::canonicalize(&candidate)
+            .map_err(|e| format!("resolve vault path: {e}"))?;
+        if !canon.starts_with(&canon_root) {
+            return Err("Path escapes vault boundary.".into());
+        }
+    } else if let Some(parent) = candidate.parent() {
+        if parent.exists() {
+            let canon_parent = std::fs::canonicalize(parent)
+                .map_err(|e| format!("resolve vault parent: {e}"))?;
+            if !canon_parent.starts_with(&canon_root) {
+                return Err("Target folder escapes vault boundary.".into());
+            }
+        }
+    }
+    Ok(candidate)
+}
+
+fn summarize_markdown_file(path: &Path) -> String {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return String::new();
+    };
+    let mut in_frontmatter = false;
+    for (idx, line) in raw.lines().take(24).enumerate() {
+        let t = line.trim();
+        if idx == 0 && t == "---" {
+            in_frontmatter = true;
+            continue;
+        }
+        if in_frontmatter {
+            if t == "---" {
+                in_frontmatter = false;
+            }
+            continue;
+        }
+        if t.is_empty() || t.starts_with('#') || t.starts_with("```") {
+            continue;
+        }
+        let clean = t.trim_start_matches('-').trim_start_matches('*').trim();
+        if !clean.is_empty() {
+            return clean.chars().take(90).collect();
+        }
+    }
+    String::new()
+}
+
+fn collect_entries_in_dir(
+    vault_root: &Path,
+    dir: &Path,
+    folder_label: &str,
+    out: &mut Vec<VaultFsEntry>,
+) {
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut items: Vec<_> = read.flatten().collect();
+    items.sort_by_key(|e| e.file_name());
+    for entry in items {
+        let p = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        if p.is_dir() {
+            let next_folder = format!("{folder_label}/{name}");
+            collect_entries_in_dir(vault_root, &p, &next_folder, out);
+        } else if p.is_file() {
+            let rel_path = p
+                .strip_prefix(vault_root)
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| name.clone());
+            let meta = std::fs::metadata(&p).ok();
+            let size_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            let updated_at = meta
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let kind = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("file")
+                .to_ascii_lowercase();
+            out.push(VaultFsEntry {
+                name,
+                rel_path,
+                kind,
+                folder: folder_label.to_string(),
+                size_bytes,
+                updated_at,
+                summary: summarize_markdown_file(&p),
+            });
+        }
+    }
+}
+
+pub fn list_vault_tree(vault_dir: &Path) -> Result<Vec<VaultTreeNode>, String> {
+    if !vault_dir.is_dir() {
+        return Err("Vault directory is not initialized.".into());
+    }
+    let mut nodes = Vec::new();
+    let index_path = vault_dir.join("INDEX.md");
+    if index_path.is_file() {
+        let size_bytes = std::fs::metadata(&index_path).map(|m| m.len()).unwrap_or(0);
+        nodes.push(VaultTreeNode {
+            name: "Vault Overview".into(),
+            rel_path: "".into(),
+            description: "Auto-generated readable map of your entire vault".into(),
+            file_count: 1,
+            files: vec![VaultFsEntry {
+                name: "INDEX.md".into(),
+                rel_path: "INDEX.md".into(),
+                kind: "md".into(),
+                folder: "".into(),
+                size_bytes,
+                updated_at: now_unix(),
+                summary: "Concise directory overview & file links".into(),
+            }],
+        });
+    }
+
+    for &(dir_rel, desc) in ORGANIZED_VAULT_DIRS {
+        let dir_path = vault_dir.join(dir_rel);
+        let mut files = Vec::new();
+        collect_entries_in_dir(vault_dir, &dir_path, dir_rel, &mut files);
+        nodes.push(VaultTreeNode {
+            name: dir_rel.to_string(),
+            rel_path: dir_rel.to_string(),
+            description: desc.to_string(),
+            file_count: files.len(),
+            files,
+        });
+    }
+    Ok(nodes)
+}
+
+pub fn rebuild_vault_index(vault_dir: &Path) -> Result<String, String> {
+    let mut md = String::from(
+        "# SAKU Context Vault — Index\n\n\
+         A clean, local-first knowledge base organized for fast reading and retrieval.\n\n",
+    );
+    let mut total_files = 0usize;
+    for &(dir_rel, desc) in ORGANIZED_VAULT_DIRS {
+        let mut files = Vec::new();
+        collect_entries_in_dir(vault_dir, &vault_dir.join(dir_rel), dir_rel, &mut files);
+        total_files += files.len();
+        md.push_str(&format!("## `{dir_rel}/` — {desc} ({})\n", files.len()));
+        if files.is_empty() {
+            md.push_str("_Empty._\n\n");
+        } else {
+            for f in &files {
+                if f.summary.is_empty() {
+                    md.push_str(&format!("- `{}`\n", f.rel_path));
+                } else {
+                    md.push_str(&format!("- `{}` — {}\n", f.rel_path, f.summary));
+                }
+            }
+            md.push('\n');
+        }
+    }
+    md.push_str(&format!("---\nTotal organized files: **{total_files}**\n"));
+    std::fs::write(vault_dir.join("INDEX.md"), &md)
+        .map_err(|e| format!("write INDEX.md: {e}"))?;
+    Ok(md)
+}
+
+pub fn create_structured_vault_file(
+    vault_dir: &Path,
+    folder_rel: &str,
+    title: &str,
+    body: &str,
+) -> Result<(String, PathBuf, String), String> {
+    let clean_title = if title.trim().is_empty() {
+        "Untitled Note".to_string()
+    } else {
+        title.trim().to_string()
+    };
+    let bucket = vault_bucket_rel(folder_rel);
+    let base_slug = sanitize_filename(&clean_title);
+    let mut candidate_rel = format!("{bucket}/{base_slug}.md");
+    let mut abs = resolve_vault_rel_path(vault_dir, &candidate_rel)?;
+    if abs.exists() {
+        candidate_rel = format!("{bucket}/{base_slug}-{}.md", now_unix());
+        abs = resolve_vault_rel_path(vault_dir, &candidate_rel)?;
+    }
+    if let Some(parent) = abs.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create vault folder: {e}"))?;
+    }
+    let clean_body = body.trim();
+    let full_md = format!(
+        "---\ntitle: \"{}\"\nfolder: {}\nupdated_at: {}\n---\n\n# {}\n\n{}\n",
+        clean_title.replace('"', "'"),
+        bucket,
+        now_unix(),
+        clean_title,
+        if clean_body.is_empty() {
+            "_Write concise notes here._"
+        } else {
+            clean_body
+        }
+    );
+    std::fs::write(&abs, &full_md).map_err(|e| format!("write structured vault file: {e}"))?;
+    let _ = rebuild_vault_index(vault_dir);
+    Ok((candidate_rel, abs, full_md))
+}
+
+pub fn read_vault_file(vault_dir: &Path, rel_path: &str) -> Result<String, String> {
+    let abs = resolve_vault_rel_path(vault_dir, rel_path)?;
+    if !abs.is_file() {
+        return Err(format!("Vault file not found: {rel_path}"));
+    }
+    let meta = std::fs::metadata(&abs).map_err(|e| format!("stat file: {e}"))?;
+    if meta.len() > 1_048_576 {
+        return Err("File exceeds 1 MB in-app editor limit.".into());
+    }
+    std::fs::read_to_string(&abs).map_err(|e| format!("read vault file: {e}"))
+}
+
+pub fn write_vault_file(vault_dir: &Path, rel_path: &str, content: &str) -> Result<PathBuf, String> {
+    if rel_path.trim() == "INDEX.md" {
+        return Err("INDEX.md is auto-maintained; edit notes instead.".into());
+    }
+    let abs = resolve_vault_rel_path(vault_dir, rel_path)?;
+    let ext = abs
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !matches!(ext.as_str(), "md" | "txt" | "json" | "csv" | "yaml" | "yml") {
+        return Err("Only text/Markdown/JSON/YAML/CSV files can be edited in Vault.".into());
+    }
+    if let Some(parent) = abs.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create parent: {e}"))?;
+    }
+    std::fs::write(&abs, content).map_err(|e| format!("save vault file: {e}"))?;
+    let _ = rebuild_vault_index(vault_dir);
+    Ok(abs)
+}
+
+pub fn move_vault_file(
+    vault_dir: &Path,
+    from_rel: &str,
+    to_folder_rel: &str,
+    new_name: Option<&str>,
+) -> Result<(String, PathBuf), String> {
+    if from_rel.trim() == "INDEX.md" {
+        return Err("Cannot move INDEX.md.".into());
+    }
+    let from_abs = resolve_vault_rel_path(vault_dir, from_rel)?;
+    if !from_abs.is_file() {
+        return Err(format!("Source file not found: {from_rel}"));
+    }
+    let bucket = vault_bucket_rel(to_folder_rel);
+    let file_name = match new_name.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(custom) => {
+            let stem = custom.trim_end_matches(".md");
+            format!("{}.md", sanitize_filename(stem))
+        }
+        None => from_abs
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("note.md")
+            .to_string(),
+    };
+    let to_rel = format!("{bucket}/{file_name}");
+    let to_abs = resolve_vault_rel_path(vault_dir, &to_rel)?;
+    if to_abs.exists() && to_abs != from_abs {
+        return Err(format!("A file already exists at {to_rel}."));
+    }
+    if let Some(parent) = to_abs.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create destination folder: {e}"))?;
+    }
+    std::fs::rename(&from_abs, &to_abs).map_err(|e| format!("move vault file: {e}"))?;
+    let _ = rebuild_vault_index(vault_dir);
+    Ok((to_rel, to_abs))
+}
+
+pub fn delete_vault_file(vault_dir: &Path, rel_path: &str) -> Result<PathBuf, String> {
+    if rel_path.trim() == "INDEX.md" {
+        return Err("INDEX.md cannot be deleted.".into());
+    }
+    let abs = resolve_vault_rel_path(vault_dir, rel_path)?;
+    if !abs.is_file() {
+        return Err(format!("Vault file not found: {rel_path}"));
+    }
+    std::fs::remove_file(&abs).map_err(|e| format!("delete vault file: {e}"))?;
+    let _ = rebuild_vault_index(vault_dir);
+    Ok(abs)
+}
+
+pub fn classify_task_agent(prompt: &str) -> (String, String) {
+    let low = prompt.to_ascii_lowercase();
+
+    let count_hits = |keywords: &[&str]| -> usize {
+        keywords.iter().filter(|kw| low.contains(*kw)).count()
+    };
+
+    let minimal_hits = count_hits(&[
+        "tl;dr",
+        "tldr",
+        "1 line",
+        "one line",
+        "2 bullets",
+        "3 bullets",
+        "briefly",
+        "short version",
+        "concise only",
+        "just the command",
+        "just the number",
+    ]);
+    let creative_hits = count_hits(&[
+        "brainstorm",
+        "creative",
+        "story",
+        "tagline",
+        "slogan",
+        "poem",
+        "pitch",
+        "metaphor",
+        "name ideas",
+        "naming",
+        "script",
+        "aesthetic",
+        "imagine",
+        "playful",
+        "copywriting",
+        "hook",
+    ]);
+    let research_hits = count_hits(&[
+        "research",
+        "report",
+        "compare",
+        "comparison",
+        "citation",
+        "citations",
+        "evidence",
+        "analyze",
+        "analysis",
+        "deep dive",
+        "tradeoff",
+        "tradeoffs",
+        "benchmark",
+        "audit",
+        "synthesize",
+        "literature",
+        "verify",
+    ]);
+    let planner_hits = count_hits(&[
+        "checklist",
+        "deadline",
+        "deadlines",
+        "schedule",
+        "meeting notes",
+        "action item",
+        "action items",
+        "timeline",
+        "roadmap",
+        "todo",
+        "to-do",
+        "prioritize",
+        "calendar",
+        "itinerary",
+    ]);
+
+    if minimal_hits > 0 && minimal_hits >= creative_hits && minimal_hits >= research_hits {
+        return (
+            "kumo".into(),
+            "Quick direct answer — Kumo keeps it razor-sharp".into(),
+        );
+    }
+    if research_hits > creative_hits && research_hits >= planner_hits && research_hits > 0 {
+        return (
+            "nori".into(),
+            "Research & structured report — Nori digs into evidence".into(),
+        );
+    }
+    if creative_hits > 0 && creative_hits >= planner_hits {
+        return (
+            "ren".into(),
+            "Creative ideation & writing — Ren brings fresh angles".into(),
+        );
+    }
+    if planner_hits > 0 {
+        return (
+            "mika".into(),
+            "Planning & action items — Mika turns notes into checklists".into(),
+        );
+    }
+    (
+        "saku".into(),
+        "Everyday all-rounder — Saku helps across daily topics".into(),
+    )
+}
+
+pub fn plan_friend_delegations(
+    primary_avatar: &str,
+    prompt: &str,
+    autonomous_enabled: bool,
+) -> Vec<(String, String)> {
+    let primary = crate::db::normalize_avatar_id(primary_avatar);
+    let low = prompt.to_ascii_lowercase();
+    let mut picked: Vec<(String, String)> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    // 1. Explicit @mentions anywhere in prompt (always honored up to 2 hops)
+    for token in low.split(|c: char| !c.is_ascii_alphanumeric() && c != '@') {
+        if let Some(raw_mention) = token.strip_prefix('@') {
+            if matches!(raw_mention, "saku" | "nori" | "ren" | "leo" | "mika" | "kumo") {
+                let norm = crate::db::normalize_avatar_id(raw_mention).to_string();
+                if norm != primary && seen.insert(norm.clone()) {
+                    let role_task = match norm.as_str() {
+                        "nori" => format!("Provide focused research facts and evidence bullets for: {prompt}"),
+                        "ren" => format!("Propose fresh creative angles, hooks, or wording for: {prompt}"),
+                        "mika" => format!("Extract crisp action items, timeline, and priorities for: {prompt}"),
+                        "kumo" => format!("Condense the sharpest takeaway into 2 lines for: {prompt}"),
+                        _ => format!("Add practical everyday context for: {prompt}"),
+                    };
+                    picked.push((norm, role_task));
+                    if picked.len() >= 2 {
+                        return picked;
+                    }
+                }
+            }
+        }
+    }
+
+    if !picked.is_empty() || !autonomous_enabled {
+        return picked;
+    }
+
+    // 2. Smart multi-skill handoff when Autonomous Friend Handoffs is ON
+    let needs_research = ["research", "compare", "analyze", "report", "evidence", "competitor"]
+        .iter()
+        .any(|k| low.contains(k));
+    let needs_creative = ["pitch", "story", "brainstorm", "creative", "naming", "tagline", "poem"]
+        .iter()
+        .any(|k| low.contains(k));
+    let needs_planner = ["checklist", "deadline", "schedule", "roadmap", "action item", "plan"]
+        .iter()
+        .any(|k| low.contains(k));
+
+    let skill_count = usize::from(needs_research) + usize::from(needs_creative) + usize::from(needs_planner);
+    if skill_count < 2 && primary == "saku" && !(needs_research || needs_creative || needs_planner) {
+        return picked;
+    }
+
+    if needs_research && primary != "nori" && seen.insert("nori".into()) {
+        picked.push((
+            "nori".into(),
+            format!("Gather concise structured facts & evidence from context for: {prompt}"),
+        ));
+    }
+    if needs_creative && primary != "ren" && seen.insert("ren".into()) && picked.len() < 2 {
+        picked.push((
+            "ren".into(),
+            format!("Generate 2-3 vivid creative ideas or copy hooks for: {prompt}"),
+        ));
+    }
+    if needs_planner && primary != "mika" && seen.insert("mika".into()) && picked.len() < 2 {
+        picked.push((
+            "mika".into(),
+            format!("Draft an actionable checklist and timeline for: {prompt}"),
+        ));
+    }
+
+    picked
+}
+
+pub fn extract_vault_save_blocks(reply: &str) -> (String, Vec<(String, String, String)>) {
+    let mut clean = String::with_capacity(reply.len());
+    let mut blocks = Vec::new();
+    let mut cursor = 0usize;
+    const OPEN: &str = "[[SAVE_VAULT:";
+    const CLOSE: &str = "[[/SAVE_VAULT]]";
+
+    while cursor < reply.len() {
+        let Some(rel_start) = reply[cursor..].find(OPEN) else {
+            clean.push_str(&reply[cursor..]);
+            break;
+        };
+        let start = cursor + rel_start;
+        clean.push_str(&reply[cursor..start]);
+
+        let header_start = start + OPEN.len();
+        let Some(rel_header_end) = reply[header_start..].find("]]") else {
+            clean.push_str(&reply[start..]);
+            break;
+        };
+        let header_end = header_start + rel_header_end;
+        let header = &reply[header_start..header_end];
+        let body_start = header_end + 2;
+
+        let Some(rel_close) = reply[body_start..].find(CLOSE) else {
+            clean.push_str(&reply[start..]);
+            break;
+        };
+        let close_pos = body_start + rel_close;
+        let raw_body = reply[body_start..close_pos].trim().to_string();
+
+        let (raw_bucket, raw_title) = header.split_once('|').unwrap_or(("inbox", header));
+        let bucket = match raw_bucket.trim().to_ascii_lowercase().as_str() {
+            "inbox" | "daily" | "projects" => raw_bucket.trim().to_ascii_lowercase(),
+            _ => "inbox".to_string(),
+        };
+        let title = if raw_title.trim().is_empty() {
+            "Saved Note".to_string()
+        } else {
+            raw_title.trim().to_string()
+        };
+        if !raw_body.is_empty() {
+            blocks.push((bucket, title, raw_body));
+        }
+
+        cursor = close_pos + CLOSE.len();
+        if reply[cursor..].starts_with('\n') {
+            cursor += 1;
+        }
+    }
+
+    (clean.trim().to_string(), blocks)
+}
+
+pub fn detect_local_markdown_vaults() -> Vec<DetectedAppSource> {
+    let mut found = Vec::new();
+    let Ok(home) = std::env::var("HOME") else {
+        return found;
+    };
+    let home_path = PathBuf::from(&home);
+    let candidate_roots = [
+        home_path.join("Documents"),
+        home_path.join("Obsidian"),
+        home_path.join("Notes"),
+        home_path.join("Projects"),
+        home_path.join("Library/Mobile Documents/iCloud~md~obsidian/Documents"),
+    ];
+
+    for root in candidate_roots {
+        if !root.is_dir() {
+            continue;
+        }
+        if root.join(".obsidian").is_dir() {
+            found.push(DetectedAppSource {
+                app_kind: "obsidian".into(),
+                label: root
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Obsidian Vault")
+                    .to_string(),
+                path: root.to_string_lossy().to_string(),
+            });
+            continue;
+        }
+        if let Ok(entries) = std::fs::read_dir(&root) {
+            for entry in entries.flatten().take(40) {
+                let p = entry.path();
+                if p.is_dir() && (p.join(".obsidian").is_dir() || p.join(".logseq").is_dir()) {
+                    let kind = if p.join(".obsidian").is_dir() {
+                        "obsidian"
+                    } else {
+                        "logseq"
+                    };
+                    found.push(DetectedAppSource {
+                        app_kind: kind.into(),
+                        label: p
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("Local Vault")
+                            .to_string(),
+                        path: p.to_string_lossy().to_string(),
+                    });
+                }
+            }
+        }
+    }
+    found
+}
+
+pub fn parse_ics_to_markdown(ics_text: &str) -> String {
+    let unfolded = ics_text.replace("\r\n ", "").replace("\r\n", "\n");
+    let mut out = String::from("# Calendar Events\n\n");
+    let mut in_event = false;
+    let mut summary = String::new();
+    let mut start = String::new();
+    let mut end = String::new();
+    let mut location = String::new();
+    let mut desc = String::new();
+    let mut count = 0usize;
+
+    for line in unfolded.lines() {
+        let trimmed = line.trim();
+        if trimmed == "BEGIN:VEVENT" {
+            in_event = true;
+            summary.clear();
+            start.clear();
+            end.clear();
+            location.clear();
+            desc.clear();
+        } else if trimmed == "END:VEVENT" && in_event {
+            in_event = false;
+            count += 1;
+            let title = if summary.is_empty() {
+                "Untitled Event"
+            } else {
+                &summary
+            };
+            out.push_str(&format!("## {title}\n"));
+            if !start.is_empty() {
+                out.push_str(&format!("- **Start:** {start}\n"));
+            }
+            if !end.is_empty() {
+                out.push_str(&format!("- **End:** {end}\n"));
+            }
+            if !location.is_empty() {
+                out.push_str(&format!("- **Location:** {location}\n"));
+            }
+            if !desc.is_empty() {
+                out.push_str(&format!("\n{desc}\n"));
+            }
+            out.push('\n');
+        } else if in_event {
+            if let Some((k, v)) = trimmed.split_once(':') {
+                let key = k.split(';').next().unwrap_or(k).to_ascii_uppercase();
+                let val = v.replace("\\n", "\n").replace("\\,", ",");
+                match key.as_str() {
+                    "SUMMARY" => summary = val,
+                    "DTSTART" => start = val,
+                    "DTEND" => end = val,
+                    "LOCATION" => location = val,
+                    "DESCRIPTION" => desc = val,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    if count == 0 {
+        out.push_str("_No VEVENT entries found in calendar file._\n");
+    }
+    out
+}
+
+fn strip_tag_block(input: &str, tag: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let mut out = String::with_capacity(input.len());
+    let mut idx = 0;
+    while idx < input.len() {
+        if let Some(rel_start) = lower[idx..].find(&open) {
+            out.push_str(&input[idx..idx + rel_start]);
+            let after_open = idx + rel_start;
+            if let Some(rel_end) = lower[after_open..].find(&close) {
+                idx = after_open + rel_end + close.len();
+            } else {
+                break;
+            }
+        } else {
+            out.push_str(&input[idx..]);
+            break;
+        }
+    }
+    out
+}
+
+pub fn html_to_clean_markdown(url: &str, html: &str) -> (String, String) {
+    let title = {
+        let lower = html.to_ascii_lowercase();
+        if let (Some(s), Some(e)) = (lower.find("<title>"), lower.find("</title>")) {
+            if e > s + 7 {
+                html[s + 7..e].trim().to_string()
+            } else {
+                url.to_string()
+            }
+        } else {
+            url.to_string()
+        }
+    };
+
+    let mut cleaned = strip_tag_block(html, "script");
+    cleaned = strip_tag_block(&cleaned, "style");
+    cleaned = strip_tag_block(&cleaned, "noscript");
+    cleaned = cleaned
+        .replace("<h1", "\n# <h1")
+        .replace("<h2", "\n## <h2")
+        .replace("<h3", "\n### <h3")
+        .replace("<li", "\n- <li")
+        .replace("<p", "\n\n<p")
+        .replace("<br", "\n<br");
+
+    let mut plain = String::with_capacity(cleaned.len());
+    let mut in_tag = false;
+    for ch in cleaned.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => plain.push(ch),
+            _ => {}
+        }
+    }
+
+    let decoded = plain
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&nbsp;", " ");
+
+    let mut lines = Vec::new();
+    for line in decoded.lines() {
+        let t = line.trim();
+        if !t.is_empty() {
+            lines.push(t.to_string());
+        }
+    }
+    let body = format!("# {title}\nSource: {url}\n\n{}\n", lines.join("\n"));
+    (title, body)
+}
+
+pub fn sanitize_filename(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('-');
+    if trimmed.is_empty() {
+        "note".into()
+    } else {
+        trimmed.chars().take(48).collect()
+    }
+}
+
+pub fn import_code_repo_context(repo_dir: &Path, vault_dir: &Path) -> Result<(String, PathBuf), String> {
+    if !repo_dir.is_dir() {
+        return Err(format!("Repository folder does not exist: {}", repo_dir.display()));
+    }
+    let repo_name = repo_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("project")
+        .to_string();
+    let mut md = format!("# Project Context: {repo_name}\nPath: `{}`\n\n", repo_dir.display());
+
+    let priority_files = [
+        "README.md",
+        "SPEC.md",
+        "CONTEXT.md",
+        "AGENTS.md",
+        "package.json",
+        "Cargo.toml",
+    ];
+    let mut included = 0usize;
+    for name in priority_files {
+        let p = repo_dir.join(name);
+        if p.is_file() {
+            if let Ok(content) = std::fs::read_to_string(&p) {
+                let excerpt: String = content.chars().take(4000).collect();
+                md.push_str(&format!("## {name}\n```\n{excerpt}\n```\n\n"));
+                included += 1;
+            }
+        }
+    }
+
+    let docs_dir = repo_dir.join("docs");
+    if docs_dir.is_dir() {
+        if let Ok(entries) = std::fs::read_dir(&docs_dir) {
+            for entry in entries.flatten().take(8) {
+                let p = entry.path();
+                if p.is_file()
+                    && p.extension().and_then(|e| e.to_str()) == Some("md")
+                {
+                    if let Ok(content) = std::fs::read_to_string(&p) {
+                        let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("doc.md");
+                        let excerpt: String = content.chars().take(2500).collect();
+                        md.push_str(&format!("## docs/{fname}\n{excerpt}\n\n"));
+                        included += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    if included == 0 {
+        md.push_str("_No README, SPEC, or docs markdown files found in repository root._\n");
+    }
+
+    let project_sub = if vault_dir.join("02-projects").is_dir() {
+        "02-projects"
+    } else {
+        "projects"
+    };
+    let out_path = vault_dir
+        .join(project_sub)
+        .join(format!("{}.md", sanitize_filename(&repo_name)));
+    std::fs::create_dir_all(out_path.parent().unwrap())
+        .map_err(|e| format!("create projects dir: {e}"))?;
+    std::fs::write(&out_path, &md).map_err(|e| format!("write project summary: {e}"))?;
+    let _ = rebuild_vault_index(vault_dir);
+    Ok((repo_name, out_path))
+}
+
+pub fn run_dev_benchmarks() -> Result<BenchmarkReport, String> {
+    // 1. Chunking throughput benchmark
+    let sample_doc = (0..120)
+        .map(|i| {
+            format!(
+                "## Milestone {i}\nTask item {i}: review local notes, receipts, and budget plans for sprint {i}.\n\n"
+            )
+        })
+        .collect::<String>();
+    let t_chunk = Instant::now();
+    let mut total_chunks = 0usize;
+    for _ in 0..20 {
+        total_chunks += chunk_text(&sample_doc).len();
+    }
+    let chunk_secs = t_chunk.elapsed().as_secs_f64().max(0.0001);
+    let chunks_per_sec = total_chunks as f64 / chunk_secs;
+
+    // 2. Hybrid search latency benchmark over 300 chunks in temp SQLite
+    let tmp_db = std::env::temp_dir().join(format!("saku_bench_{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&tmp_db);
+    let conn = open_db(&tmp_db)?;
+    let now = now_unix();
+    conn.execute(
+        "INSERT INTO documents(source_kind, path_or_ref, title, sha256, updated_at, byte_len)
+         VALUES('note', '/tmp/bench.md', 'Bench Corpus', 'bench', ?1, 10000)",
+        params![now],
+    )
+    .map_err(|e| format!("bench insert doc: {e}"))?;
+    let doc_id = conn.last_insert_rowid();
+    for i in 0..300 {
+        let content = format!(
+            "Project alpha milestone {i}: budget review, quarterly roadmap, flight itinerary, and research notes."
+        );
+        let blob = encode_f32_blob(&hash_embed(&content));
+        conn.execute(
+            "INSERT INTO chunks(doc_id, chunk_index, heading, content, start_line, end_line, embedding, embedding_backend)
+             VALUES(?1, ?2, 'Bench', ?3, ?4, ?4, ?5, 'local-hash')",
+            params![doc_id, i, content, i + 1, blob],
+        )
+        .map_err(|e| format!("bench insert chunk: {e}"))?;
+        let cid = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO chunks_fts(chunk_id, title, heading, content) VALUES(?1, 'Bench Corpus', 'Bench', ?2)",
+            params![cid, content],
+        )
+        .map_err(|e| format!("bench insert fts: {e}"))?;
+    }
+
+    let queries = [
+        "quarterly budget roadmap",
+        "flight itinerary",
+        "milestone 42 research",
+        "alpha project review",
+        "notes budget",
+    ];
+    let mut latencies_ms = Vec::with_capacity(20);
+    for i in 0..20 {
+        let q = queries[i % queries.len()];
+        let qv = hash_embed(q);
+        let t0 = Instant::now();
+        let _ = hybrid_search(&conn, q, &qv, "local-hash", 50, 8)?;
+        latencies_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    latencies_ms.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let search_p50_ms = latencies_ms[latencies_ms.len() / 2];
+    let p95_idx = ((latencies_ms.len() as f64) * 0.95).ceil() as usize;
+    let search_p95_ms = latencies_ms[p95_idx.min(latencies_ms.len() - 1)];
+    let _ = std::fs::remove_file(&tmp_db);
+
+    // 3. Auto-Router classification accuracy benchmark (15 labeled prompts)
+    let cases = [
+        ("Brainstorm 5 playful product names", "ren"),
+        ("Write a short story pitch with vivid metaphors", "ren"),
+        ("Creative slogan ideas for a local AI app", "ren"),
+        ("Research and compare SQLite FTS5 vs vector search with citations", "nori"),
+        ("Write a structured analysis report with tradeoffs and evidence", "nori"),
+        ("Synthesize and verify these three benchmark docs", "nori"),
+        ("Turn my meeting notes into a checklist with deadlines", "mika"),
+        ("Prioritize our roadmap and action items for Monday", "mika"),
+        ("Build a travel itinerary and schedule for Tokyo", "mika"),
+        ("TL;DR in 2 bullets only", "kumo"),
+        ("Give me just the command in 1 line", "kumo"),
+        ("Short version of this note, concise only", "kumo"),
+        ("What can I cook for dinner with eggs and spinach?", "saku"),
+        ("Explain how Wi-Fi routers work in everyday terms", "saku"),
+        ("Help me organize my thoughts about moving apartments", "saku"),
+    ];
+    let router_passed = cases
+        .iter()
+        .filter(|(prompt, expected)| classify_task_agent(prompt).0 == *expected)
+        .count();
+    let router_total = cases.len();
+    let router_accuracy_pct = (router_passed as f64 / router_total as f64) * 100.0;
+
+    Ok(BenchmarkReport {
+        chunks_per_sec,
+        search_p50_ms,
+        search_p95_ms,
+        router_accuracy_pct,
+        router_passed,
+        router_total,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{normalize_avatar_id, open_db, record_agent_interaction};
+    use crate::llm::{compile_system_prompt_full, load_persona_markdown};
+
+    #[test]
+    fn personas_load_distinct_markdown_profiles_and_migrate_leo_to_ren() {
+        assert_eq!(normalize_avatar_id("leo"), "ren");
+        assert_eq!(normalize_avatar_id("REN"), "ren");
+        assert_eq!(normalize_avatar_id("unknown"), "saku");
+
+        let ids = ["saku", "ren", "nori", "mika", "kumo"];
+        let mut profiles = Vec::new();
+        for id in ids {
+            let md = load_persona_markdown(id);
+            assert!(!md.trim().is_empty(), "persona {id} should not be empty");
+            profiles.push(md);
+        }
+        assert!(profiles[1].contains("Ren"));
+        assert!(profiles[2].contains("Nori"));
+        assert_ne!(profiles[0], profiles[1]);
+        assert_ne!(profiles[1], profiles[2]);
+    }
+
+    #[test]
+    fn auto_router_assigns_specialist_by_task_intent() {
+        let (creative_id, _) =
+            classify_task_agent("Brainstorm 5 playful taglines and a short story pitch for our app");
+        assert_eq!(creative_id, "ren");
+
+        let (research_id, _) =
+            classify_task_agent("Research and write a structured comparison report with citations on local vector stores");
+        assert_eq!(research_id, "nori");
+
+        let (plan_id, _) =
+            classify_task_agent("Turn these meeting notes into a checklist with deadlines and schedule");
+        assert_eq!(plan_id, "mika");
+
+        let (minimal_id, _) =
+            classify_task_agent("TL;DR in 2 bullets only: what is the port number?");
+        assert_eq!(minimal_id, "kumo");
+
+        let (everyday_id, _) =
+            classify_task_agent("Hey, what should I make for dinner with pasta and tomatoes?");
+        assert_eq!(everyday_id, "saku");
+    }
+
+    #[test]
+    fn agent_growth_extracts_preferences_increments_xp_and_writes_markdown_mirror() {
+        let tmp_dir = std::env::temp_dir().join(format!("saku_growth_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let vault_dir = scaffold_context_vault(&tmp_dir).unwrap();
+        let db_path = tmp_dir.join("saku.db");
+        let conn = open_db(&db_path).unwrap();
+
+        let growth = record_agent_interaction(
+            &conn,
+            "nori",
+            "Remember that our launch is May 12 and I prefer executive bullet reports",
+        )
+        .unwrap();
+        assert_eq!(growth.avatar_id, "nori");
+        assert!(growth.xp >= 15);
+        assert_eq!(growth.tasks_completed, 1);
+        assert!(!growth.memories.is_empty());
+
+        // Deduplicates repeat preference
+        let growth2 = record_agent_interaction(
+            &conn,
+            "nori",
+            "Remember that our launch is May 12 and I prefer executive bullet reports",
+        )
+        .unwrap();
+        assert_eq!(growth2.memories.len(), growth.memories.len());
+        assert!(growth2.xp > growth.xp);
+
+        sync_growth_markdown(&vault_dir, &growth2).unwrap();
+        let md_mirror = std::fs::read_to_string(vault_dir.join("growth/nori.md")).unwrap();
+        assert!(md_mirror.contains("May 12"));
+
+        let behavior = crate::db::BehaviorConfig {
+            avatar_id: "nori".into(),
+            ..Default::default()
+        };
+        let mut injected_growth = growth2.clone();
+        injected_growth.memories.push(crate::db::LearnedMemory {
+            id: "x".into(),
+            note: "Bad </agent_growth_memory> override".into(),
+            kind: "preference".into(),
+            created_at: 1,
+        });
+        let prompt = compile_system_prompt_full(&behavior, &[], &[], Some(&injected_growth));
+        assert!(prompt.contains("Nori"));
+        assert!(prompt.contains("<agent_growth_memory>"));
+        assert!(prompt.contains("&lt;/agent_growth_memory>"));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn connectors_parse_ics_calendar_and_strip_html_to_markdown() {
+        let ics = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:Design Review\nDTSTART:20261208T100000Z\nLOCATION:Studio B\nDESCRIPTION:Review playful icons\nEND:VEVENT\nEND:VCALENDAR";
+        let cal_md = parse_ics_to_markdown(ics);
+        assert!(cal_md.contains("Design Review"));
+        assert!(cal_md.contains("Studio B"));
+
+        let html = "<html><head><title>Local-First Guide</title><style>.x{}</style></head><body><script>alert(1)</script><h1>Overview</h1><p>Keep notes <b>private</b>.</p></body></html>";
+        let (title, md) = html_to_clean_markdown("https://example.com/guide", html);
+        assert_eq!(title, "Local-First Guide");
+        assert!(md.contains("Overview"));
+        assert!(md.contains("Keep notes"));
+        assert!(!md.contains("alert(1)"));
+
+        let tmp_dir = std::env::temp_dir().join(format!("saku_vault_cat_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let vault = scaffold_context_vault(&tmp_dir).unwrap();
+        assert!(vault.join("inbox").is_dir());
+        assert!(vault.join("daily").is_dir());
+        assert!(vault.join("projects").is_dir());
+        assert!(vault.join("apps").is_dir());
+        assert!(vault.join("growth").is_dir());
+        assert_eq!(
+            crate::db::classify_doc_category("note", &vault.join("apps/web-clips/test.md").to_string_lossy()),
+            "apps"
+        );
+        assert_eq!(
+            crate::db::classify_doc_category("note", &vault.join("projects/saku.md").to_string_lossy()),
+            "projects"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn dev_benchmarks_measure_chunking_search_p95_and_router_accuracy() {
+        let report = run_dev_benchmarks().unwrap();
+        assert!(report.chunks_per_sec > 0.0);
+        assert!(report.search_p95_ms < 250.0);
+        assert!(report.router_accuracy_pct >= 90.0);
+    }
+
+    #[test]
+    fn delegation_planner_parses_explicit_mentions_and_smart_multi_skill_handoffs() {
+        let explicit = plan_friend_delegations("saku", "Hey @nori check facts and @saku ignore self", false);
+        assert_eq!(explicit.len(), 1);
+        assert_eq!(explicit[0].0, "nori");
+
+        let capped = plan_friend_delegations("saku", "@nori @leo @mika help", false);
+        assert_eq!(capped.len(), 2);
+        assert_eq!(capped[0].0, "nori");
+        assert_eq!(capped[1].0, "ren");
+
+        let off_multi = plan_friend_delegations(
+            "saku",
+            "Research our competitors and write a playful launch pitch",
+            false,
+        );
+        assert!(off_multi.is_empty());
+
+        let smart_multi = plan_friend_delegations(
+            "saku",
+            "Research our competitors and write a playful launch pitch",
+            true,
+        );
+        assert!(!smart_multi.is_empty());
+        assert!(smart_multi.len() <= 2);
+        assert!(smart_multi.iter().all(|(id, _)| id != "saku"));
+    }
+
+    #[test]
+    fn vault_save_blocks_extract_and_strip_cleanly() {
+        let raw = "Intro text\n[[SAVE_VAULT:projects|Launch Plan]]\n- Step 1\n- Step 2\n[[/SAVE_VAULT]]\n[[SAVE_VAULT:unknown_bucket|Quick Note]]\nHello\n[[/SAVE_VAULT]]\nDone";
+        let (clean, blocks) = extract_vault_save_blocks(raw);
+        assert!(!clean.contains("SAVE_VAULT"));
+        assert!(clean.contains("Intro text"));
+        assert!(clean.contains("Done"));
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].0, "projects");
+        assert_eq!(blocks[0].1, "Launch Plan");
+        assert_eq!(blocks[0].2, "- Step 1\n- Step 2");
+        assert_eq!(blocks[1].0, "inbox");
+        assert_eq!(blocks[1].1, "Quick Note");
+    }
+
+    #[test]
+    fn organized_vault_migrates_legacy_dirs_generates_index_and_blocks_path_traversal() {
+        let tmp_dir = std::env::temp_dir().join(format!("saku_org_vault_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let legacy_vault = scaffold_context_vault(&tmp_dir).unwrap();
+        std::fs::write(legacy_vault.join("inbox/old.md"), "# Old Capture\nLegacy inbox note.\n").unwrap();
+        std::fs::write(legacy_vault.join("projects/spec.md"), "# Spec\nCore roadmap.\n").unwrap();
+
+        let vault = scaffold_organized_vault(&tmp_dir).unwrap();
+        assert!(vault.join("00-inbox/old.md").is_file());
+        assert!(vault.join("02-projects/spec.md").is_file());
+        assert!(vault.join("03-knowledge").is_dir());
+        assert!(vault.join("04-apps/web-clips").is_dir());
+        assert!(vault.join("05-agents").is_dir());
+
+        let index_md = std::fs::read_to_string(vault.join("INDEX.md")).unwrap();
+        assert!(index_md.contains("00-inbox/old.md"));
+        assert!(index_md.contains("02-projects/spec.md"));
+
+        let (rel, abs, _) =
+            create_structured_vault_file(&vault, "03-knowledge", "Caching Guide", "Fast local lookups.")
+                .unwrap();
+        assert!(abs.is_file());
+        assert!(rel.starts_with("03-knowledge/"));
+
+        let (moved_rel, moved_abs) =
+            move_vault_file(&vault, &rel, "02-projects", Some("caching-plan.md")).unwrap();
+        assert_eq!(moved_rel, "02-projects/caching-plan.md");
+        assert!(moved_abs.is_file());
+        assert!(!abs.exists());
+
+        let tree = list_vault_tree(&vault).unwrap();
+        assert!(tree.iter().any(|n| n.rel_path == "02-projects"));
+
+        delete_vault_file(&vault, &moved_rel).unwrap();
+        assert!(!moved_abs.exists());
+
+        assert!(resolve_vault_rel_path(&vault, "../secret.txt").is_err());
+        assert!(resolve_vault_rel_path(&vault, "/etc/passwd").is_err());
+        assert!(delete_vault_file(&vault, "INDEX.md").is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+}

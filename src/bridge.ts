@@ -1,0 +1,138 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type {
+  AgentGrowth,
+  ApiKeyStatus,
+  BehaviorConfig,
+  BenchmarkReport,
+  BootstrapState,
+  ChatMessage,
+  Citation,
+  ContextScope,
+  ConversationSummary,
+  DetectedAppSource,
+  PersonaDoc,
+  QuickAccessStatus,
+  RoutingConfig,
+  StreamEventPayload,
+  SyncResult,
+  UiPrefs,
+  VaultAuthStatus,
+  VaultTreeNode,
+  VerifyProviderResult,
+} from "./types";
+
+export const api = {
+  getBootstrap: () => invoke<BootstrapState>("get_bootstrap"),
+  addWatchedFolder: (folderPath: string) =>
+    invoke<SyncResult>("add_watched_folder", { folderPath }),
+  removeWatchedFolder: (folderPath: string) =>
+    invoke<SyncResult>("remove_watched_folder", { folderPath }),
+  resyncSources: () => invoke<SyncResult>("resync_sources"),
+  ingestDropboxText: (title: string, text: string) =>
+    invoke<SyncResult>("ingest_dropbox_text", { title, text }),
+  ingestDropboxFile: (filePath: string) =>
+    invoke<SyncResult>("ingest_dropbox_file", { filePath }),
+  ingestDropboxBytes: (title: string, ext: string, bytes: number[]) =>
+    invoke<SyncResult>("ingest_dropbox_bytes", { title, ext, bytes }),
+  deleteDocument: (docId: number) => invoke<SyncResult>("delete_document", { docId }),
+  updateBlocklist: (patterns: string[]) => invoke<string[]>("update_blocklist", { patterns }),
+  saveSettings: (payload: {
+    behavior?: BehaviorConfig;
+    routing?: RoutingConfig;
+    uiPrefs?: UiPrefs;
+  }) => invoke<void>("save_settings", payload),
+  saveApiKey: (provider: string, apiKey: string) =>
+    invoke<ApiKeyStatus[]>("save_api_key", { provider, apiKey }),
+  verifyProvider: (provider: string, apiKey?: string, baseUrl?: string) =>
+    invoke<VerifyProviderResult>("verify_provider", {
+      provider,
+      apiKey: apiKey ?? null,
+      baseUrl: baseUrl ?? null,
+    }),
+  disableProvider: (provider: string, clearKey: boolean) =>
+    invoke<BootstrapState>("disable_provider", { provider, clearKey }),
+  getConversationMessages: (conversationId: string) =>
+    invoke<ChatMessage[]>("get_conversation_messages", { conversationId }),
+  deleteConversation: (conversationId: string) =>
+    invoke<ConversationSummary[]>("delete_conversation", { conversationId }),
+  globalSearch: (query: string, recencyBias?: number) =>
+    invoke<Citation[]>("global_search", { query, recencyBias }),
+  sendChatMessage: (
+    conversationId: string,
+    prompt: string,
+    behavior: BehaviorConfig,
+    options?: {
+      providerOverride?: string;
+      modelOverride?: string;
+      contextScope?: ContextScope;
+      autoRoute?: boolean;
+      autonomousHandoffs?: boolean;
+      allowVaultWrites?: boolean;
+    },
+  ) =>
+    invoke<ChatMessage>("send_chat_message", {
+      conversationId,
+      prompt,
+      behavior,
+      providerOverride: options?.providerOverride ?? null,
+      modelOverride: options?.modelOverride ?? null,
+      contextScope: options?.contextScope ?? null,
+      autoRoute: options?.autoRoute ?? null,
+      autonomousHandoffs: options?.autonomousHandoffs ?? null,
+      allowVaultWrites: options?.allowVaultWrites ?? null,
+    }),
+  autoClassifyPrompt: (prompt: string) =>
+    invoke<{ avatar_id: string; reason: string }>("auto_classify_prompt", { prompt }),
+  getPersonaProfiles: () => invoke<PersonaDoc[]>("get_persona_profiles"),
+  teachFriendMemory: (avatarId: string, note: string) =>
+    invoke<AgentGrowth[]>("teach_friend_memory", { avatarId, note }),
+  deleteFriendMemory: (avatarId: string, memoryId: string) =>
+    invoke<AgentGrowth[]>("delete_friend_memory", { avatarId, memoryId }),
+  detectEverydaySources: () => invoke<DetectedAppSource[]>("detect_everyday_sources"),
+  connectWebUrl: (url: string) => invoke<SyncResult>("connect_web_url", { url }),
+  importAppContextFile: (appKind: string, filePath: string) =>
+    invoke<SyncResult>("import_app_context_file", { appKind, filePath }),
+  connectCodeProject: (folderPath: string) =>
+    invoke<SyncResult>("connect_code_project", { folderPath }),
+  captureDailyNote: (title: string, text: string, bucket?: string) =>
+    invoke<SyncResult>("capture_daily_note", { title, text, bucket: bucket ?? null }),
+  runBenchmarks: () => invoke<BenchmarkReport>("run_benchmarks"),
+  toggleQuickWindow: () => invoke<void>("toggle_quick_window"),
+  openMainWindow: () => invoke<void>("open_main_window"),
+  configureQuickAccess: (menuBarEnabled: boolean, shortcutEnabled: boolean) =>
+    invoke<QuickAccessStatus>("configure_quick_access", { menuBarEnabled, shortcutEnabled }),
+  vaultAuthStatus: () => invoke<VaultAuthStatus>("vault_auth_status"),
+  vaultAuthSetup: (passcode: string, autoLockMinutes: number, shieldAiWhenLocked: boolean) =>
+    invoke<VaultAuthStatus>("vault_auth_setup", {
+      passcode,
+      autoLockMinutes,
+      shieldAiWhenLocked,
+    }),
+  vaultAuthUnlock: (passcode: string) =>
+    invoke<VaultAuthStatus>("vault_auth_unlock", { passcode }),
+  vaultAuthLock: () => invoke<VaultAuthStatus>("vault_auth_lock"),
+  vaultAuthUpdatePolicy: (autoLockMinutes: number, shieldAiWhenLocked: boolean) =>
+    invoke<VaultAuthStatus>("vault_auth_update_policy", {
+      autoLockMinutes,
+      shieldAiWhenLocked,
+    }),
+  vaultAuthDisable: (currentPasscode: string) =>
+    invoke<VaultAuthStatus>("vault_auth_disable", { currentPasscode }),
+  vaultListTree: () => invoke<VaultTreeNode[]>("vault_list_tree"),
+  vaultReadFile: (relPath: string) => invoke<string>("vault_read_file", { relPath }),
+  vaultWriteFile: (relPath: string, content: string) =>
+    invoke<VaultTreeNode[]>("vault_write_file", { relPath, content }),
+  vaultCreateFile: (folderRel: string, title: string, body: string) =>
+    invoke<[string, VaultTreeNode[]]>("vault_create_file", { folderRel, title, body }),
+  vaultMoveFile: (fromRel: string, toFolderRel: string, newName?: string) =>
+    invoke<[string, VaultTreeNode[]]>("vault_move_file", {
+      fromRel,
+      toFolderRel,
+      newName: newName ?? null,
+    }),
+  vaultDeleteFile: (relPath: string) => invoke<VaultTreeNode[]>("vault_delete_file", { relPath }),
+  vaultRebuildIndex: () => invoke<VaultTreeNode[]>("vault_rebuild_index"),
+  onChatStream: (handler: (payload: StreamEventPayload) => void): Promise<UnlistenFn> =>
+    listen<StreamEventPayload>("saku://chat-stream", (e) => handler(e.payload)),
+};

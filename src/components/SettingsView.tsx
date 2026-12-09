@@ -1,0 +1,706 @@
+import React, { useEffect, useState } from "react";
+import {
+  CheckCircle2,
+  Cpu,
+  Download,
+  Gauge,
+  KeyRound,
+  Palette,
+  RefreshCw,
+  RotateCcw,
+  Sparkles,
+  Sprout,
+  Type,
+  Upload,
+} from "lucide-react";
+import {
+  BUILTIN_THEMES,
+  FONT_PRESET_OPTIONS,
+  resolveTheme,
+  validateThemeJson,
+} from "../themes/presets";
+import type {
+  AgentGrowth,
+  ApiKeyStatus,
+  BenchmarkReport,
+  PersonaDoc,
+  ProviderId,
+  RoutingConfig,
+  ThemeTokens,
+  UiPrefs,
+  VerifyProviderResult,
+} from "../types";
+import { AvatarStudio } from "./AvatarStudio";
+
+export type SettingsTab = "ai" | "friends" | "appearance" | "benchmarks";
+
+interface SettingsViewProps {
+  routing: RoutingConfig;
+  apiKeys: ApiKeyStatus[];
+  uiPrefs: UiPrefs;
+  agentGrowth: AgentGrowth[];
+  personaDocs: PersonaDoc[];
+  initialTab?: SettingsTab;
+  onSaveRouting: (next: RoutingConfig) => Promise<void>;
+  onVerifyProvider: (
+    provider: ProviderId,
+    key?: string,
+    baseUrl?: string,
+  ) => Promise<VerifyProviderResult>;
+  onDisableProvider: (provider: ProviderId, clearKey: boolean) => Promise<void>;
+  onSaveUiPrefs: (next: UiPrefs) => Promise<void>;
+  onReplayOnboarding: () => void;
+  onRunBenchmarks: () => Promise<BenchmarkReport>;
+}
+
+const PROVIDER_META: Array<{
+  id: ProviderId;
+  title: string;
+  subtitle: string;
+  needsKey: boolean;
+}> = [
+  {
+    id: "ollama",
+    title: "Local Ollama",
+    subtitle: "Private on-device models running locally",
+    needsKey: false,
+  },
+  {
+    id: "openai",
+    title: "OpenAI",
+    subtitle: "GPT-4o, GPT-4.1 & OpenAI-compatible endpoints",
+    needsKey: true,
+  },
+  {
+    id: "anthropic",
+    title: "Anthropic",
+    subtitle: "Claude Sonnet & Haiku models",
+    needsKey: true,
+  },
+  {
+    id: "gemini",
+    title: "Google Gemini",
+    subtitle: "Gemini Flash, 4 & Gemma models",
+    needsKey: true,
+  },
+];
+
+export const SettingsView: React.FC<SettingsViewProps> = ({
+  routing,
+  apiKeys,
+  uiPrefs,
+  agentGrowth,
+  personaDocs,
+  initialTab = "ai",
+  onSaveRouting,
+  onVerifyProvider,
+  onDisableProvider,
+  onSaveUiPrefs,
+  onReplayOnboarding,
+  onRunBenchmarks,
+}) => {
+  const [tab, setTab] = useState<SettingsTab>(initialTab);
+  const [draftRouting, setDraftRouting] = useState<RoutingConfig>(routing);
+  const [keyInputs, setKeyInputs] = useState<Record<string, string>>({});
+  const [busyProvider, setBusyProvider] = useState<string | null>(null);
+  const [advancedJsonOpen, setAdvancedJsonOpen] = useState(false);
+  const [themeJsonInput, setThemeJsonInput] = useState("");
+  const [benchReport, setBenchReport] = useState<BenchmarkReport | null>(null);
+  const [benchBusy, setBenchBusy] = useState(false);
+  const [status, setStatus] = useState<string | null>(null);
+
+  useEffect(() => {
+    setDraftRouting(routing);
+  }, [routing]);
+
+  useEffect(() => {
+    setTab(initialTab);
+  }, [initialTab]);
+
+  const allThemes: ThemeTokens[] = [...BUILTIN_THEMES, ...uiPrefs.custom_themes];
+  const currentTheme = resolveTheme(uiPrefs.active_theme, uiPrefs.custom_themes);
+  const activePersonaDoc = personaDocs.find((p) => p.avatar_id === uiPrefs.default_avatar);
+  const activeGrowth = agentGrowth.find((g) => g.avatar_id === uiPrefs.default_avatar);
+
+  const verify = async (prov: ProviderId) => {
+    setBusyProvider(prov);
+    setStatus(null);
+    try {
+      const baseUrl =
+        prov === "ollama"
+          ? draftRouting.ollama_url
+          : prov === "openai"
+            ? draftRouting.openai_base_url
+            : undefined;
+      const res =
+        baseUrl !== undefined
+          ? await onVerifyProvider(prov, keyInputs[prov], baseUrl)
+          : await onVerifyProvider(prov, keyInputs[prov]);
+      setDraftRouting(res.routing);
+      setKeyInputs((prev) => ({ ...prev, [prov]: "" }));
+      setStatus(`${prov} enabled · ${res.models.length} viable models ready.`);
+    } catch (err) {
+      setStatus(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyProvider(null);
+    }
+  };
+
+  const selectModel = async (prov: ProviderId, model: string) => {
+    const next: RoutingConfig = {
+      ...draftRouting,
+      default_provider: prov,
+      default_model: model,
+      selected_models: { ...draftRouting.selected_models, [prov]: model },
+    };
+    setDraftRouting(next);
+    await onSaveRouting(next);
+    setStatus(`Selected ${model} for ${prov}.`);
+  };
+
+  const exportTheme = () => {
+    setThemeJsonInput(JSON.stringify(currentTheme, null, 2));
+    setStatus("Current theme JSON placed in editor below for copying.");
+  };
+
+  const importTheme = async () => {
+    try {
+      const parsed = validateThemeJson(JSON.parse(themeJsonInput));
+      const filtered = uiPrefs.custom_themes.filter((t) => t.id !== parsed.id);
+      await onSaveUiPrefs({
+        ...uiPrefs,
+        custom_themes: [...filtered, parsed],
+        active_theme: parsed.id,
+      });
+      setStatus(`Imported & activated theme "${parsed.name}".`);
+    } catch (err) {
+      setStatus(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  return (
+    <div className="bento-grid">
+      <div className="bento-card span-12" style={{ gap: "0.75rem" }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "0.75rem" }}>
+          <div>
+            <h1 className="display-title" style={{ fontSize: "1.45rem" }}>
+              Preferences
+            </h1>
+            <p className="muted-copy" style={{ margin: "0.2rem 0 0", fontSize: "0.84rem" }}>
+              Connect AI providers, read friend personas & growth, and customize layout & feel.
+            </p>
+          </div>
+          <div className="segmented-row" role="tablist" aria-label="Settings sections">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === "ai"}
+              className={`seg-btn ${tab === "ai" ? "active" : ""}`}
+              onClick={() => setTab("ai")}
+            >
+              <Cpu size={14} /> AI & Models
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === "friends"}
+              className={`seg-btn ${tab === "friends" ? "active" : ""}`}
+              onClick={() => setTab("friends")}
+            >
+              <Sparkles size={14} /> Friends & Avatars
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === "appearance"}
+              className={`seg-btn ${tab === "appearance" ? "active" : ""}`}
+              onClick={() => setTab("appearance")}
+            >
+              <Palette size={14} /> Appearance & General
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === "benchmarks"}
+              className={`seg-btn ${tab === "benchmarks" ? "active" : ""}`}
+              onClick={() => setTab("benchmarks")}
+            >
+              <Gauge size={14} /> Dev & Benchmarks
+            </button>
+          </div>
+        </div>
+
+        {status && (
+          <div className="pill" role="status" style={{ borderRadius: 12, padding: "0.5rem 0.8rem" }}>
+            {status}
+          </div>
+        )}
+      </div>
+
+      {tab === "ai" && (
+        <>
+          {PROVIDER_META.map((meta) => {
+            const st = apiKeys.find((k) => k.provider === meta.id);
+            const enabled = draftRouting.enabled_providers.includes(meta.id);
+            const models = draftRouting.provider_models[meta.id] ?? [];
+            const selectedModel = draftRouting.selected_models[meta.id] ?? models[0] ?? "";
+
+            return (
+              <section key={meta.id} className="bento-card span-6">
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: "0.5rem" }}>
+                  <div>
+                    <h2 className="section-title" style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                      <KeyRound size={15} /> {meta.title}
+                    </h2>
+                    <p className="muted-copy" style={{ margin: "0.2rem 0 0", fontSize: "0.8rem" }}>
+                      {meta.subtitle}
+                    </p>
+                  </div>
+                  <span className="pill">
+                    {enabled ? (
+                      <>
+                        <CheckCircle2 size={12} style={{ color: "var(--accent)" }} /> Enabled
+                      </>
+                    ) : (
+                      "Not enabled"
+                    )}
+                  </span>
+                </div>
+
+                {meta.id === "ollama" && (
+                  <label style={{ fontSize: "0.82rem", display: "grid", gap: "0.3rem" }}>
+                    Ollama URL
+                    <input
+                      className="field-input"
+                      value={draftRouting.ollama_url}
+                      onChange={(e) =>
+                        setDraftRouting({ ...draftRouting, ollama_url: e.target.value })
+                      }
+                    />
+                  </label>
+                )}
+
+                {meta.id === "openai" && (
+                  <label style={{ fontSize: "0.82rem", display: "grid", gap: "0.3rem" }}>
+                    OpenAI Base URL
+                    <input
+                      className="field-input"
+                      value={draftRouting.openai_base_url}
+                      onChange={(e) =>
+                        setDraftRouting({ ...draftRouting, openai_base_url: e.target.value })
+                      }
+                    />
+                  </label>
+                )}
+
+                {meta.needsKey && (
+                  <input
+                    type="password"
+                    className="field-input"
+                    placeholder={
+                      st?.configured
+                        ? `Configured (${st.hint}) — paste new key to replace`
+                        : `Enter ${meta.id} API key`
+                    }
+                    value={keyInputs[meta.id] ?? ""}
+                    onChange={(e) => setKeyInputs({ ...keyInputs, [meta.id]: e.target.value })}
+                  />
+                )}
+
+                <div style={{ display: "flex", gap: "0.45rem", flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    disabled={busyProvider === meta.id}
+                    onClick={() => verify(meta.id)}
+                  >
+                    <RefreshCw size={14} />
+                    {busyProvider === meta.id
+                      ? "Verifying..."
+                      : enabled
+                        ? `Refresh ${meta.id}`
+                        : `Verify & Enable ${meta.id}`}
+                  </button>
+                  {enabled && (
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      onClick={async () => {
+                        await onDisableProvider(meta.id, false);
+                        setStatus(`${meta.title} disabled.`);
+                      }}
+                    >
+                      Disable
+                    </button>
+                  )}
+                </div>
+
+                {enabled && models.length > 0 && (
+                  <div style={{ display: "grid", gap: "0.45rem" }}>
+                    <label style={{ fontSize: "0.82rem", display: "grid", gap: "0.3rem" }}>
+                      Default {meta.title} Model ({models.length} available)
+                      <select
+                        className="field-input"
+                        aria-label={`Default ${meta.id} model`}
+                        value={selectedModel}
+                        onChange={(e) => selectModel(meta.id, e.target.value)}
+                      >
+                        {models.map((m) => (
+                          <option key={m} value={m}>
+                            {m}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: "0.35rem", maxHeight: 88, overflowY: "auto" }}>
+                      {models.slice(0, 14).map((m) => (
+                        <button
+                          key={m}
+                          type="button"
+                          className={m === selectedModel ? "btn-primary" : "pill"}
+                          style={{ padding: "0.18rem 0.55rem", fontSize: "0.74rem" }}
+                          onClick={() => selectModel(meta.id, m)}
+                        >
+                          {m}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </section>
+            );
+          })}
+        </>
+      )}
+
+      {tab === "friends" && (
+        <>
+          <section className="bento-card span-12">
+            <AvatarStudio
+              activeFriendId={uiPrefs.default_avatar}
+              customizations={uiPrefs.avatar_customizations}
+              reducedMotion={uiPrefs.reduced_motion}
+              onSelectFriend={(id) => onSaveUiPrefs({ ...uiPrefs, default_avatar: id })}
+              onChangeCustomization={(id, next) =>
+                onSaveUiPrefs({
+                  ...uiPrefs,
+                  avatar_customizations: {
+                    ...uiPrefs.avatar_customizations,
+                    [id]: next,
+                  },
+                })
+              }
+            />
+          </section>
+
+          <section className="bento-card span-12">
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "0.5rem" }}>
+              <h2 className="section-title" style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                <Sprout size={16} /> Personality Markdown (`personas/{uiPrefs.default_avatar}.md`) & Growth
+              </h2>
+              {activeGrowth && (
+                <span className="pill">
+                  Lv.{activeGrowth.level} {activeGrowth.level_title} · {activeGrowth.xp} XP · {activeGrowth.tasks_completed} tasks
+                </span>
+              )}
+            </div>
+            <pre className="persona-md-preview">
+              {activePersonaDoc?.markdown ?? `Open personas/${uiPrefs.default_avatar}.md in the project root to customize or inspect this friend's full persona.`}
+            </pre>
+          </section>
+        </>
+      )}
+
+      {tab === "appearance" && (
+        <>
+          <section className="bento-card span-6">
+            <h2 className="section-title" style={{ display: "flex", gap: 6, alignItems: "center" }}>
+              <Palette size={16} /> Theme, Layout & Profile
+            </h2>
+
+            <label style={{ fontSize: "0.85rem", display: "grid", gap: "0.3rem" }}>
+              Display Name
+              <input
+                className="field-input"
+                placeholder="Your name"
+                value={uiPrefs.user_name}
+                onChange={(e) => onSaveUiPrefs({ ...uiPrefs, user_name: e.target.value })}
+              />
+            </label>
+
+            <div>
+              <div className="studio-label">Workspace Window Menu</div>
+              <div className="segmented-row" style={{ width: "100%" }}>
+                <button
+                  type="button"
+                  className={`seg-btn ${uiPrefs.workspace_layout !== "split" ? "active" : ""}`}
+                  style={{ flex: 1 }}
+                  onClick={() => onSaveUiPrefs({ ...uiPrefs, workspace_layout: "tabs" })}
+                >
+                  Tabbed Menu (Default)
+                </button>
+                <button
+                  type="button"
+                  className={`seg-btn ${uiPrefs.workspace_layout === "split" ? "active" : ""}`}
+                  style={{ flex: 1 }}
+                  onClick={() => onSaveUiPrefs({ ...uiPrefs, workspace_layout: "split" })}
+                >
+                  Multi-Window Split Grid
+                </button>
+              </div>
+            </div>
+
+            <div style={{ display: "grid", gap: "0.45rem" }}>
+              {allThemes.map((t) => {
+                const active = uiPrefs.active_theme === t.id;
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    className={active ? "btn-primary" : "btn-secondary"}
+                    style={{ justifyContent: "space-between" }}
+                    onClick={() => onSaveUiPrefs({ ...uiPrefs, active_theme: t.id })}
+                  >
+                    <span>{t.name}</span>
+                    <span style={{ display: "inline-flex", gap: 4 }}>
+                      <span style={{ width: 12, height: 12, borderRadius: 99, background: t.colors.bgCanvas, border: "1px solid currentColor" }} />
+                      <span style={{ width: 12, height: 12, borderRadius: 99, background: t.colors.accent }} />
+                      <span style={{ width: 12, height: 12, borderRadius: 99, background: t.colors.accentFeature }} />
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div style={{ display: "flex", justifyContent: "flex-start" }}>
+              <button type="button" className="btn-secondary" onClick={onReplayOnboarding}>
+                <RotateCcw size={14} /> Replay Onboarding Guide
+              </button>
+            </div>
+          </section>
+
+          <section className="bento-card span-6">
+            <h2 className="section-title" style={{ display: "flex", gap: 6, alignItems: "center" }}>
+              <Type size={16} /> Typography & Comfort
+            </h2>
+
+            <div style={{ display: "grid", gap: "0.4rem" }}>
+              {FONT_PRESET_OPTIONS.map((f) => (
+                <button
+                  key={f.id}
+                  type="button"
+                  className={uiPrefs.font_preset === f.id ? "btn-primary" : "btn-secondary"}
+                  style={{ justifyContent: "space-between" }}
+                  onClick={() => onSaveUiPrefs({ ...uiPrefs, font_preset: f.id })}
+                >
+                  <span>{f.label}</span>
+                  <span style={{ opacity: 0.78, fontSize: "0.76rem" }}>{f.sample}</span>
+                </button>
+              ))}
+            </div>
+
+            <div className="switch-list">
+              <button
+                type="button"
+                role="switch"
+                aria-checked={uiPrefs.density === "compact"}
+                className="switch-row"
+                onClick={() =>
+                  onSaveUiPrefs({
+                    ...uiPrefs,
+                    density: uiPrefs.density === "spacious" ? "compact" : "spacious",
+                  })
+                }
+              >
+                <span>Compact Density</span>
+                <span className={`ios-switch ${uiPrefs.density === "compact" ? "on" : ""}`} />
+              </button>
+
+              <button
+                type="button"
+                role="switch"
+                aria-checked={uiPrefs.mode_reactive_accent}
+                className="switch-row"
+                onClick={() =>
+                  onSaveUiPrefs({
+                    ...uiPrefs,
+                    mode_reactive_accent: !uiPrefs.mode_reactive_accent,
+                  })
+                }
+              >
+                <span>Mode-Reactive Accent</span>
+                <span className={`ios-switch ${uiPrefs.mode_reactive_accent ? "on" : ""}`} />
+              </button>
+
+              <button
+                type="button"
+                role="switch"
+                aria-checked={uiPrefs.reduced_motion}
+                className="switch-row"
+                onClick={() =>
+                  onSaveUiPrefs({ ...uiPrefs, reduced_motion: !uiPrefs.reduced_motion })
+                }
+              >
+                <span>Reduce Avatar & UI Motion</span>
+                <span className={`ios-switch ${uiPrefs.reduced_motion ? "on" : ""}`} />
+              </button>
+
+              <button
+                type="button"
+                role="switch"
+                aria-checked={uiPrefs.menu_bar_enabled ?? true}
+                className="switch-row"
+                onClick={() =>
+                  onSaveUiPrefs({
+                    ...uiPrefs,
+                    menu_bar_enabled: !(uiPrefs.menu_bar_enabled ?? true),
+                  })
+                }
+              >
+                <span>Menu Bar Quick Access Icon</span>
+                <span className={`ios-switch ${(uiPrefs.menu_bar_enabled ?? true) ? "on" : ""}`} />
+              </button>
+
+              <button
+                type="button"
+                role="switch"
+                aria-checked={uiPrefs.quick_shortcut_enabled ?? true}
+                className="switch-row"
+                onClick={() =>
+                  onSaveUiPrefs({
+                    ...uiPrefs,
+                    quick_shortcut_enabled: !(uiPrefs.quick_shortcut_enabled ?? true),
+                  })
+                }
+              >
+                <span>Global Quick Hotkey (Option+Space)</span>
+                <span className={`ios-switch ${(uiPrefs.quick_shortcut_enabled ?? true) ? "on" : ""}`} />
+              </button>
+
+              <button
+                type="button"
+                role="switch"
+                aria-checked={uiPrefs.autonomous_handoffs ?? true}
+                className="switch-row"
+                onClick={() =>
+                  onSaveUiPrefs({
+                    ...uiPrefs,
+                    autonomous_handoffs: !(uiPrefs.autonomous_handoffs ?? true),
+                  })
+                }
+              >
+                <span>Autonomous Friend Handoffs</span>
+                <span className={`ios-switch ${(uiPrefs.autonomous_handoffs ?? true) ? "on" : ""}`} />
+              </button>
+
+              <button
+                type="button"
+                role="switch"
+                aria-checked={uiPrefs.allow_vault_writes ?? true}
+                className="switch-row"
+                onClick={() =>
+                  onSaveUiPrefs({
+                    ...uiPrefs,
+                    allow_vault_writes: !(uiPrefs.allow_vault_writes ?? true),
+                  })
+                }
+              >
+                <span>Allow Local Vault Auto-Save</span>
+                <span className={`ios-switch ${(uiPrefs.allow_vault_writes ?? true) ? "on" : ""}`} />
+              </button>
+            </div>
+
+            <button
+              type="button"
+              className="btn-ghost"
+              style={{ alignSelf: "flex-start", fontSize: "0.8rem" }}
+              onClick={() => setAdvancedJsonOpen((v) => !v)}
+            >
+              {advancedJsonOpen ? "Hide Custom Theme JSON" : "Custom Theme JSON Import / Export"}
+            </button>
+
+            {advancedJsonOpen && (
+              <div style={{ display: "grid", gap: "0.5rem" }}>
+                <div style={{ display: "flex", gap: "0.5rem" }}>
+                  <button type="button" className="btn-secondary" onClick={exportTheme}>
+                    <Download size={14} /> Export Theme JSON
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    disabled={!themeJsonInput.trim()}
+                    onClick={importTheme}
+                  >
+                    <Upload size={14} /> Import JSON
+                  </button>
+                </div>
+                <textarea
+                  className="field-input"
+                  rows={5}
+                  placeholder="Paste ThemeTokens JSON here to import..."
+                  value={themeJsonInput}
+                  onChange={(e) => setThemeJsonInput(e.target.value)}
+                  style={{ fontFamily: "ui-monospace, SFMono-Regular, monospace", fontSize: "0.78rem" }}
+                />
+              </div>
+            )}
+          </section>
+        </>
+      )}
+
+      {tab === "benchmarks" && (
+        <section className="bento-card span-12">
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "0.5rem" }}>
+            <div>
+              <h2 className="section-title" style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                <Gauge size={16} /> Local Development Benchmarks
+              </h2>
+              <p className="muted-copy" style={{ margin: "0.2rem 0 0", fontSize: "0.82rem" }}>
+                Measure Markdown chunking throughput, SQLite hybrid search latency (p50 / p95), and Auto-Router classification accuracy.
+              </p>
+            </div>
+            <button
+              type="button"
+              className="btn-primary"
+              disabled={benchBusy}
+              onClick={async () => {
+                setBenchBusy(true);
+                try {
+                  const rep = await onRunBenchmarks();
+                  setBenchReport(rep);
+                } finally {
+                  setBenchBusy(false);
+                }
+              }}
+            >
+              <Gauge size={15} /> {benchBusy ? "Running..." : "Run Benchmarks"}
+            </button>
+          </div>
+
+          {benchReport && (
+            <div className="bench-grid">
+              <div className="bench-stat">
+                <div className="muted-copy" style={{ fontSize: "0.76rem" }}>Chunking Throughput</div>
+                <div style={{ fontWeight: 750, fontSize: "1.25rem" }}>
+                  {Math.round(benchReport.chunks_per_sec).toLocaleString()} chunks/s
+                </div>
+              </div>
+              <div className="bench-stat">
+                <div className="muted-copy" style={{ fontSize: "0.76rem" }}>Hybrid Search Latency</div>
+                <div style={{ fontWeight: 750, fontSize: "1.25rem" }}>
+                  p50 {benchReport.search_p50_ms.toFixed(2)} ms · p95 {benchReport.search_p95_ms.toFixed(2)} ms
+                </div>
+              </div>
+              <div className="bench-stat">
+                <div className="muted-copy" style={{ fontSize: "0.76rem" }}>Auto-Router Accuracy</div>
+                <div style={{ fontWeight: 750, fontSize: "1.25rem" }}>
+                  {benchReport.router_accuracy_pct.toFixed(0)}% ({benchReport.router_passed}/{benchReport.router_total})
+                </div>
+              </div>
+            </div>
+          )}
+        </section>
+      )}
+    </div>
+  );
+};

@@ -1,0 +1,26 @@
+[package]
+name = "saku"
+version = "0.1.0"
+description = "SAKU — Smart Adaptive Knowledge Unit"
+edition = "2021"
+
+[lib]
+name = "saku_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-dialog = ">=2.0.0, <2.7.0"
+tauri-plugin-global-shortcut = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+notify = "6"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+futures-util = "0.3"
+sha2 = "0.10"
+lopdf = "0.34"

@@ -1,0 +1,157 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#221842" />
+      <stop offset="55%" stop-color="#191233" />
+      <stop offset="100%" stop-color="#120C26" />
+    </linearGradient>
+    <radialGradient id="nebulaGlow" cx="50%" cy="46%" r="48%">
+      <stop offset="0%" stop-color="#7C5CFF" stop-opacity="0.34" />
+      <stop offset="100%" stop-color="#191233" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="ringGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#9A82FF" />
+      <stop offset="50%" stop-color="#C8B8FF" />
+      <stop offset="100%" stop-color="#8B6FFF" />
+    </linearGradient>
+    <linearGradient id="cupGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#C5B4FF" />
+      <stop offset="100%" stop-color="#8D73EE" />
+    </linearGradient>
+  </defs>
+
+  <!-- Cosmic Indigo Rounded Squircle -->
+  <rect x="40" y="40" width="944" height="944" rx="220" ry="220" fill="url(#bgGrad)" />
+  <rect x="40" y="40" width="944" height="944" rx="220" ry="220" fill="url(#nebulaGlow)" />
+
+  <!-- Subtle distant stars -->
+  <circle cx="240" cy="240" r="7" fill="#A68CFA" opacity="0.55" />
+  <circle cx="805" cy="645" r="6" fill="#FDE68A" opacity="0.6" />
+  <circle cx="205" cy="730" r="8" fill="#C4B5FD" opacity="0.45" />
+
+  <!-- Top-Right Gold 4-Point Sparkle -->
+  <path
+    d="M780 155 C789 216 808 235 869 244 C808 253 789 272 780 333 C771 272 752 253 691 244 C752 235 771 216 780 155 Z"
+    fill="#FDE68A"
+  />
+  <!-- Bottom-Right Lavender Sparkle -->
+  <path
+    d="M750 672 C756 704 766 714 798 720 C766 726 756 736 750 768 C744 736 734 726 702 720 C734 714 744 704 750 672 Z"
+    fill="#A68CFA"
+    opacity="0.88"
+  />
+  <!-- Left Lavender Sparkle -->
+  <path
+    d="M214 360 C219 384 227 392 251 397 C227 402 219 410 214 434 C209 410 201 402 177 397 C201 392 209 384 214 360 Z"
+    fill="#A68CFA"
+    opacity="0.72"
+  />
+
+  <!-- Back Arc of Tilted Planet Orbit Ring -->
+  <g transform="rotate(-14 512 520)">
+    <path
+      d="M 130 520 A 382 118 0 0 1 894 520"
+      fill="none"
+      stroke="url(#ringGrad)"
+      stroke-width="34"
+      stroke-linecap="round"
+      opacity="0.72"
+    />
+  </g>
+
+  <!-- Curly Cloud Hair Silhouette -->
+  <path
+    d="M286 500
+       C246 456 244 374 294 334
+       C300 264 362 210 434 224
+       C466 178 552 176 592 222
+       C664 214 724 270 726 338
+       C774 380 772 456 734 500
+       L702 584 L322 584 Z"
+    fill="#150F2A"
+    stroke="#A68CFA"
+    stroke-width="10"
+    stroke-linejoin="round"
+  />
+
+  <!-- Headphone Band -->
+  <path
+    d="M284 528 A 232 232 0 0 1 740 528"
+    fill="none"
+    stroke="#150F2A"
+    stroke-width="48"
+    stroke-linecap="round"
+  />
+  <path
+    d="M284 528 A 232 232 0 0 1 740 528"
+    fill="none"
+    stroke="#9F85FF"
+    stroke-width="24"
+    stroke-linecap="round"
+  />
+
+  <!-- Shoulders & Neck -->
+  <path
+    d="M446 672 L446 756 L300 842 C368 874 656 874 724 842 L578 756 L578 672 Z"
+    fill="#FFF8EC"
+    stroke="#150F2A"
+    stroke-width="22"
+    stroke-linejoin="round"
+  />
+
+  <!-- Face -->
+  <path
+    d="M324 502 C324 382 400 322 512 322 C624 322 700 382 700 502 C700 622 622 700 512 700 C402 700 324 622 324 502 Z"
+    fill="#FFF8EC"
+    stroke="#150F2A"
+    stroke-width="22"
+  />
+
+  <!-- Fluffy Bangs -->
+  <path
+    d="M324 472 C348 358 424 316 498 348 C536 314 614 326 654 374 C682 408 696 442 700 472
+       C646 410 584 404 532 442 C480 404 384 410 324 472 Z"
+    fill="#150F2A"
+  />
+
+  <!-- Plush Lavender Headphones -->
+  <rect x="242" y="458" width="90" height="148" rx="45" fill="url(#cupGrad)" stroke="#150F2A" stroke-width="20" />
+  <rect x="692" y="458" width="90" height="148" rx="45" fill="url(#cupGrad)" stroke="#150F2A" stroke-width="20" />
+  <rect x="266" y="492" width="16" height="72" rx="8" fill="#EDE9FE" opacity="0.7" />
+  <rect x="742" y="492" width="16" height="72" rx="8" fill="#EDE9FE" opacity="0.7" />
+
+  <!-- Cute Round Glasses -->
+  <g fill="none" stroke="#150F2A" stroke-width="20" stroke-linecap="round">
+    <circle cx="432" cy="526" r="58" fill="#FFFFFF" fill-opacity="0.22" />
+    <circle cx="592" cy="526" r="58" fill="#FFFFFF" fill-opacity="0.22" />
+    <path d="M490 524 Q512 512 534 524" />
+  </g>
+
+  <!-- Friendly Eyes & Blush & Smile -->
+  <circle cx="432" cy="526" r="18" fill="#150F2A" />
+  <circle cx="440" cy="518" r="6" fill="#FFFFFF" />
+  <circle cx="592" cy="526" r="18" fill="#150F2A" />
+  <circle cx="600" cy="518" r="6" fill="#FFFFFF" />
+  <ellipse cx="382" cy="586" rx="22" ry="11" fill="#F9A8D4" opacity="0.55" />
+  <ellipse cx="642" cy="586" rx="22" ry="11" fill="#F9A8D4" opacity="0.55" />
+  <path d="M474 614 Q512 648 550 614" fill="none" stroke="#150F2A" stroke-width="18" stroke-linecap="round" />
+
+  <!-- Front Arc of Tilted Planet Orbit Ring -->
+  <g transform="rotate(-14 512 520)">
+    <path
+      d="M 130 520 A 382 118 0 0 0 894 520"
+      fill="none"
+      stroke="url(#ringGrad)"
+      stroke-width="36"
+      stroke-linecap="round"
+    />
+    <path
+      d="M 168 552 A 340 94 0 0 0 856 552"
+      fill="none"
+      stroke="#EDE9FE"
+      stroke-width="7"
+      stroke-linecap="round"
+      opacity="0.6"
+    />
+  </g>
+</svg>
