@@ -1007,7 +1007,9 @@ pub fn run_dev_benchmarks() -> Result<BenchmarkReport, String> {
     let chunks_per_sec = total_chunks as f64 / chunk_secs;
 
     // 2. Hybrid search latency benchmark over 300 chunks in temp SQLite
-    let tmp_db = std::env::temp_dir().join(format!("saku_bench_{}.db", std::process::id()));
+    static BENCH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = BENCH_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_db = std::env::temp_dir().join(format!("saku_bench_{}_{seq}.db", std::process::id()));
     let _ = std::fs::remove_file(&tmp_db);
     let conn = open_db(&tmp_db)?;
     let now = now_unix();
@@ -1056,7 +1058,10 @@ pub fn run_dev_benchmarks() -> Result<BenchmarkReport, String> {
     let search_p50_ms = latencies_ms[latencies_ms.len() / 2];
     let p95_idx = ((latencies_ms.len() as f64) * 0.95).ceil() as usize;
     let search_p95_ms = latencies_ms[p95_idx.min(latencies_ms.len() - 1)];
+    drop(conn);
     let _ = std::fs::remove_file(&tmp_db);
+    let _ = std::fs::remove_file(tmp_db.with_extension("db-wal"));
+    let _ = std::fs::remove_file(tmp_db.with_extension("db-shm"));
 
     // 3. Auto-Router classification accuracy benchmark (15 labeled prompts)
     let cases = [

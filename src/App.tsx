@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
-import { MotionConfig } from "motion/react";
+import { MotionConfig, motion } from "motion/react";
 import {
   FolderKanban,
   Home,
@@ -787,6 +787,14 @@ export const App: React.FC = () => {
                   className={`rail-item ${view === item.id ? "active" : ""}`}
                   onClick={() => setView(item.id)}
                 >
+                  {view === item.id && (
+                    <motion.span
+                      layoutId="rail-active-pill"
+                      className="rail-active-pill"
+                      transition={{ type: "spring", duration: 0.32, bounce: 0.14 }}
+                      aria-hidden="true"
+                    />
+                  )}
                   {item.icon}
                   {uiPrefs.rail_expanded && <span>{item.label}</span>}
                 </button>
@@ -838,7 +846,8 @@ export const App: React.FC = () => {
           </header>
 
           <div className="view-scroll">
-            {view === "home" && (
+            <div key={view} className="view-transition-stage">
+              {view === "home" && (
               <HomeBentoView
                 userName={uiPrefs.user_name}
                 activeFriendId={uiPrefs.default_avatar}
@@ -1203,6 +1212,7 @@ export const App: React.FC = () => {
                 onRunBenchmarks={() => api.runBenchmarks()}
               />
             )}
+            </div>
           </div>
         </main>
 
@@ -1251,7 +1261,7 @@ export const App: React.FC = () => {
 
         {searchOpen && (
           <div
-            className="modal-scrim"
+            className="modal-scrim modal-instant"
             role="dialog"
             aria-modal="true"
             aria-label="Global hybrid search"

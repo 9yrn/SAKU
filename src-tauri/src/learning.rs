@@ -634,4 +634,120 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
+
+    #[tokio::test]
+    async fn dummy_vault_context_collection_filesystem_evolution_and_benchmarks() {
+        let tmp_dir = std::env::temp_dir().join(format!("saku_dummy_ctx_bench_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let vault_dir = scaffold_organized_vault(&tmp_dir).unwrap();
+        let tmp_db_path = tmp_dir.join("saku.db");
+        {
+            let conn = open_db(&tmp_db_path).unwrap();
+            drop(conn);
+        }
+
+        std::fs::write(
+            vault_dir.join("02-projects/apollo-launch.md"),
+            "# Project Apollo Launch\nCode name: ORBIT-742.\nBudget cap: $48,500.\nTarget milestone: Friday launch checklist.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            vault_dir.join("03-knowledge/cache-architecture.md"),
+            "# Cache Architecture\nEdge cache TTL is 45s with stale-while-revalidate enabled.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            vault_dir.join("01-daily/standup.md"),
+            "# Daily Standup\nOwner: Saku crew reviewing launch docs and benchmark targets.\n",
+        )
+        .unwrap();
+
+        let (indexed, _) = crate::ingest::sync_folder(&tmp_db_path, &vault_dir, None)
+            .await
+            .unwrap();
+        let conn = open_db(&tmp_db_path).unwrap();
+        assert!(indexed >= 3);
+        let index_md = crate::vault::rebuild_vault_index(&vault_dir).unwrap();
+        assert!(index_md.contains("apollo-launch.md"));
+        assert!(index_md.contains("cache-architecture.md"));
+
+        let qvec = hash_embed("What is the ORBIT-742 budget cap and cache TTL?");
+        let hits = crate::search::hybrid_search(
+            &conn,
+            "ORBIT-742 budget cap cache TTL",
+            &qvec,
+            "local-hash",
+            50,
+            6,
+        )
+        .unwrap();
+        assert!(!hits.is_empty());
+        assert!(
+            hits.iter().any(|c| c.snippet.contains("ORBIT-742") || c.snippet.contains("48,500")),
+            "expected dummy project context in search results"
+        );
+
+        let _ = record_feedback(
+            &conn,
+            "nori",
+            "Summarize Apollo launch budget and cache TTL",
+            "## Apollo Summary\n- Code: ORBIT-742 [S1]\n- Budget: $48,500 [S1]\n- Cache TTL: 45s [S2]",
+            1,
+            None,
+            "gemini-4-hydrogen",
+        )
+        .unwrap();
+        let evolved = record_feedback(
+            &conn,
+            "nori",
+            "Give launch status",
+            "Uncited paragraph.",
+            -1,
+            Some("Always cite exact [S#] numbers and end with a NEXT_ACTION line."),
+            "gemini-4-hydrogen",
+        )
+        .unwrap();
+        sync_playbook_markdown(&vault_dir, &evolved).unwrap();
+        let playbook_path = vault_dir.join("05-agents/nori-playbook.md");
+        assert!(playbook_path.exists());
+        let playbook_md = std::fs::read_to_string(&playbook_path).unwrap();
+        assert!(playbook_md.contains("NEXT_ACTION"));
+
+        let exemplars = retrieve_similar_exemplars(&conn, "nori", "Apollo launch budget", 2).unwrap();
+        let rules = get_top_playbook_rules(&conn, "nori", 6).unwrap();
+        let compiled = crate::llm::compile_system_prompt_with_learning(
+            &crate::db::BehaviorConfig::default(),
+            &hits,
+            &[],
+            None,
+            false,
+            &[],
+            &rules,
+            &exemplars,
+            1000,
+        );
+        assert!(compiled.contains("ORBIT-742"));
+        assert!(compiled.contains("<ace_playbook>"));
+        assert!(compiled.contains("<learned_exemplars>"));
+        assert!(compiled.contains("NEXT_ACTION"));
+
+        let bench = crate::vault::run_dev_benchmarks().unwrap();
+        assert!(
+            bench.router_accuracy_pct >= 90.0,
+            "router accuracy below benchmark: {}",
+            bench.router_accuracy_pct
+        );
+        assert!(
+            bench.search_p95_ms < 50.0,
+            "search p95 too slow: {}ms",
+            bench.search_p95_ms
+        );
+        assert!(
+            bench.chunks_per_sec > 500.0,
+            "chunking throughput too low: {}",
+            bench.chunks_per_sec
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }

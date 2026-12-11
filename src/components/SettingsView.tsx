@@ -1,8 +1,11 @@
 import React, { useEffect, useState } from "react";
 import {
+  AlertCircle,
   CheckCircle2,
   Cpu,
   Download,
+  Eye,
+  EyeOff,
   Gauge,
   KeyRound,
   Palette,
@@ -10,6 +13,7 @@ import {
   RotateCcw,
   Sparkles,
   Sprout,
+  Trash2,
   Type,
   Upload,
 } from "lucide-react";
@@ -102,7 +106,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [tab, setTab] = useState<SettingsTab>(initialTab);
   const [draftRouting, setDraftRouting] = useState<RoutingConfig>(routing);
   const [keyInputs, setKeyInputs] = useState<Record<string, string>>({});
+  const [showKeys, setShowKeys] = useState<Record<string, boolean>>({});
+  const [confirmRemoveKey, setConfirmRemoveKey] = useState<string | null>(null);
   const [busyProvider, setBusyProvider] = useState<string | null>(null);
+  const [providerFeedback, setProviderFeedback] = useState<
+    Partial<Record<ProviderId, { kind: "success" | "error"; text: string }>>
+  >({});
   const [advancedJsonOpen, setAdvancedJsonOpen] = useState(false);
   const [themeJsonInput, setThemeJsonInput] = useState("");
   const [benchReport, setBenchReport] = useState<BenchmarkReport | null>(null);
@@ -125,6 +134,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const verify = async (prov: ProviderId) => {
     setBusyProvider(prov);
     setStatus(null);
+    setProviderFeedback((prev) => ({ ...prev, [prov]: undefined }));
+    const hadConfiguredKey = Boolean(apiKeys.find((k) => k.provider === prov)?.configured);
+    const enteredNewKey = Boolean((keyInputs[prov] ?? "").trim());
     try {
       const baseUrl =
         prov === "ollama"
@@ -138,9 +150,21 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           : await onVerifyProvider(prov, keyInputs[prov]);
       setDraftRouting(res.routing);
       setKeyInputs((prev) => ({ ...prev, [prov]: "" }));
-      setStatus(`${prov} enabled · ${res.models.length} viable models ready.`);
+      setConfirmRemoveKey(null);
+      const okMsg =
+        hadConfiguredKey && enteredNewKey
+          ? `Replaced saved key & verified ${res.models.length} viable models (${res.selected_model} active).`
+          : `${prov} enabled · ${res.models.length} viable models ready.`;
+      setProviderFeedback((prev) => ({ ...prev, [prov]: { kind: "success", text: okMsg } }));
+      setStatus(okMsg);
     } catch (err) {
-      setStatus(err instanceof Error ? err.message : String(err));
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      const errMsg =
+        hadConfiguredKey && enteredNewKey
+          ? `${rawMsg} Previous saved key was kept unchanged.`
+          : rawMsg;
+      setProviderFeedback((prev) => ({ ...prev, [prov]: { kind: "error", text: errMsg } }));
+      setStatus(errMsg);
     } finally {
       setBusyProvider(null);
     }
@@ -155,7 +179,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     };
     setDraftRouting(next);
     await onSaveRouting(next);
-    setStatus(`Selected ${model} for ${prov}.`);
+    const msg = `Selected ${model} for ${prov}.`;
+    setProviderFeedback((prev) => ({ ...prev, [prov]: { kind: "success", text: msg } }));
+    setStatus(msg);
   };
 
   const exportTheme = () => {
@@ -294,17 +320,31 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 )}
 
                 {meta.needsKey && (
-                  <input
-                    type="password"
-                    className="field-input"
-                    placeholder={
-                      st?.configured
-                        ? `Configured (${st.hint}) — paste new key to replace`
-                        : `Enter ${meta.id} API key`
-                    }
-                    value={keyInputs[meta.id] ?? ""}
-                    onChange={(e) => setKeyInputs({ ...keyInputs, [meta.id]: e.target.value })}
-                  />
+                  <div className="key-input-wrap">
+                    <input
+                      type={showKeys[meta.id] ? "text" : "password"}
+                      className="field-input"
+                      autoComplete="off"
+                      spellCheck={false}
+                      placeholder={
+                        st?.configured
+                          ? `Configured (${st.hint}) — paste new key to replace`
+                          : `Enter ${meta.id} API key`
+                      }
+                      value={keyInputs[meta.id] ?? ""}
+                      onChange={(e) => setKeyInputs({ ...keyInputs, [meta.id]: e.target.value })}
+                    />
+                    <button
+                      type="button"
+                      className="btn-ghost key-toggle-btn"
+                      aria-label={`Toggle ${meta.id} API key visibility`}
+                      onClick={() =>
+                        setShowKeys((prev) => ({ ...prev, [meta.id]: !prev[meta.id] }))
+                      }
+                    >
+                      {showKeys[meta.id] ? <EyeOff size={15} /> : <Eye size={15} />}
+                    </button>
+                  </div>
                 )}
 
                 <div style={{ display: "flex", gap: "0.45rem", flexWrap: "wrap" }}>
@@ -314,7 +354,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     disabled={busyProvider === meta.id}
                     onClick={() => verify(meta.id)}
                   >
-                    <RefreshCw size={14} />
+                    <RefreshCw size={14} className={busyProvider === meta.id ? "icon-spin" : undefined} />
                     {busyProvider === meta.id
                       ? "Verifying..."
                       : enabled
@@ -327,13 +367,80 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       className="btn-secondary"
                       onClick={async () => {
                         await onDisableProvider(meta.id, false);
-                        setStatus(`${meta.title} disabled.`);
+                        const msg = `${meta.title} disabled (saved key kept).`;
+                        setProviderFeedback((prev) => ({
+                          ...prev,
+                          [meta.id]: { kind: "success", text: msg },
+                        }));
+                        setStatus(msg);
                       }}
                     >
                       Disable
                     </button>
                   )}
+                  {meta.needsKey && st?.configured && (
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      onClick={() =>
+                        setConfirmRemoveKey((cur) => (cur === meta.id ? null : meta.id))
+                      }
+                    >
+                      <Trash2 size={14} /> Remove Key
+                    </button>
+                  )}
                 </div>
+
+                {confirmRemoveKey === meta.id && (
+                  <div className="inline-confirm-bar">
+                    <span>Remove saved {meta.title} API key from local vault?</span>
+                    <div style={{ display: "flex", gap: "0.35rem" }}>
+                      <button
+                        type="button"
+                        className="btn-primary"
+                        style={{ background: "var(--warning)", padding: "0.28rem 0.65rem", fontSize: "0.75rem" }}
+                        onClick={async () => {
+                          await onDisableProvider(meta.id, true);
+                          setConfirmRemoveKey(null);
+                          const msg = `Removed ${meta.title} API key.`;
+                          setProviderFeedback((prev) => ({
+                            ...prev,
+                            [meta.id]: { kind: "success", text: msg },
+                          }));
+                          setStatus(msg);
+                        }}
+                      >
+                        Confirm Remove
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        style={{ padding: "0.28rem 0.65rem", fontSize: "0.75rem" }}
+                        onClick={() => setConfirmRemoveKey(null)}
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {providerFeedback[meta.id] && (
+                  <div
+                    role={providerFeedback[meta.id]?.kind === "error" ? "alert" : "status"}
+                    className={
+                      providerFeedback[meta.id]?.kind === "error"
+                        ? "inline-alert-error"
+                        : "inline-alert-success"
+                    }
+                  >
+                    {providerFeedback[meta.id]?.kind === "error" ? (
+                      <AlertCircle size={14} style={{ flexShrink: 0, marginTop: 2 }} />
+                    ) : (
+                      <CheckCircle2 size={14} style={{ flexShrink: 0, marginTop: 2, color: "var(--accent)" }} />
+                    )}
+                    <span>{providerFeedback[meta.id]?.text}</span>
+                  </div>
+                )}
 
                 {enabled && models.length > 0 && (
                   <div style={{ display: "grid", gap: "0.45rem" }}>

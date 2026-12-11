@@ -444,12 +444,16 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                   <AnimatePresence>
                     {!isAuto && openFriendMenuPane === pane.paneId && (
                       <motion.div
-                        initial={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.95, y: -4 }}
+                        initial={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.96, y: -4 }}
                         animate={reducedMotion ? { opacity: 1 } : { opacity: 1, scale: 1, y: 0 }}
-                        exit={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.95, y: -4 }}
+                        exit={
+                          reducedMotion
+                            ? { opacity: 0, transition: { duration: 0.14 } }
+                            : { opacity: 0, scale: 0.96, y: -3, transition: { duration: 0.14 } }
+                        }
                         transition={{ type: "spring", bounce: 0, duration: 0.2 }}
-                        className="popover-panel"
-                        style={{ top: "calc(100% + 8px)", left: 0 }}
+                        className="popover-panel popover-origin-tl"
+                        style={{ top: "calc(100% + 8px)", left: 0, transformOrigin: "top left" }}
                       >
                         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "0.55rem" }}>
                           <strong style={{ fontSize: "0.88rem" }}>Switch Friend</strong>
@@ -758,7 +762,11 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                               }
                             }}
                           >
-                            <RefreshCw size={12} /> Consolidate Playbook
+                            <RefreshCw
+                              size={12}
+                              className={consolidatingAgent === friend.id ? "icon-spin" : undefined}
+                            />{" "}
+                            Consolidate Playbook
                           </button>
                         )}
                         {consolidateNote && (

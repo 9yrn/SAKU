@@ -400,6 +400,15 @@ pub fn open_db(path: &Path) -> Result<Connection, String> {
         std::fs::create_dir_all(parent).map_err(|e| format!("create db dir: {e}"))?;
     }
     let conn = Connection::open(path).map_err(|e| format!("open sqlite: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(path) {
+            let mut perms = meta.permissions();
+            perms.set_mode(0o600);
+            let _ = std::fs::set_permissions(path, perms);
+        }
+    }
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;

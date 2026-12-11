@@ -126,7 +126,8 @@ export const HomeBentoView: React.FC<HomeBentoViewProps> = ({
               <MessageSquarePlus size={16} /> Open Workspace
             </button>
             <button type="button" className="btn-secondary" onClick={onResync} disabled={syncing}>
-              <RefreshCw size={15} /> {syncing ? "Syncing..." : "Resync Vault"}
+              <RefreshCw size={15} className={syncing ? "icon-spin" : undefined} />{" "}
+              {syncing ? "Syncing..." : "Resync Vault"}
             </button>
           </div>
         </div>
@@ -164,7 +165,7 @@ export const HomeBentoView: React.FC<HomeBentoViewProps> = ({
           </button>
         </div>
         <div className="squad-grid">
-          {FRIENDS_CATALOG.map((f) => {
+          {FRIENDS_CATALOG.map((f, idx) => {
             const g = agentGrowth.find((x) => x.avatar_id === f.id);
             const lvl = g?.level ?? 1;
             const xp = g?.xp ?? 0;
@@ -173,25 +174,28 @@ export const HomeBentoView: React.FC<HomeBentoViewProps> = ({
                 key={f.id}
                 type="button"
                 className="squad-card"
+                style={{ "--stagger-idx": idx } as React.CSSProperties}
                 onClick={() => onOpenFriendChat(f.id)}
               >
-                <CharacterAvatar
-                  avatarId={f.id}
-                  customization={avatarCustomizations[f.id]}
-                  reducedMotion={reducedMotion}
-                  size={48}
-                />
-                <div style={{ textAlign: "left", minWidth: 0 }}>
-                  <div style={{ fontWeight: 700, fontSize: "0.9rem" }}>
-                    {f.name} {f.emoji}
+                <span className="squad-card-inner">
+                  <CharacterAvatar
+                    avatarId={f.id}
+                    customization={avatarCustomizations[f.id]}
+                    reducedMotion={reducedMotion}
+                    size={48}
+                  />
+                  <div style={{ textAlign: "left", minWidth: 0 }}>
+                    <div style={{ fontWeight: 700, fontSize: "0.9rem" }}>
+                      {f.name} {f.emoji}
+                    </div>
+                    <div className="muted-copy" style={{ fontSize: "0.75rem" }}>
+                      {f.role}
+                    </div>
+                    <div style={{ marginTop: "0.25rem", display: "inline-flex", alignItems: "center", gap: 4, fontSize: "0.72rem", color: "var(--accent)", fontWeight: 600 }}>
+                      <Sprout size={12} /> Lv.{lvl} · {xp} XP
+                    </div>
                   </div>
-                  <div className="muted-copy" style={{ fontSize: "0.75rem" }}>
-                    {f.role}
-                  </div>
-                  <div style={{ marginTop: "0.25rem", display: "inline-flex", alignItems: "center", gap: 4, fontSize: "0.72rem", color: "var(--accent)", fontWeight: 600 }}>
-                    <Sprout size={12} /> Lv.{lvl} · {xp} XP
-                  </div>
-                </div>
+                </span>
               </button>
             );
           })}

@@ -513,10 +513,11 @@ async fn verify_provider(
     };
 
     if let Some(url) = base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let valid = crate::llm::validate_provider_base_url(&clean_provider, url)?;
         if clean_provider == "ollama" {
-            routing.ollama_url = url.to_string();
+            routing.ollama_url = valid;
         } else if clean_provider == "openai" {
-            routing.openai_base_url = url.to_string();
+            routing.openai_base_url = valid;
         }
     }
 
@@ -1704,6 +1705,45 @@ async fn send_chat_message(
     }
 }
 
+/// Minimalist 44x44 (@2x for 22pt macOS menu bar) monochrome template silhouette:
+/// an open thin orbital ring paired with a clean 4-point SAKU spark inside.
+pub(crate) fn build_minimal_tray_template_icon() -> tauri::image::Image<'static> {
+    const SIZE: usize = 44;
+    const CENTER: f32 = (SIZE as f32) * 0.5;
+    let mut rgba = vec![0u8; SIZE * SIZE * 4];
+
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let mut hits = 0u8;
+            for sy in 0..4 {
+                for sx in 0..4 {
+                    let px = x as f32 + (sx as f32 + 0.5) * 0.25 - CENTER;
+                    let py = y as f32 + (sy as f32 + 0.5) * 0.25 - CENTER;
+                    let dist = (px * px + py * py).sqrt();
+                    let angle = py.atan2(px);
+                    // Thin open orbital ring (gap at top-right -0.78..-0.18 rad)
+                    let in_gap = angle > -0.78 && angle < -0.18;
+                    let in_ring = !in_gap && (dist - 15.2).abs() <= 1.45;
+                    // Minimal 4-point center spark
+                    let spark = (px.abs() / 7.8).powf(0.68) + (py.abs() / 7.8).powf(0.68) <= 1.0;
+                    if in_ring || spark {
+                        hits += 1;
+                    }
+                }
+            }
+            if hits > 0 {
+                let idx = (y * SIZE + x) * 4;
+                rgba[idx] = 0;
+                rgba[idx + 1] = 0;
+                rgba[idx + 2] = 0;
+                rgba[idx + 3] = ((hits as u16 * 255) / 16) as u8;
+            }
+        }
+    }
+
+    tauri::image::Image::new_owned(rgba, SIZE as u32, SIZE as u32)
+}
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -1772,9 +1812,11 @@ pub fn run() {
                 .text("quit", "Quit SAKU")
                 .build()
             {
-                let mut builder = TrayIconBuilder::with_id("saku-tray")
+                let builder = TrayIconBuilder::with_id("saku-tray")
                     .menu(&tray_menu)
                     .tooltip("SAKU — Quick Access")
+                    .icon(build_minimal_tray_template_icon())
+                    .icon_as_template(true)
                     .on_menu_event(|app, event| match event.id.as_ref() {
                         "quick" => {
                             let _ = do_toggle_quick_window(app);
@@ -1795,9 +1837,6 @@ pub fn run() {
                             let _ = do_toggle_quick_window(tray.app_handle());
                         }
                     });
-                if let Some(icon) = app.default_window_icon().cloned() {
-                    builder = builder.icon(icon);
-                }
                 let _ = builder.build(app);
             }
             let _ = sync_quick_access(app.handle(), menu_bar_enabled, quick_shortcut_enabled);
@@ -1854,4 +1893,31 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running SAKU");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_minimal_tray_template_icon;
+
+    #[test]
+    fn minimal_tray_template_icon_is_crisp_monochrome_44x44() {
+        let icon = build_minimal_tray_template_icon();
+        assert_eq!(icon.width(), 44);
+        assert_eq!(icon.height(), 44);
+        let rgba = icon.rgba();
+        assert_eq!(rgba.len(), 44 * 44 * 4);
+        // Transparent corners
+        assert_eq!(rgba[3], 0);
+        // Template silhouette uses pure black pixels with non-zero foreground count
+        let mut fg_pixels = 0usize;
+        for px in rgba.chunks_exact(4) {
+            if px[3] > 0 {
+                assert_eq!(px[0], 0);
+                assert_eq!(px[1], 0);
+                assert_eq!(px[2], 0);
+                fg_pixels += 1;
+            }
+        }
+        assert!(fg_pixels > 120 && fg_pixels < 1200, "unexpected tray pixel count: {fg_pixels}");
+    }
 }

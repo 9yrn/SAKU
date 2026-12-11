@@ -93,12 +93,13 @@ export const VaultExplorerView: React.FC<VaultExplorerViewProps> = ({
       .vaultAuthStatus()
       .then(async (st) => {
         if (!active) return;
-        setAuth(st);
         setAutoLockMinutes(st.auto_lock_minutes);
         setShieldAi(st.shield_ai_when_locked);
         if (st.unlocked) {
           await loadTreeAndFile("INDEX.md");
         }
+        if (!active) return;
+        setAuth(st);
       })
       .catch((err) => {
         if (active) setErrorMsg(err instanceof Error ? err.message : String(err));
@@ -470,7 +471,7 @@ export const VaultExplorerView: React.FC<VaultExplorerViewProps> = ({
             value={filterText}
             onChange={(e) => setFilterText(e.target.value)}
           />
-          <div style={{ display: "grid", gap: "0.55rem", overflowY: "auto" }}>
+          <div className="vault-tree-list">
             {filteredTree.map((node) => {
               const collapsed = collapsedDirs[node.name] ?? false;
               return (

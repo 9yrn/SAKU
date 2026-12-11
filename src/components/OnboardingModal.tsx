@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import { motion } from "motion/react";
-import { CheckCircle2, FolderPlus, StickyNote } from "lucide-react";
+import { AlertCircle, CheckCircle2, Eye, EyeOff, FolderPlus, StickyNote } from "lucide-react";
 import type {
   AvatarCustomization,
   AvatarId,
@@ -56,7 +56,11 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
   );
   const [keyDrafts, setKeyDrafts] = useState<Record<string, string>>({});
   const [busyProvider, setBusyProvider] = useState<string | null>(null);
-  const [providerMsg, setProviderMsg] = useState<string | null>(null);
+  const [showKey, setShowKey] = useState(false);
+  const [providerFeedback, setProviderFeedback] = useState<{
+    kind: "success" | "error";
+    text: string;
+  } | null>(null);
   const [sampleAdded, setSampleAdded] = useState(false);
   const [menuBarEnabled, setMenuBarEnabled] = useState(uiPrefs.menu_bar_enabled ?? true);
   const [shortcutEnabled, setShortcutEnabled] = useState(uiPrefs.quick_shortcut_enabled ?? true);
@@ -72,12 +76,18 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
 
   const verify = async (prov: ProviderId) => {
     setBusyProvider(prov);
-    setProviderMsg(null);
+    setProviderFeedback(null);
     try {
       const res = await onVerifyProvider(prov, keyDrafts[prov]);
-      setProviderMsg(`Enabled ${prov} (${res.models.length} models ready).`);
+      setProviderFeedback({
+        kind: "success",
+        text: `Enabled ${prov} (${res.models.length} models ready).`,
+      });
     } catch (err) {
-      setProviderMsg(err instanceof Error ? err.message : String(err));
+      setProviderFeedback({
+        kind: "error",
+        text: err instanceof Error ? err.message : String(err),
+      });
     } finally {
       setBusyProvider(null);
     }
@@ -209,7 +219,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                         style={{ flex: 1 }}
                         onClick={() => {
                           setActiveProvider(p.id);
-                          setProviderMsg(null);
+                          setProviderFeedback(null);
                         }}
                       >
                         {p.label}
@@ -219,9 +229,21 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                   })}
                 </div>
 
-                {providerMsg && (
-                  <div className="onboarding-status-banner" role="status">
-                    {providerMsg}
+                {providerFeedback && (
+                  <div
+                    className={
+                      providerFeedback.kind === "error"
+                        ? "inline-alert-error"
+                        : "inline-alert-success"
+                    }
+                    role={providerFeedback.kind === "error" ? "alert" : "status"}
+                  >
+                    {providerFeedback.kind === "error" ? (
+                      <AlertCircle size={14} style={{ flexShrink: 0, marginTop: 2 }} />
+                    ) : (
+                      <CheckCircle2 size={14} style={{ flexShrink: 0, marginTop: 2, color: "var(--accent)" }} />
+                    )}
+                    <span>{providerFeedback.text}</span>
                   </div>
                 )}
 
@@ -248,14 +270,25 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                     </div>
                   ) : (
                     <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", alignItems: "center" }}>
-                      <input
-                        type="password"
-                        className="field-input"
-                        style={{ flex: 1, minWidth: 200 }}
-                        placeholder={`Paste ${currentProviderMeta.label} API key (${currentProviderMeta.hint})`}
-                        value={keyDrafts[activeProvider] ?? ""}
-                        onChange={(e) => setKeyDrafts({ ...keyDrafts, [activeProvider]: e.target.value })}
-                      />
+                      <div className="key-input-wrap" style={{ minWidth: 200 }}>
+                        <input
+                          type={showKey ? "text" : "password"}
+                          className="field-input"
+                          autoComplete="off"
+                          spellCheck={false}
+                          placeholder={`Paste ${currentProviderMeta.label} API key (${currentProviderMeta.hint})`}
+                          value={keyDrafts[activeProvider] ?? ""}
+                          onChange={(e) => setKeyDrafts({ ...keyDrafts, [activeProvider]: e.target.value })}
+                        />
+                        <button
+                          type="button"
+                          className="btn-ghost key-toggle-btn"
+                          aria-label={`Toggle ${activeProvider} API key visibility`}
+                          onClick={() => setShowKey((v) => !v)}
+                        >
+                          {showKey ? <EyeOff size={15} /> : <Eye size={15} />}
+                        </button>
+                      </div>
                       <button
                         type="button"
                         className="btn-primary"

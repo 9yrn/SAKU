@@ -464,6 +464,83 @@ async fn probe_provider_models(
     }
 }
 
+fn is_local_http_url(lower: &str) -> bool {
+    lower.starts_with("http://127.0.0.1")
+        || lower.starts_with("http://localhost")
+        || lower.starts_with("http://[::1]")
+}
+
+pub fn validate_provider_base_url(provider: &str, raw_url: &str) -> Result<String, String> {
+    let trimmed = raw_url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(format!("Enter a valid Base URL for {provider}."));
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!(
+            "Base URL for {provider} cannot contain spaces or control characters."
+        ));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("https://") && !lower.starts_with("http://") {
+        return Err(format!(
+            "Base URL for {provider} must start with https:// or http://."
+        ));
+    }
+    if provider == "openai" && lower.starts_with("http://") && !is_local_http_url(&lower) {
+        return Err(
+            "Remote OpenAI Base URL must use https:// (use http:// only for localhost or 127.0.0.1)."
+                .to_string(),
+        );
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn format_provider_auth_error(
+    provider: &str,
+    status: u16,
+    key: &str,
+    base_url: &str,
+    raw_body: &str,
+) -> String {
+    let extracted = serde_json::from_str::<serde_json::Value>(raw_body)
+        .ok()
+        .and_then(|v| {
+            v.get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(|m| m.as_str())
+                .map(|s| s.lines().next().unwrap_or(s).trim().to_string())
+        })
+        .unwrap_or_else(|| raw_body.lines().next().unwrap_or("").trim().to_string());
+    let clean_key = key.trim();
+    let mut sanitized = extracted;
+    if !clean_key.is_empty() {
+        sanitized = sanitized.replace(clean_key, "[redacted]");
+    }
+
+    match provider {
+        "openai" => {
+            if !clean_key.starts_with("sk-") && base_url.trim().starts_with("https://api.openai.com")
+            {
+                return format!(
+                    "Invalid OpenAI API key (HTTP {status}): official OpenAI keys start with 'sk-'. If your key is for an OpenAI-compatible gateway/proxy, set its https:// OpenAI Base URL and retry."
+                );
+            }
+            if sanitized.is_empty() {
+                format!("Invalid OpenAI API key or endpoint (HTTP {status}). Verify your key starts with 'sk-' or check your OpenAI Base URL.")
+            } else {
+                format!("Invalid OpenAI API key (HTTP {status}): {sanitized}")
+            }
+        }
+        "anthropic" => format!(
+            "Invalid Anthropic API key (HTTP {status}): verify your key starts with 'sk-ant-'."
+        ),
+        "gemini" => format!(
+            "Invalid Gemini API key (HTTP {status}): verify your Google AI Studio key (usually starts with 'AIza')."
+        ),
+        _ => format!("Invalid API key for {provider} (HTTP {status})."),
+    }
+}
+
 pub async fn fetch_provider_models(
     provider: &str,
     api_key: Option<&str>,
@@ -472,16 +549,17 @@ pub async fn fetch_provider_models(
 ) -> Result<Vec<String>, String> {
     match provider {
         "ollama" => {
+            let safe_ollama = validate_provider_base_url("ollama", ollama_url)?;
             let client = reqwest::Client::builder()
                 .connect_timeout(std::time::Duration::from_secs(3))
                 .timeout(std::time::Duration::from_secs(4))
                 .build()
                 .map_err(|e| format!("HTTP client error: {e}"))?;
-            let url = format!("{}/api/tags", ollama_url.trim_end_matches('/'));
+            let url = format!("{safe_ollama}/api/tags");
             let resp = client.get(&url).send().await.map_err(|_| {
                 format!(
                     "Could not reach Ollama at {}. Start Ollama first.",
-                    ollama_url
+                    safe_ollama
                 )
             })?;
             if !resp.status().is_success() {
@@ -498,6 +576,7 @@ pub async fn fetch_provider_models(
             Ok(models)
         }
         "openai" => {
+            let safe_base = validate_provider_base_url("openai", openai_base_url)?;
             let key = api_key
                 .map(str::trim)
                 .filter(|k| !k.is_empty())
@@ -507,7 +586,7 @@ pub async fn fetch_provider_models(
                 .timeout(std::time::Duration::from_secs(8))
                 .build()
                 .map_err(|e| format!("HTTP client error: {e}"))?;
-            let url = format!("{}/models", openai_base_url.trim_end_matches('/'));
+            let url = format!("{safe_base}/models");
             let resp = client
                 .get(&url)
                 .bearer_auth(key)
@@ -515,15 +594,20 @@ pub async fn fetch_provider_models(
                 .await
                 .map_err(|e| format!("Could not reach OpenAI: {e}"))?;
             let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
             if status.as_u16() == 401 || status.as_u16() == 403 {
-                return Err(format!("Invalid OpenAI API key (HTTP {status})."));
+                return Err(format_provider_auth_error(
+                    "openai",
+                    status.as_u16(),
+                    key,
+                    &safe_base,
+                    &body,
+                ));
             }
             if !status.is_success() {
-                let body = resp.text().await.unwrap_or_default();
-                return Err(format!("OpenAI error ({status}): {body}"));
+                return Err(format_provider_error("openai", status, &body));
             }
-            let body = resp.text().await.unwrap_or_default();
-            let is_custom = !openai_base_url.trim().starts_with("https://api.openai.com");
+            let is_custom = !safe_base.starts_with("https://api.openai.com");
             let parsed = parse_provider_models_with_base("openai", &body, is_custom).unwrap_or_default();
             let candidates = if parsed.is_empty() {
                 curated_models_for_provider("openai")
@@ -531,7 +615,7 @@ pub async fn fetch_provider_models(
                 parsed
             };
             if !is_custom || candidates.len() <= 20 {
-                Ok(probe_provider_models("openai", key, openai_base_url, candidates).await)
+                Ok(probe_provider_models("openai", key, &safe_base, candidates).await)
             } else {
                 Ok(candidates)
             }
@@ -554,14 +638,19 @@ pub async fn fetch_provider_models(
                 .await
                 .map_err(|e| format!("Could not reach Anthropic: {e}"))?;
             let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
             if status.as_u16() == 401 || status.as_u16() == 403 {
-                return Err(format!("Invalid Anthropic API key (HTTP {status})."));
+                return Err(format_provider_auth_error(
+                    "anthropic",
+                    status.as_u16(),
+                    key,
+                    "https://api.anthropic.com/v1",
+                    &body,
+                ));
             }
             if !status.is_success() {
-                let body = resp.text().await.unwrap_or_default();
-                return Err(format!("Anthropic error ({status}): {body}"));
+                return Err(format_provider_error("anthropic", status, &body));
             }
-            let body = resp.text().await.unwrap_or_default();
             let parsed = parse_provider_models("anthropic", &body).unwrap_or_default();
             let candidates = if parsed.is_empty() {
                 curated_models_for_provider("anthropic")
@@ -591,14 +680,19 @@ pub async fn fetch_provider_models(
                 .await
                 .map_err(|e| format!("Could not reach Gemini: {e}"))?;
             let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
             if status.as_u16() == 400 || status.as_u16() == 401 || status.as_u16() == 403 {
-                return Err(format!("Invalid Gemini API key (HTTP {status})."));
+                return Err(format_provider_auth_error(
+                    "gemini",
+                    status.as_u16(),
+                    key,
+                    "https://generativelanguage.googleapis.com",
+                    &body,
+                ));
             }
             if !status.is_success() {
-                let body = resp.text().await.unwrap_or_default();
-                return Err(format!("Gemini error ({status}): {body}"));
+                return Err(format_provider_error("gemini", status, &body));
             }
-            let body = resp.text().await.unwrap_or_default();
             let parsed = parse_provider_models("gemini", &body).unwrap_or_default();
             let candidates = if parsed.is_empty() {
                 curated_models_for_provider("gemini")
@@ -923,6 +1017,8 @@ struct GeminiContent {
 #[derive(Deserialize)]
 struct GeminiPart {
     text: Option<String>,
+    #[serde(default)]
+    thought: bool,
 }
 
 #[derive(Deserialize)]
@@ -1336,6 +1432,9 @@ pub async fn run_llm_completion_with_learning(
                         .and_then(|c| c.parts)
                     {
                         for p in parts {
+                            if p.thought {
+                                continue;
+                            }
                             if let Some(delta) = p.text {
                                 if !delta.is_empty() {
                                     full_text.push_str(&delta);
@@ -1616,6 +1715,229 @@ mod tests {
 
         let llama_med = build_ollama_chat_payload("llama3.2:latest", msgs, 0.5, 700, "medium");
         assert!(llama_med.get("think").is_none());
+    }
+
+    #[test]
+    fn validate_provider_base_url_enforces_https_for_remote_openai_and_allows_localhost() {
+        assert_eq!(
+            validate_provider_base_url("openai", "https://api.openai.com/v1/").unwrap(),
+            "https://api.openai.com/v1"
+        );
+        assert_eq!(
+            validate_provider_base_url("ollama", "http://127.0.0.1:11434/").unwrap(),
+            "http://127.0.0.1:11434"
+        );
+        assert_eq!(
+            validate_provider_base_url("openai", "http://localhost:8080/v1").unwrap(),
+            "http://localhost:8080/v1"
+        );
+        assert!(validate_provider_base_url("openai", "http://api.openai.com/v1").is_err());
+        assert!(validate_provider_base_url("openai", "ftp://example.com").is_err());
+        assert!(validate_provider_base_url("ollama", "javascript:alert(1)").is_err());
+    }
+
+    #[test]
+    fn format_provider_auth_error_gives_actionable_hint_and_never_leaks_key() {
+        let fake_key = "key_test_secret_123456";
+        let err = format_provider_auth_error(
+            "openai",
+            401,
+            fake_key,
+            "https://api.openai.com/v1",
+            "Incorrect API key provided: key_test_secret_123456",
+        );
+        assert!(err.contains("HTTP 401"));
+        assert!(err.contains("sk-"));
+        assert!(err.contains("Base URL"));
+        assert!(!err.contains(fake_key));
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn live_gemini_dummy_vault_context_and_improvement_loop() {
+        let home = std::env::var("HOME").expect("HOME env");
+        let db_path = std::path::PathBuf::from(home)
+            .join("Library/Application Support/app.saku.desktop/saku.db");
+        if !db_path.exists() {
+            println!("Skipping: local saku.db not found");
+            return;
+        }
+        let app_conn = crate::db::open_db(&db_path).expect("open app db");
+        let key = crate::db::get_setting(&app_conn, "api_key:gemini")
+            .expect("query key")
+            .unwrap_or_default();
+        if key.trim().is_empty() {
+            println!("Skipping: no gemini key in saku.db");
+            return;
+        }
+        let app_routing: RoutingConfig =
+            crate::db::get_json_or_default(&app_conn, "routing").unwrap_or_default();
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("saku_live_gemini_dummy_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let vault_dir = crate::vault::scaffold_organized_vault(&tmp_dir).unwrap();
+        let dummy_db_path = tmp_dir.join("dummy.db");
+        {
+            let _init = crate::db::open_db(&dummy_db_path).unwrap();
+        }
+
+        std::fs::write(
+            vault_dir.join("02-projects/apollo-launch.md"),
+            "# Apollo Release Brief\nProject Code: ORBIT-742.\nApproved Budget: $48,500.\nCache TTL Target: 45s.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            vault_dir.join("03-knowledge/cache-notes.md"),
+            "# Cache Architecture Notes\nEdge TTL is strictly 45s with stale-while-revalidate enabled.\n",
+        )
+        .unwrap();
+
+        let (indexed, _) = crate::ingest::sync_folder(&dummy_db_path, &vault_dir, None)
+            .await
+            .unwrap();
+        let conn = crate::db::open_db(&dummy_db_path).unwrap();
+        assert!(indexed >= 2);
+        let index_md = crate::vault::rebuild_vault_index(&vault_dir).unwrap();
+        assert!(index_md.contains("apollo-launch.md"));
+
+        let q = "What are the project code, budget, and cache TTL?";
+        let qvec = crate::search::hash_embed(q);
+        let hits = crate::search::hybrid_search(&conn, q, &qvec, "local-hash", 50, 6).unwrap();
+        assert!(!hits.is_empty());
+
+        let mut candidate_models: Vec<String> = app_routing
+            .provider_models
+            .get("gemini")
+            .cloned()
+            .unwrap_or_default();
+        if candidate_models.is_empty() {
+            candidate_models = vec![
+                "gemini-3.5-flash-lite".into(),
+                "gemini-3-flash-preview".into(),
+                "gemini-4-hydrogen".into(),
+            ];
+        }
+
+        let client = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .timeout(std::time::Duration::from_secs(45))
+            .build()
+            .unwrap();
+
+        async fn call_gemini_once(
+            client: &reqwest::Client,
+            key: &str,
+            models: &[String],
+            sys_prompt: &str,
+            user_prompt: &str,
+        ) -> Result<(String, String), String> {
+            let mut last_err = String::new();
+            for model in models.iter().take(4) {
+                let url = format!(
+                    "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+                );
+                let resp = client
+                    .post(&url)
+                    .header("x-goog-api-key", key.trim())
+                    .json(&serde_json::json!({
+                        "systemInstruction": { "parts": [{ "text": sys_prompt }] },
+                        "contents": [
+                            { "role": "user", "parts": [{ "text": user_prompt }] }
+                        ],
+                        "generationConfig": { "maxOutputTokens": 1024, "temperature": 0.2 }
+                    }))
+                    .send()
+                    .await;
+                match resp {
+                    Ok(r) if r.status().is_success() => {
+                        let v: serde_json::Value = r.json().await.map_err(|e| e.to_string())?;
+                        let txt = v["candidates"][0]["content"]["parts"]
+                            .as_array()
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter(|p| p["thought"].as_bool() != Some(true))
+                                    .filter_map(|p| p["text"].as_str())
+                                    .collect::<String>()
+                            })
+                            .unwrap_or_default();
+                        if !txt.trim().is_empty() {
+                            return Ok((model.clone(), txt));
+                        }
+                    }
+                    Ok(r) => {
+                        let st = r.status();
+                        let b = r.text().await.unwrap_or_default();
+                        last_err = format!("{model} HTTP {st}: {b}");
+                    }
+                    Err(e) => last_err = format!("{model} error: {e}"),
+                }
+            }
+            Err(last_err)
+        }
+
+        // Turn 1: Grounded in dummy vault files
+        let sys1 = compile_system_prompt_with_learning(
+            &crate::db::BehaviorConfig::default(),
+            &hits,
+            &[],
+            None,
+            false,
+            &[],
+            &[],
+            &[],
+            1100,
+        );
+        let (used_model, ans1) = call_gemini_once(&client, &key, &candidate_models, &sys1, q)
+            .await
+            .expect("Turn 1 live Gemini call");
+        println!("Turn 1 ({used_model}) => {ans1}");
+        assert!(ans1.contains("ORBIT-742"));
+        assert!(ans1.contains("48,500") || ans1.contains("48500"));
+
+        // Feed back +1 exemplar and -1 playbook rule, then sync filesystem playbook
+        crate::learning::record_feedback(&conn, "saku", q, &ans1, 1, None, &used_model).unwrap();
+        let evolved = crate::learning::record_feedback(
+            &conn,
+            "saku",
+            q,
+            &ans1,
+            -1,
+            Some("End every response with a final line starting strictly with NEXT_ACTION:"),
+            &used_model,
+        )
+        .unwrap();
+        crate::learning::sync_playbook_markdown(&vault_dir, &evolved).unwrap();
+        assert!(vault_dir.join("05-agents/saku-playbook.md").exists());
+
+        // Turn 2: Compile evolved playbook + exemplar + dummy vault context and verify behavior adapts
+        let rules = crate::learning::get_top_playbook_rules(&conn, "saku", 6).unwrap();
+        let exemplars = crate::learning::retrieve_similar_exemplars(&conn, "saku", q, 2).unwrap();
+        let sys2 = compile_system_prompt_with_learning(
+            &crate::db::BehaviorConfig::default(),
+            &hits,
+            &[],
+            None,
+            false,
+            &[],
+            &rules,
+            &exemplars,
+            1100,
+        );
+        let (used_model2, ans2) = call_gemini_once(
+            &client,
+            &key,
+            &candidate_models,
+            &sys2,
+            "Give a 2-bullet summary of the Apollo launch budget and cache TTL.",
+        )
+        .await
+        .expect("Turn 2 live Gemini call");
+        println!("Turn 2 ({used_model2}) => {ans2}");
+        assert!(ans2.contains("NEXT_ACTION:"));
+        assert!(ans2.contains("48,500") || ans2.contains("45s"));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
     #[tokio::test]
