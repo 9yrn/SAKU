@@ -2,12 +2,14 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AgentGrowth,
+  AgentLearningState,
   ApiKeyStatus,
   BehaviorConfig,
   BenchmarkReport,
   BootstrapState,
   ChatMessage,
   Citation,
+  ConsolidationReport,
   ContextScope,
   ConversationSummary,
   DetectedAppSource,
@@ -69,6 +71,7 @@ export const api = {
       autoRoute?: boolean;
       autonomousHandoffs?: boolean;
       allowVaultWrites?: boolean;
+      verifyPass?: boolean;
     },
   ) =>
     invoke<ChatMessage>("send_chat_message", {
@@ -81,6 +84,7 @@ export const api = {
       autoRoute: options?.autoRoute ?? null,
       autonomousHandoffs: options?.autonomousHandoffs ?? null,
       allowVaultWrites: options?.allowVaultWrites ?? null,
+      verifyPass: options?.verifyPass ?? null,
     }),
   autoClassifyPrompt: (prompt: string) =>
     invoke<{ avatar_id: string; reason: string }>("auto_classify_prompt", { prompt }),
@@ -133,6 +137,30 @@ export const api = {
     }),
   vaultDeleteFile: (relPath: string) => invoke<VaultTreeNode[]>("vault_delete_file", { relPath }),
   vaultRebuildIndex: () => invoke<VaultTreeNode[]>("vault_rebuild_index"),
+  getLearningState: (avatarId: string) =>
+    invoke<AgentLearningState>("get_learning_state", { avatarId }),
+  submitMessageFeedback: (payload: {
+    avatarId: string;
+    promptText: string;
+    responseText: string;
+    rating: number;
+    correctionNote?: string;
+    modelUsed: string;
+  }) =>
+    invoke<AgentLearningState>("submit_message_feedback", {
+      avatarId: payload.avatarId,
+      promptText: payload.promptText,
+      responseText: payload.responseText,
+      rating: payload.rating,
+      correctionNote: payload.correctionNote ?? null,
+      modelUsed: payload.modelUsed,
+    }),
+  deletePlaybookRule: (avatarId: string, ruleId: string) =>
+    invoke<AgentLearningState>("delete_playbook_rule", { avatarId, ruleId }),
+  consolidateAgentPlaybook: (avatarId: string) =>
+    invoke<[ConsolidationReport, AgentLearningState]>("consolidate_agent_playbook", {
+      avatarId,
+    }),
   onChatStream: (handler: (payload: StreamEventPayload) => void): Promise<UnlistenFn> =>
     listen<StreamEventPayload>("saku://chat-stream", (e) => handler(e.payload)),
 };

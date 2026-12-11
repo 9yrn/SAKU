@@ -1631,3 +1631,152 @@ select:disabled {
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+
+/* Interactive Pixel-Art Avatars & Self-Improvement Playbook UI */
+.avatar-pixel-stage {
+  position: relative;
+  transition: transform 160ms var(--ease-out);
+}
+
+.avatar-pixel-stage svg {
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+  display: block;
+}
+
+.avatar-trigger-btn:hover .avatar-pixel-stage {
+  transform: translateY(-2px);
+}
+
+.avatar-poked {
+  animation: pixel-squish-pop 420ms var(--ease-out);
+}
+
+@keyframes pixel-squish-pop {
+  0% {
+    transform: scale(1, 1);
+  }
+  25% {
+    transform: scale(1.14, 0.86) translateY(2px);
+  }
+  58% {
+    transform: scale(0.92, 1.1) translateY(-4px);
+  }
+  100% {
+    transform: scale(1, 1) translateY(0);
+  }
+}
+
+.avatar-flair-pip {
+  background: var(--accent);
+  border: 1.5px solid var(--bg-card);
+  border-radius: 2px;
+  transform: rotate(45deg);
+  pointer-events: none;
+}
+
+.pixel-sparkle-burst {
+  position: absolute;
+  inset: -4px;
+  pointer-events: none;
+}
+
+.pixel-sparkle-dot {
+  position: absolute;
+  width: 5px;
+  height: 5px;
+  background: var(--accent);
+  border-radius: 1px;
+  animation: pixel-sparkle-out 440ms var(--ease-out) forwards;
+}
+
+.pixel-sparkle-1 {
+  top: 0;
+  left: 20%;
+  --sx: -8px;
+  --sy: -10px;
+}
+
+.pixel-sparkle-2 {
+  top: 15%;
+  right: 0;
+  --sx: 10px;
+  --sy: -8px;
+}
+
+.pixel-sparkle-3 {
+  bottom: 10%;
+  left: 0;
+  --sx: -10px;
+  --sy: 8px;
+}
+
+.pixel-sparkle-4 {
+  bottom: 0;
+  right: 20%;
+  --sx: 8px;
+  --sy: 10px;
+}
+
+@keyframes pixel-sparkle-out {
+  0% {
+    opacity: 1;
+    transform: translate(0, 0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(var(--sx, 0), var(--sy, -8px)) scale(0.4);
+  }
+}
+
+.pixel-quip-bubble {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 30;
+  white-space: nowrap;
+  padding: 0.24rem 0.58rem;
+  border-radius: 999px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  font-size: 0.72rem;
+  font-weight: 600;
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.14);
+  pointer-events: none;
+}
+
+[data-reduced-motion="true"] .avatar-trigger-btn:hover .avatar-pixel-stage,
+[data-reduced-motion="true"] .avatar-poked,
+[data-reduced-motion="true"] .pixel-sparkle-dot {
+  animation: none;
+  transform: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .avatar-trigger-btn:hover .avatar-pixel-stage,
+  .avatar-poked,
+  .pixel-sparkle-dot {
+    animation: none;
+    transform: none;
+  }
+}
+
+.playbook-rule-row {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.34rem 0.5rem;
+  border-radius: 8px;
+  background: var(--bg-card-muted);
+  border: 1px solid var(--border-subtle);
+}
+
+.feedback-correction-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  margin-top: 0.35rem;
+}

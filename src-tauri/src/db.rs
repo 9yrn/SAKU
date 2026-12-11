@@ -492,6 +492,7 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
         "ALTER TABLE messages ADD COLUMN vault_actions_json TEXT NOT NULL DEFAULT '[]'",
         [],
     );
+    crate::learning::init_learning_tables(conn)?;
 
     let seeded: Option<String> = conn
         .query_row(

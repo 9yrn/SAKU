@@ -1,0 +1,637 @@
+use crate::db::{normalize_avatar_id, now_unix, set_setting};
+use crate::search::{decode_f32_blob, encode_f32_blob, hash_embed};
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::path::Path;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextBudget {
+    pub max_chunks: usize,
+    pub max_history_msgs: usize,
+    pub max_exemplars: usize,
+    pub max_playbook_rules: usize,
+    pub max_snippet_chars: usize,
+    pub tier_label: &'static str,
+}
+
+/// Small local models (1B-9B, Ollama, -mini/-lite) suffer sharp accuracy loss on bloated context.
+/// Scale retrieval/history budgets to the active model while giving frontier cloud models wider room.
+pub fn compute_context_budget(provider: &str, model: &str) -> ContextBudget {
+    let prov = provider.trim().to_ascii_lowercase();
+    let low = model.trim().to_ascii_lowercase();
+
+    let large_local = low.contains("14b")
+        || low.contains("27b")
+        || low.contains("32b")
+        || low.contains("70b")
+        || low.contains("72b");
+
+    let small_tag = low.contains(":1b")
+        || low.contains(":2b")
+        || low.contains(":3b")
+        || low.contains(":4b")
+        || low.contains("4b-")
+        || low.contains(":7b")
+        || low.contains(":8b")
+        || low.contains("8b-")
+        || low.contains(":9b")
+        || low.contains("-mini")
+        || low.contains("flash-lite")
+        || low.contains("haiku");
+
+    if (prov == "ollama" && !large_local) || small_tag {
+        ContextBudget {
+            max_chunks: 4,
+            max_history_msgs: 6,
+            max_exemplars: 2,
+            max_playbook_rules: 6,
+            max_snippet_chars: 480,
+            tier_label: "compact-local",
+        }
+    } else {
+        ContextBudget {
+            max_chunks: 8,
+            max_history_msgs: 14,
+            max_exemplars: 3,
+            max_playbook_rules: 10,
+            max_snippet_chars: 1100,
+            tier_label: "full-cloud",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlaybookRule {
+    pub id: String,
+    pub avatar_id: String,
+    pub rule_text: String,
+    pub category: String,
+    pub score: i64,
+    pub helpful_count: i64,
+    pub harmful_count: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedExemplar {
+    pub id: String,
+    pub avatar_id: String,
+    pub prompt_text: String,
+    pub response_excerpt: String,
+    pub model_used: String,
+    pub similarity: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentLearningState {
+    pub avatar_id: String,
+    pub rules: Vec<PlaybookRule>,
+    pub exemplar_count: usize,
+    pub positive_feedback: usize,
+    pub negative_feedback: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConsolidationReport {
+    pub merged_count: usize,
+    pub pruned_count: usize,
+    pub active_rules: usize,
+    pub exemplar_count: usize,
+}
+
+pub fn init_learning_tables(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS llm_playbook_rules (
+            id TEXT PRIMARY KEY,
+            avatar_id TEXT NOT NULL,
+            rule_text TEXT NOT NULL,
+            category TEXT NOT NULL,
+            score INTEGER NOT NULL DEFAULT 1,
+            helpful_count INTEGER NOT NULL DEFAULT 0,
+            harmful_count INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_playbook_avatar ON llm_playbook_rules(avatar_id, score DESC);
+        CREATE TABLE IF NOT EXISTS llm_exemplars (
+            id TEXT PRIMARY KEY,
+            avatar_id TEXT NOT NULL,
+            prompt_text TEXT NOT NULL,
+            response_excerpt TEXT NOT NULL,
+            model_used TEXT NOT NULL,
+            embedding BLOB NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_exemplars_avatar ON llm_exemplars(avatar_id, created_at DESC);",
+    )
+    .map_err(|e| format!("init learning tables: {e}"))?;
+    Ok(())
+}
+
+fn token_set(s: &str) -> HashSet<String> {
+    s.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| w.len() >= 3)
+        .map(str::to_string)
+        .collect()
+}
+
+fn token_jaccard(a: &str, b: &str) -> f64 {
+    let sa = token_set(a);
+    let sb = token_set(b);
+    if sa.is_empty() || sb.is_empty() {
+        return 0.0;
+    }
+    let inter = sa.intersection(&sb).count() as f64;
+    let union = sa.union(&sb).count() as f64;
+    if union == 0.0 {
+        0.0
+    } else {
+        inter / union
+    }
+}
+
+fn cosine_sim(a: &[f32], b: &[f32]) -> f64 {
+    if a.len() != b.len() || a.is_empty() {
+        return 0.0;
+    }
+    let mut dot = 0.0f64;
+    let mut na = 0.0f64;
+    let mut nb = 0.0f64;
+    for i in 0..a.len() {
+        let x = a[i] as f64;
+        let y = b[i] as f64;
+        dot += x * y;
+        na += x * x;
+        nb += y * y;
+    }
+    let denom = na.sqrt() * nb.sqrt();
+    if denom == 0.0 {
+        0.0
+    } else {
+        (dot / denom).clamp(0.0, 1.0)
+    }
+}
+
+fn next_id(prefix: &str, now: i64, salt: usize) -> String {
+    format!("{prefix}-{now}-{salt}")
+}
+
+fn feedback_counts(conn: &Connection, avatar: &str) -> (usize, usize) {
+    let key = format!("learning_counts:{avatar}");
+    if let Ok(Some(raw)) = crate::db::get_setting(conn, &key) {
+        if let Some((pos, neg)) = raw.split_once(':') {
+            return (pos.parse().unwrap_or(0), neg.parse().unwrap_or(0));
+        }
+    }
+    (0, 0)
+}
+
+fn save_feedback_counts(conn: &Connection, avatar: &str, pos: usize, neg: usize) -> Result<(), String> {
+    set_setting(conn, &format!("learning_counts:{avatar}"), &format!("{pos}:{neg}"))
+}
+
+pub fn get_learning_state(conn: &Connection, avatar_id: &str) -> Result<AgentLearningState, String> {
+    init_learning_tables(conn)?;
+    let norm = normalize_avatar_id(avatar_id).to_string();
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, avatar_id, rule_text, category, score, helpful_count, harmful_count, updated_at
+             FROM llm_playbook_rules WHERE avatar_id = ?1
+             ORDER BY score DESC, updated_at DESC",
+        )
+        .map_err(|e| format!("prepare rules: {e}"))?;
+    let rules = stmt
+        .query_map(params![norm], |r| {
+            Ok(PlaybookRule {
+                id: r.get(0)?,
+                avatar_id: r.get(1)?,
+                rule_text: r.get(2)?,
+                category: r.get(3)?,
+                score: r.get(4)?,
+                helpful_count: r.get(5)?,
+                harmful_count: r.get(6)?,
+                updated_at: r.get(7)?,
+            })
+        })
+        .map_err(|e| format!("query rules: {e}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("collect rules: {e}"))?;
+
+    let exemplar_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM llm_exemplars WHERE avatar_id = ?1",
+            params![norm],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let (positive_feedback, negative_feedback) = feedback_counts(conn, &norm);
+
+    Ok(AgentLearningState {
+        avatar_id: norm,
+        rules,
+        exemplar_count: exemplar_count.max(0) as usize,
+        positive_feedback,
+        negative_feedback,
+    })
+}
+
+pub fn get_top_playbook_rules(
+    conn: &Connection,
+    avatar_id: &str,
+    limit: usize,
+) -> Result<Vec<PlaybookRule>, String> {
+    init_learning_tables(conn)?;
+    let norm = normalize_avatar_id(avatar_id);
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, avatar_id, rule_text, category, score, helpful_count, harmful_count, updated_at
+             FROM llm_playbook_rules WHERE avatar_id = ?1 AND score >= -1
+             ORDER BY score DESC, updated_at DESC LIMIT ?2",
+        )
+        .map_err(|e| format!("prepare top rules: {e}"))?;
+    let rows = stmt
+        .query_map(params![norm, limit as i64], |r| {
+            Ok(PlaybookRule {
+                id: r.get(0)?,
+                avatar_id: r.get(1)?,
+                rule_text: r.get(2)?,
+                category: r.get(3)?,
+                score: r.get(4)?,
+                helpful_count: r.get(5)?,
+                harmful_count: r.get(6)?,
+                updated_at: r.get(7)?,
+            })
+        })
+        .map_err(|e| format!("query top rules: {e}"))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("collect top rules: {e}"))
+}
+
+pub fn retrieve_similar_exemplars(
+    conn: &Connection,
+    avatar_id: &str,
+    prompt: &str,
+    limit: usize,
+) -> Result<Vec<SavedExemplar>, String> {
+    init_learning_tables(conn)?;
+    if limit == 0 || prompt.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let norm = normalize_avatar_id(avatar_id);
+    let qvec = hash_embed(prompt);
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, avatar_id, prompt_text, response_excerpt, model_used, embedding
+             FROM llm_exemplars WHERE avatar_id = ?1 ORDER BY created_at DESC LIMIT 80",
+        )
+        .map_err(|e| format!("prepare exemplars: {e}"))?;
+    let mut scored: Vec<SavedExemplar> = stmt
+        .query_map(params![norm], |r| {
+            let ptxt: String = r.get(2)?;
+            let blob: Vec<u8> = r.get(5)?;
+            let vec = decode_f32_blob(&blob);
+            let sim = 0.65 * cosine_sim(&qvec, &vec) + 0.35 * token_jaccard(prompt, &ptxt);
+            Ok(SavedExemplar {
+                id: r.get(0)?,
+                avatar_id: r.get(1)?,
+                prompt_text: ptxt,
+                response_excerpt: r.get(3)?,
+                model_used: r.get(4)?,
+                similarity: sim,
+            })
+        })
+        .map_err(|e| format!("query exemplars: {e}"))?
+        .filter_map(Result::ok)
+        .filter(|e| e.similarity >= 0.16)
+        .collect();
+
+    scored.sort_by(|a, b| {
+        b.similarity
+            .partial_cmp(&a.similarity)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    scored.truncate(limit);
+    Ok(scored)
+}
+
+fn distill_rule_from_correction(prompt_text: &str, correction_note: Option<&str>) -> (String, String) {
+    let raw_note = correction_note.unwrap_or("").trim();
+    if !raw_note.is_empty() {
+        let cleaned: String = raw_note.split_whitespace().collect::<Vec<_>>().join(" ");
+        let truncated: String = cleaned.chars().take(180).collect();
+        let cat = if truncated.to_ascii_lowercase().contains("short")
+            || truncated.to_ascii_lowercase().contains("concise")
+            || truncated.to_ascii_lowercase().contains("format")
+            || truncated.to_ascii_lowercase().contains("bullet")
+        {
+            "format"
+        } else if truncated.to_ascii_lowercase().contains("cite")
+            || truncated.to_ascii_lowercase().contains("source")
+            || truncated.to_ascii_lowercase().contains("verify")
+        {
+            "accuracy"
+        } else {
+            "preference"
+        };
+        return (truncated, cat.into());
+    }
+
+    let topic: String = prompt_text
+        .split_whitespace()
+        .take(7)
+        .collect::<Vec<_>>()
+        .join(" ");
+    (
+        format!("Be more accurate, concrete, and concise on tasks like: \"{topic}\""),
+        "accuracy".into(),
+    )
+}
+
+pub fn record_feedback(
+    conn: &Connection,
+    avatar_id: &str,
+    prompt_text: &str,
+    response_text: &str,
+    rating: i32,
+    correction_note: Option<&str>,
+    model_used: &str,
+) -> Result<AgentLearningState, String> {
+    init_learning_tables(conn)?;
+    let norm = normalize_avatar_id(avatar_id).to_string();
+    let now = now_unix();
+    let (mut pos, mut neg) = feedback_counts(conn, &norm);
+
+    if rating >= 0 {
+        pos += 1;
+        let p_clean: String = prompt_text.trim().chars().take(240).collect();
+        let r_clean: String = response_text.trim().chars().take(420).collect();
+        if !p_clean.is_empty() && !r_clean.is_empty() {
+            let existing = get_learning_state(conn, &norm)?.exemplar_count;
+            let id = next_id("ex", now, existing + 1);
+            let blob = encode_f32_blob(&hash_embed(&p_clean));
+            conn.execute(
+                "INSERT OR REPLACE INTO llm_exemplars(id, avatar_id, prompt_text, response_excerpt, model_used, embedding, created_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![id, norm, p_clean, r_clean, model_used.trim(), blob, now],
+            )
+            .map_err(|e| format!("insert exemplar: {e}"))?;
+
+            // Keep most recent 60 exemplars per friend
+            conn.execute(
+                "DELETE FROM llm_exemplars WHERE avatar_id = ?1 AND id NOT IN (
+                    SELECT id FROM llm_exemplars WHERE avatar_id = ?1 ORDER BY created_at DESC LIMIT 60
+                )",
+                params![norm],
+            )
+            .map_err(|e| format!("trim exemplars: {e}"))?;
+        }
+        // Reinforce top active rules when an answer succeeds
+        conn.execute(
+            "UPDATE llm_playbook_rules SET helpful_count = helpful_count + 1, score = score + 1
+             WHERE id IN (
+                SELECT id FROM llm_playbook_rules WHERE avatar_id = ?1 AND score >= 0
+                ORDER BY score DESC, updated_at DESC LIMIT 3
+             )",
+            params![norm],
+        )
+        .map_err(|e| format!("reinforce rules: {e}"))?;
+    } else {
+        neg += 1;
+        let (rule_text, category) = distill_rule_from_correction(prompt_text, correction_note);
+        let current = get_learning_state(conn, &norm)?;
+        if let Some(dup) = current
+            .rules
+            .iter()
+            .find(|r| token_jaccard(&r.rule_text, &rule_text) >= 0.72)
+        {
+            conn.execute(
+                "UPDATE llm_playbook_rules SET score = score + 1, updated_at = ?1 WHERE id = ?2",
+                params![now, dup.id],
+            )
+            .map_err(|e| format!("bump dup rule: {e}"))?;
+        } else {
+            let id = next_id("rule", now, current.rules.len() + 1);
+            conn.execute(
+                "INSERT INTO llm_playbook_rules(id, avatar_id, rule_text, category, score, helpful_count, harmful_count, updated_at)
+                 VALUES(?1, ?2, ?3, ?4, 1, 0, 0, ?5)",
+                params![id, norm, rule_text, category, now],
+            )
+            .map_err(|e| format!("insert rule: {e}"))?;
+        }
+    }
+
+    save_feedback_counts(conn, &norm, pos, neg)?;
+    get_learning_state(conn, &norm)
+}
+
+pub fn delete_playbook_rule(
+    conn: &Connection,
+    avatar_id: &str,
+    rule_id: &str,
+) -> Result<AgentLearningState, String> {
+    init_learning_tables(conn)?;
+    let norm = normalize_avatar_id(avatar_id);
+    conn.execute(
+        "DELETE FROM llm_playbook_rules WHERE avatar_id = ?1 AND id = ?2",
+        params![norm, rule_id],
+    )
+    .map_err(|e| format!("delete rule: {e}"))?;
+    get_learning_state(conn, norm)
+}
+
+pub fn consolidate_playbook(
+    conn: &Connection,
+    avatar_id: &str,
+) -> Result<(ConsolidationReport, AgentLearningState), String> {
+    init_learning_tables(conn)?;
+    let norm = normalize_avatar_id(avatar_id).to_string();
+    let mut state = get_learning_state(conn, &norm)?;
+    let mut pruned = 0usize;
+    let mut merged = 0usize;
+
+    // 1. Prune persistently harmful rules
+    for r in &state.rules {
+        if r.score <= -2 {
+            conn.execute("DELETE FROM llm_playbook_rules WHERE id = ?1", params![r.id])
+                .map_err(|e| format!("prune rule: {e}"))?;
+            pruned += 1;
+        }
+    }
+
+    // 2. Refresh & deduplicate overlapping rules (Jaccard >= 0.62), keeping highest-scored phrasing
+    state = get_learning_state(conn, &norm)?;
+    let mut kept: Vec<PlaybookRule> = Vec::new();
+    for rule in state.rules {
+        if let Some(target) = kept
+            .iter_mut()
+            .find(|k| token_jaccard(&k.rule_text, &rule.rule_text) >= 0.62)
+        {
+            target.score += rule.score.max(1);
+            target.helpful_count += rule.helpful_count;
+            conn.execute(
+                "UPDATE llm_playbook_rules SET score = ?1, helpful_count = ?2 WHERE id = ?3",
+                params![target.score, target.helpful_count, target.id],
+            )
+            .map_err(|e| format!("merge rule target: {e}"))?;
+            conn.execute("DELETE FROM llm_playbook_rules WHERE id = ?1", params![rule.id])
+                .map_err(|e| format!("delete merged rule: {e}"))?;
+            merged += 1;
+        } else {
+            kept.push(rule);
+        }
+    }
+
+    // 3. Enforce crisp 20-rule cap to avoid prompt bloat
+    if kept.len() > 20 {
+        for drop_rule in &kept[20..] {
+            let _ = conn.execute(
+                "DELETE FROM llm_playbook_rules WHERE id = ?1",
+                params![drop_rule.id],
+            );
+            pruned += 1;
+        }
+    }
+
+    let final_state = get_learning_state(conn, &norm)?;
+    let report = ConsolidationReport {
+        merged_count: merged,
+        pruned_count: pruned,
+        active_rules: final_state.rules.len(),
+        exemplar_count: final_state.exemplar_count,
+    };
+    Ok((report, final_state))
+}
+
+pub fn sync_playbook_markdown(vault_dir: &Path, state: &AgentLearningState) -> Result<(), String> {
+    let sub = if vault_dir.join("05-agents").is_dir() {
+        "05-agents"
+    } else {
+        "growth"
+    };
+    let dir = vault_dir.join(sub);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("create playbook dir: {e}"))?;
+    let mut md = format!(
+        "# {} — Evolving LLM Playbook\n\n- **Active Rules:** {}\n- **Saved Exemplars (👍):** {}\n- **Feedback (👍 / 👎):** {} / {}\n\n## Atomic Playbook Rules\n",
+        state.avatar_id.to_uppercase(),
+        state.rules.len(),
+        state.exemplar_count,
+        state.positive_feedback,
+        state.negative_feedback
+    );
+    if state.rules.is_empty() {
+        md.push_str("_No learned playbook rules yet. Rate replies with 👍/👎 to evolve this playbook._\n");
+    } else {
+        for r in &state.rules {
+            md.push_str(&format!("- **[{} · score {}]** {}\n", r.category, r.score, r.rule_text));
+        }
+    }
+    std::fs::write(dir.join(format!("{}-playbook.md", state.avatar_id)), md)
+        .map_err(|e| format!("write playbook md: {e}"))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::open_db;
+    use crate::vault::scaffold_organized_vault;
+
+    #[test]
+    fn context_budget_tightens_for_small_ollama_and_expands_for_frontier_models() {
+        let local_qwen = compute_context_budget("ollama", "qwen3.5:4b-q4_K_M");
+        assert_eq!(local_qwen.tier_label, "compact-local");
+        assert_eq!(local_qwen.max_chunks, 4);
+        assert_eq!(local_qwen.max_history_msgs, 6);
+
+        let cloud_gemini = compute_context_budget("gemini", "gemini-3.8-flash");
+        assert_eq!(cloud_gemini.tier_label, "full-cloud");
+        assert_eq!(cloud_gemini.max_chunks, 8);
+        assert!(cloud_gemini.max_snippet_chars > local_qwen.max_snippet_chars);
+
+        let mini_cloud = compute_context_budget("openai", "gpt-4o-mini");
+        assert_eq!(mini_cloud.tier_label, "compact-local");
+    }
+
+    #[test]
+    fn feedback_loop_retrieves_exemplars_evolves_ace_playbook_and_consolidates_without_collapse() {
+        let tmp_dir = std::env::temp_dir().join(format!("saku_learning_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let vault_dir = scaffold_organized_vault(&tmp_dir).unwrap();
+        let conn = open_db(&tmp_dir.join("learn.db")).unwrap();
+
+        // 1. Positive feedback saves an exemplar & reinforces retrieval
+        let st1 = record_feedback(
+            &conn,
+            "nori",
+            "Compare SQLite FTS5 vs HNSW vector search with citations",
+            "## Findings\nFTS5 gives exact lexical matching [S1], while dense vectors capture synonyms [S2].",
+            1,
+            None,
+            "qwen3.5:4b-q4_K_M",
+        )
+        .unwrap();
+        assert_eq!(st1.positive_feedback, 1);
+        assert_eq!(st1.exemplar_count, 1);
+
+        let hits = retrieve_similar_exemplars(
+            &conn,
+            "nori",
+            "Compare SQLite FTS5 search vs vector search",
+            2,
+        )
+        .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].response_excerpt.contains("FTS5"));
+
+        // 2. Negative feedback with correction adds delta playbook rules & avoids duplicate copies
+        let _ = record_feedback(
+            &conn,
+            "nori",
+            "Summarize quarterly budget",
+            "Long prose paragraph...",
+            -1,
+            Some("Always use a crisp Markdown comparison table with exact currency numbers"),
+            "qwen3.5:4b-q4_K_M",
+        )
+        .unwrap();
+        let st2 = record_feedback(
+            &conn,
+            "nori",
+            "Summarize budget v2",
+            "Another prose paragraph...",
+            -1,
+            Some("Always use crisp Markdown comparison table with exact currency numbers"),
+            "qwen3.5:4b-q4_K_M",
+        )
+        .unwrap();
+        // Exact/near duplicate merged automatically instead of bloating playbook
+        assert_eq!(st2.rules.len(), 1);
+        assert_eq!(st2.rules[0].score, 2);
+
+        // Insert a partially overlapping rule + one net-negative stale rule, then consolidate
+        conn.execute(
+            "INSERT INTO llm_playbook_rules(id, avatar_id, rule_text, category, score, helpful_count, harmful_count, updated_at)
+             VALUES('r-overlap', 'nori', 'Use a crisp Markdown comparison table showing currency numbers', 'format', 1, 0, 0, 10)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO llm_playbook_rules(id, avatar_id, rule_text, category, score, helpful_count, harmful_count, updated_at)
+             VALUES('r-stale', 'nori', 'Bad outdated rule', 'preference', -3, 0, 3, 5)",
+            [],
+        )
+        .unwrap();
+
+        let (report, consolidated) = consolidate_playbook(&conn, "nori").unwrap();
+        assert_eq!(report.pruned_count, 1);
+        assert_eq!(report.merged_count, 1);
+        assert_eq!(consolidated.rules.len(), 1);
+
+        sync_playbook_markdown(&vault_dir, &consolidated).unwrap();
+        let md = std::fs::read_to_string(vault_dir.join("05-agents/nori-playbook.md")).unwrap();
+        assert!(md.contains("Markdown comparison table"));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+}

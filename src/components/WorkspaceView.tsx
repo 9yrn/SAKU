@@ -10,10 +10,14 @@ import {
   Paperclip,
   Pin,
   Plus,
+  RefreshCw,
   SendHorizontal,
+  ShieldCheck,
   SlidersHorizontal,
   Sparkles,
   Sprout,
+  ThumbsDown,
+  ThumbsUp,
   Trash2,
   Users,
   X,
@@ -29,6 +33,7 @@ import { useSmoothStream } from "../hooks/useSmoothStream";
 import {
   SLASH_MODE_PRESETS,
   type AgentGrowth,
+  type AgentLearningState,
   type AvatarCustomization,
   type AvatarId,
   type AvatarState,
@@ -67,6 +72,8 @@ export interface AgentPaneState {
   errorMsg: string | null;
   isAuto?: boolean;
   autonomousHandoffs?: boolean;
+  verifyPass?: boolean;
+  verifying?: boolean;
 }
 
 interface WorkspaceViewProps {
@@ -100,6 +107,17 @@ interface WorkspaceViewProps {
   onPinMessage: (avatarId: AvatarId, content: string) => void;
   onTeachMemory: (avatarId: AvatarId, note: string) => Promise<void>;
   onDeleteMemory: (avatarId: AvatarId, memoryId: string) => Promise<void>;
+  learningStates?: Partial<Record<AvatarId, AgentLearningState>>;
+  onTogglePaneVerify?: (paneId: string) => void;
+  onRateMessage?: (
+    paneId: string,
+    promptText: string,
+    responseText: string,
+    rating: number,
+    correctionNote?: string,
+  ) => Promise<void>;
+  onDeletePlaybookRule?: (avatarId: AvatarId, ruleId: string) => Promise<void>;
+  onConsolidatePlaybook?: (avatarId: AvatarId) => Promise<string | void>;
   onToggleDoc: (docId: number) => void;
   onToggleFolder: (folder: string) => void;
   onSelectAllDocs: () => void;
@@ -141,6 +159,11 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   onPinMessage,
   onTeachMemory,
   onDeleteMemory,
+  learningStates,
+  onTogglePaneVerify,
+  onRateMessage,
+  onDeletePlaybookRule,
+  onConsolidatePlaybook,
   onToggleDoc,
   onToggleFolder,
   onSelectAllDocs,
@@ -158,6 +181,8 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   const [tuneOpenPane, setTuneOpenPane] = useState<string | null>(null);
   const [paneInputs, setPaneInputs] = useState<Record<string, string>>({});
   const [teachInput, setTeachInput] = useState("");
+  const [consolidatingAgent, setConsolidatingAgent] = useState<AvatarId | null>(null);
+  const [consolidateNote, setConsolidateNote] = useState<string | null>(null);
   const [copiedMsgId, setCopiedMsgId] = useState<number | null>(null);
 
   const modelOptions = useMemo(() => {
@@ -567,6 +592,18 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                       <Users size={12} /> Auto Team
                     </button>
                   )}
+                  {onTogglePaneVerify && (
+                    <button
+                      type="button"
+                      className={pane.verifyPass ? "btn-primary" : "pill"}
+                      title="Run 1-pass Critique & Revise self-check before final answer (great for small local LLMs)"
+                      aria-label={`Verify pass for ${isAuto ? "Auto" : friend.name}`}
+                      style={{ cursor: "pointer", padding: "0.22rem 0.55rem", fontSize: "0.72rem" }}
+                      onClick={() => onTogglePaneVerify(pane.paneId)}
+                    >
+                      <ShieldCheck size={12} /> Verify
+                    </button>
+                  )}
                   {!isAuto && (
                     <button
                       type="button"
@@ -669,6 +706,67 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                           Teach
                         </button>
                       </div>
+                      <div className="playbook-section" style={{ marginTop: "0.65rem", paddingTop: "0.55rem", borderTop: "1px solid var(--border-subtle)" }}>
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "0.35rem" }}>
+                          <strong style={{ fontSize: "0.78rem" }}>ACE Playbook Rules</strong>
+                          <span className="pill" style={{ fontSize: "0.7rem", padding: "0.1rem 0.45rem" }}>
+                            {learningStates?.[friend.id]?.exemplar_count ?? 0} 👍 exemplars
+                          </span>
+                        </div>
+                        <div style={{ display: "grid", gap: "0.3rem", maxHeight: 120, overflowY: "auto", marginBottom: "0.45rem" }}>
+                          {(learningStates?.[friend.id]?.rules.length ?? 0) === 0 ? (
+                            <p className="muted-copy" style={{ margin: 0, fontSize: "0.74rem" }}>
+                              Rate replies with 👍 or 👎 to evolve {friend.name}'s local playbook.
+                            </p>
+                          ) : (
+                            learningStates?.[friend.id]?.rules.map((rule) => (
+                              <div key={rule.id} className="playbook-rule-row">
+                                <span style={{ fontSize: "0.74rem", flex: 1 }}>{rule.rule_text}</span>
+                                <span className="muted-copy" style={{ fontSize: "0.68rem" }}>
+                                  +{rule.helpful_count}/-{rule.harmful_count}
+                                </span>
+                                {onDeletePlaybookRule && (
+                                  <button
+                                    type="button"
+                                    className="btn-ghost"
+                                    aria-label={`Remove rule ${rule.rule_text}`}
+                                    style={{ padding: "0.12rem" }}
+                                    onClick={() => onDeletePlaybookRule(friend.id, rule.id)}
+                                  >
+                                    <Trash2 size={12} />
+                                  </button>
+                                )}
+                              </div>
+                            ))
+                          )}
+                        </div>
+                        {onConsolidatePlaybook && (
+                          <button
+                            type="button"
+                            className="btn-secondary"
+                            style={{ width: "100%", fontSize: "0.75rem", padding: "0.32rem 0.6rem" }}
+                            disabled={consolidatingAgent === friend.id}
+                            onClick={async () => {
+                              setConsolidatingAgent(friend.id);
+                              try {
+                                const msg = await onConsolidatePlaybook(friend.id);
+                                if (typeof msg === "string" && msg) {
+                                  setConsolidateNote(msg);
+                                }
+                              } finally {
+                                setConsolidatingAgent(null);
+                              }
+                            }}
+                          >
+                            <RefreshCw size={12} /> Consolidate Playbook
+                          </button>
+                        )}
+                        {consolidateNote && (
+                          <p className="muted-copy" style={{ margin: "0.3rem 0 0", fontSize: "0.72rem" }}>
+                            {consolidateNote}
+                          </p>
+                        )}
+                      </div>
                     </div>
                   )}
 
@@ -727,6 +825,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                   window.setTimeout(() => setCopiedMsgId(null), 1500);
                 }}
                 onPinMessage={(msgAvatar, content) => onPinMessage(msgAvatar, content)}
+                onRateMessage={onRateMessage}
                 onSendStarter={(s) => onSendInPane(pane.paneId, s)}
               />
 
@@ -834,6 +933,13 @@ interface PaneStreamProps {
   copiedMsgId: number | null;
   onCopyMessage: (m: ChatMessage) => void;
   onPinMessage: (avatarId: AvatarId, content: string) => void;
+  onRateMessage?: (
+    paneId: string,
+    promptText: string,
+    responseText: string,
+    rating: number,
+    correctionNote?: string,
+  ) => Promise<void>;
   onSendStarter: (prompt: string) => void;
 }
 
@@ -894,11 +1000,16 @@ const PaneStream: React.FC<PaneStreamProps> = ({
   copiedMsgId,
   onCopyMessage,
   onPinMessage,
+  onRateMessage,
   onSendStarter,
 }) => {
   const endRef = useRef<HTMLDivElement | null>(null);
   const smoothText = useSmoothStream(pane.streamingText, pane.sending, reducedMotion);
   const [cycleIdx, setCycleIdx] = useState(0);
+  const [feedbackStatus, setFeedbackStatus] = useState<Record<number, "up" | "down">>({});
+  const [correctingMsgId, setCorrectingMsgId] = useState<number | null>(null);
+  const [correctionText, setCorrectionText] = useState("");
+  const [submittingFeedbackId, setSubmittingFeedbackId] = useState<number | null>(null);
 
   useEffect(() => {
     if (!pane.sending || !isAuto || pane.assignedAgentId) return;
@@ -941,10 +1052,14 @@ const PaneStream: React.FC<PaneStreamProps> = ({
         </div>
       )}
 
-      {pane.messages.map((m) => {
+      {pane.messages.map((m, idx) => {
         const isPinned =
           m.role === "assistant" && sharedNotes.some((n) => n.content === m.content);
         const msgFriend = getFriendProfile((m.agent_id as AvatarId) || pane.avatarId);
+        const prevUserMsg = [...pane.messages.slice(0, idx)]
+          .reverse()
+          .find((item) => item.role === "user");
+        const promptText = prevUserMsg?.content ?? "";
         return (
           <div key={m.id} className={`bubble-row ${m.role}`}>
             {m.role === "assistant" && m.agent_id && isAuto && (
@@ -972,25 +1087,102 @@ const PaneStream: React.FC<PaneStreamProps> = ({
               </div>
             )}
             {m.role === "assistant" && (
-              <div className="bubble-actions">
-                <button
-                  type="button"
-                  className="btn-ghost"
-                  style={{ padding: "0.15rem 0.45rem", fontSize: "0.72rem" }}
-                  onClick={() => onCopyMessage(m)}
-                >
-                  {copiedMsgId === m.id ? <Check size={12} /> : <Copy size={12} />}
-                  {copiedMsgId === m.id ? "Copied" : "Copy"}
-                </button>
-                <button
-                  type="button"
-                  className={isPinned ? "btn-primary" : "btn-ghost"}
-                  style={{ padding: "0.15rem 0.45rem", fontSize: "0.72rem" }}
-                  onClick={() => onPinMessage(msgFriend.id, m.content)}
-                >
-                  <Pin size={12} /> {isPinned ? "Pinned ✓" : "Pin to Context"}
-                </button>
-              </div>
+              <>
+                <div className="bubble-actions">
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    style={{ padding: "0.15rem 0.45rem", fontSize: "0.72rem" }}
+                    onClick={() => onCopyMessage(m)}
+                  >
+                    {copiedMsgId === m.id ? <Check size={12} /> : <Copy size={12} />}
+                    {copiedMsgId === m.id ? "Copied" : "Copy"}
+                  </button>
+                  <button
+                    type="button"
+                    className={isPinned ? "btn-primary" : "btn-ghost"}
+                    style={{ padding: "0.15rem 0.45rem", fontSize: "0.72rem" }}
+                    onClick={() => onPinMessage(msgFriend.id, m.content)}
+                  >
+                    <Pin size={12} /> {isPinned ? "Pinned ✓" : "Pin to Context"}
+                  </button>
+                  {onRateMessage && (
+                    <>
+                      <button
+                        type="button"
+                        className={feedbackStatus[m.id] === "up" ? "btn-primary" : "btn-ghost"}
+                        aria-label="Helpful reply"
+                        style={{ padding: "0.15rem 0.45rem", fontSize: "0.72rem" }}
+                        disabled={submittingFeedbackId === m.id}
+                        onClick={async () => {
+                          setSubmittingFeedbackId(m.id);
+                          try {
+                            await onRateMessage(pane.paneId, promptText, m.content, 1);
+                            setFeedbackStatus((prev) => ({ ...prev, [m.id]: "up" }));
+                            if (correctingMsgId === m.id) setCorrectingMsgId(null);
+                          } finally {
+                            setSubmittingFeedbackId(null);
+                          }
+                        }}
+                      >
+                        <ThumbsUp size={12} />
+                      </button>
+                      <button
+                        type="button"
+                        className={
+                          feedbackStatus[m.id] === "down" || correctingMsgId === m.id
+                            ? "btn-secondary"
+                            : "btn-ghost"
+                        }
+                        aria-label="Improve reply"
+                        style={{ padding: "0.15rem 0.45rem", fontSize: "0.72rem" }}
+                        onClick={() => {
+                          setCorrectingMsgId((cur) => (cur === m.id ? null : m.id));
+                          setCorrectionText("");
+                        }}
+                      >
+                        <ThumbsDown size={12} />
+                      </button>
+                    </>
+                  )}
+                </div>
+                {correctingMsgId === m.id && onRateMessage && (
+                  <div className="feedback-correction-bar">
+                    <input
+                      className="field-input"
+                      style={{ fontSize: "0.76rem", padding: "0.3rem 0.55rem", flex: 1 }}
+                      placeholder={`What should ${msgFriend.name} do differently?`}
+                      value={correctionText}
+                      onChange={(e) => setCorrectionText(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      style={{ fontSize: "0.74rem", padding: "0.28rem 0.6rem" }}
+                      disabled={submittingFeedbackId === m.id}
+                      onClick={async () => {
+                        setSubmittingFeedbackId(m.id);
+                        try {
+                          await onRateMessage(
+                            pane.paneId,
+                            promptText,
+                            m.content,
+                            -1,
+                            correctionText.trim() || undefined,
+                          );
+                          setFeedbackStatus((prev) => ({ ...prev, [m.id]: "down" }));
+                          setCorrectingMsgId(null);
+                          setCorrectionText("");
+                        } finally {
+                          setSubmittingFeedbackId(null);
+                        }
+                      }}
+                    >
+                      Teach Rule
+                    </button>
+                  </div>
+                )}
+              </>
             )}
           </div>
         );
@@ -1050,11 +1242,13 @@ const PaneStream: React.FC<PaneStreamProps> = ({
                   <span />
                   <span />
                 </span>
-                {pane.avatarState === "retrieving"
-                  ? "Checking your local vault..."
-                  : isAuto
-                    ? "Picking the best friend & thinking..."
-                    : friend.thinkingVerb}
+                {pane.verifying
+                  ? "Running 1-pass self-critique & verify..."
+                  : pane.avatarState === "retrieving"
+                    ? "Checking your local vault..."
+                    : isAuto
+                      ? "Picking the best friend & thinking..."
+                      : friend.thinkingVerb}
               </span>
             )}
           </div>

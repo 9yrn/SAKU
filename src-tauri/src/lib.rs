@@ -1,5 +1,6 @@
 pub mod db;
 pub mod ingest;
+pub mod learning;
 pub mod llm;
 pub mod search;
 pub mod vault;
@@ -19,7 +20,13 @@ use ingest::{
     MAX_INGEST_BYTES,
 };
 use llm::{
-    fetch_provider_models, load_persona_markdown, run_llm_completion, StreamEventPayload,
+    fetch_provider_models, load_persona_markdown, run_llm_completion,
+    run_llm_completion_with_learning, StreamEventPayload,
+};
+use learning::{
+    compute_context_budget, consolidate_playbook, delete_playbook_rule as remove_playbook_rule,
+    get_learning_state as fetch_agent_learning_state, get_top_playbook_rules, record_feedback,
+    retrieve_similar_exemplars, sync_playbook_markdown, AgentLearningState, ConsolidationReport,
 };
 use notify::RecommendedWatcher;
 use rusqlite::params;
@@ -1207,6 +1214,64 @@ fn vault_rebuild_index(state: State<AppState>) -> Result<Vec<VaultTreeNode>, Str
 }
 
 #[tauri::command]
+fn get_learning_state(
+    state: State<AppState>,
+    avatar_id: String,
+) -> Result<AgentLearningState, String> {
+    let conn = open_db(&state.db_path)?;
+    fetch_agent_learning_state(&conn, &avatar_id)
+}
+
+#[tauri::command]
+fn submit_message_feedback(
+    state: State<AppState>,
+    avatar_id: String,
+    prompt_text: String,
+    response_text: String,
+    rating: i32,
+    correction_note: Option<String>,
+    model_used: String,
+) -> Result<AgentLearningState, String> {
+    let conn = open_db(&state.db_path)?;
+    let updated = record_feedback(
+        &conn,
+        &avatar_id,
+        &prompt_text,
+        &response_text,
+        rating,
+        correction_note.as_deref(),
+        &model_used,
+    )?;
+    let _ = sync_playbook_markdown(&state.vault_path, &updated);
+    let _ = rebuild_vault_index(&state.vault_path);
+    Ok(updated)
+}
+
+#[tauri::command]
+fn delete_playbook_rule(
+    state: State<AppState>,
+    avatar_id: String,
+    rule_id: String,
+) -> Result<AgentLearningState, String> {
+    let conn = open_db(&state.db_path)?;
+    let updated = remove_playbook_rule(&conn, &avatar_id, &rule_id)?;
+    let _ = sync_playbook_markdown(&state.vault_path, &updated);
+    Ok(updated)
+}
+
+#[tauri::command]
+fn consolidate_agent_playbook(
+    state: State<AppState>,
+    avatar_id: String,
+) -> Result<(ConsolidationReport, AgentLearningState), String> {
+    let conn = open_db(&state.db_path)?;
+    let (report, updated) = consolidate_playbook(&conn, &avatar_id)?;
+    let _ = sync_playbook_markdown(&state.vault_path, &updated);
+    let _ = rebuild_vault_index(&state.vault_path);
+    Ok((report, updated))
+}
+
+#[tauri::command]
 fn run_benchmarks() -> Result<BenchmarkReport, String> {
     run_dev_benchmarks()
 }
@@ -1224,6 +1289,7 @@ async fn send_chat_message(
     auto_route: Option<bool>,
     autonomous_handoffs: Option<bool>,
     allow_vault_writes: Option<bool>,
+    verify_pass: Option<bool>,
 ) -> Result<ChatMessage, String> {
     let clean_prompt = prompt.trim();
     if clean_prompt.is_empty() {
@@ -1268,7 +1334,7 @@ async fn send_chat_message(
         (norm, None)
     };
 
-    let (routing, effective_provider, api_key, growth) = {
+    let (routing, effective_provider, active_model, api_key, growth) = {
         let conn = open_db(&state.db_path)?;
         let routing: RoutingConfig = get_json_or_default(&conn, "routing")?;
         let eff_provider = provider_override
@@ -1277,6 +1343,7 @@ async fn send_chat_message(
             .filter(|s| !s.is_empty())
             .unwrap_or(routing.default_provider.as_str())
             .to_string();
+        let active_model = routing.resolve_active_model(&eff_provider, model_override.as_deref());
         let key = get_setting(&conn, &format!("api_key:{eff_provider}"))?;
         let growth = get_agent_growth(&conn, &routed_avatar)?;
         append_message(
@@ -1287,8 +1354,9 @@ async fn send_chat_message(
             &[],
             &effective_behavior.mode,
         )?;
-        (routing, eff_provider, key, growth)
+        (routing, eff_provider, active_model, key, growth)
     };
+    let budget = compute_context_budget(&effective_provider, &active_model);
 
     if auto_route == Some(true) {
         let _ = app.emit(
@@ -1313,7 +1381,7 @@ async fn send_chat_message(
     );
 
     let (qvec, qbackend) = search::embed_text(clean_prompt, Some(&routing.ollama_url)).await;
-    let (citations, history) = {
+    let (citations, history, playbook_rules, exemplars) = {
         let conn = open_db(&state.db_path)?;
         let shield_vault = {
             let mut session = state
@@ -1328,7 +1396,7 @@ async fn send_chat_message(
             &qvec,
             &qbackend,
             effective_behavior.recency_bias,
-            8,
+            budget.max_chunks,
             context_scope.as_ref(),
         )?;
         if shield_vault {
@@ -1336,8 +1404,12 @@ async fn send_chat_message(
             citations.retain(|c| !c.path_or_ref.starts_with(&vault_prefix));
         }
         let all_msgs = get_messages(&conn, &conversation_id)?;
-        let start = all_msgs.len().saturating_sub(14);
-        (citations, all_msgs[start..].to_vec())
+        let start = all_msgs.len().saturating_sub(budget.max_history_msgs);
+        let playbook_rules =
+            get_top_playbook_rules(&conn, &routed_avatar, budget.max_playbook_rules)?;
+        let exemplars =
+            retrieve_similar_exemplars(&conn, &routed_avatar, clean_prompt, budget.max_exemplars)?;
+        (citations, all_msgs[start..].to_vec(), playbook_rules, exemplars)
     };
 
     let _ = app.emit(
@@ -1427,24 +1499,122 @@ async fn send_chat_message(
     }
 
     let allow_writes = allow_vault_writes.unwrap_or(false);
-    match run_llm_completion(
-        &app,
-        &conversation_id,
-        &routing,
-        &effective_behavior,
-        api_key.as_deref(),
-        &history,
-        &citations,
-        Some(&effective_provider),
-        model_override.as_deref(),
-        shared_notes,
-        Some(&growth),
-        allow_writes,
-        &collab_turns,
-        true,
-    )
-    .await
-    {
+    let completion_res = if verify_pass == Some(true) {
+        let draft = run_llm_completion_with_learning(
+            &app,
+            &conversation_id,
+            &routing,
+            &effective_behavior,
+            api_key.as_deref(),
+            &history,
+            &citations,
+            Some(&effective_provider),
+            model_override.as_deref(),
+            shared_notes,
+            Some(&growth),
+            allow_writes,
+            &collab_turns,
+            false,
+            &playbook_rules,
+            &exemplars,
+            budget.max_snippet_chars,
+        )
+        .await;
+        match draft {
+            Ok(draft_text) => {
+                let _ = app.emit(
+                    "saku://chat-stream",
+                    StreamEventPayload {
+                        conversation_id: conversation_id.clone(),
+                        state: "verifying".into(),
+                        ..Default::default()
+                    },
+                );
+                let verify_history = vec![
+                    ChatMessage {
+                        id: 0,
+                        conversation_id: conversation_id.clone(),
+                        role: "user".into(),
+                        content: clean_prompt.to_string(),
+                        citations: vec![],
+                        created_at: now_unix(),
+                        agent_id: None,
+                        route_reason: None,
+                        collab_turns: vec![],
+                        vault_actions: vec![],
+                    },
+                    ChatMessage {
+                        id: 0,
+                        conversation_id: conversation_id.clone(),
+                        role: "assistant".into(),
+                        content: draft_text,
+                        citations: vec![],
+                        created_at: now_unix(),
+                        agent_id: None,
+                        route_reason: None,
+                        collab_turns: vec![],
+                        vault_actions: vec![],
+                    },
+                    ChatMessage {
+                        id: 0,
+                        conversation_id: conversation_id.clone(),
+                        role: "user".into(),
+                        content: "Carefully self-check your draft against the question, your <ace_playbook> rules, and any retrieved [S1]/[S2] sources. Fix any inaccuracy, hallucination, or filler, and output ONLY the final improved reply.".into(),
+                        citations: vec![],
+                        created_at: now_unix(),
+                        agent_id: None,
+                        route_reason: None,
+                        collab_turns: vec![],
+                        vault_actions: vec![],
+                    },
+                ];
+                run_llm_completion_with_learning(
+                    &app,
+                    &conversation_id,
+                    &routing,
+                    &effective_behavior,
+                    api_key.as_deref(),
+                    &verify_history,
+                    &citations,
+                    Some(&effective_provider),
+                    model_override.as_deref(),
+                    shared_notes,
+                    Some(&growth),
+                    allow_writes,
+                    &collab_turns,
+                    true,
+                    &playbook_rules,
+                    &[],
+                    budget.max_snippet_chars,
+                )
+                .await
+            }
+            Err(e) => Err(e),
+        }
+    } else {
+        run_llm_completion_with_learning(
+            &app,
+            &conversation_id,
+            &routing,
+            &effective_behavior,
+            api_key.as_deref(),
+            &history,
+            &citations,
+            Some(&effective_provider),
+            model_override.as_deref(),
+            shared_notes,
+            Some(&growth),
+            allow_writes,
+            &collab_turns,
+            true,
+            &playbook_rules,
+            &exemplars,
+            budget.max_snippet_chars,
+        )
+        .await
+    };
+
+    match completion_res {
         Ok(raw_reply_text) => {
             let (reply_text, pending_saves) = if allow_writes {
                 extract_vault_save_blocks(&raw_reply_text)
@@ -1677,6 +1847,10 @@ pub fn run() {
             vault_move_file,
             vault_delete_file,
             vault_rebuild_index,
+            get_learning_state,
+            submit_message_feedback,
+            delete_playbook_rule,
+            consolidate_agent_playbook,
         ])
         .run(tauri::generate_context!())
         .expect("error while running SAKU");

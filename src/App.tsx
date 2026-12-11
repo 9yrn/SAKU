@@ -31,6 +31,7 @@ import {
   DEFAULT_AVATAR_CUSTOMIZATIONS,
   DEFAULT_UI_PREFS,
   type AgentGrowth,
+  type AgentLearningState,
   type ApiKeyStatus,
   type AppView,
   type AvatarId,
@@ -108,6 +109,8 @@ function createPane(
     errorMsg: null,
     isAuto,
     autonomousHandoffs,
+    verifyPass: false,
+    verifying: false,
   };
 }
 
@@ -133,6 +136,9 @@ export const App: React.FC = () => {
   const [apiKeys, setApiKeys] = useState<ApiKeyStatus[]>([]);
   const [uiPrefs, setUiPrefs] = useState<UiPrefs>(DEFAULT_UI_PREFS);
   const [agentGrowth, setAgentGrowth] = useState<AgentGrowth[]>([]);
+  const [learningStates, setLearningStates] = useState<
+    Partial<Record<AvatarId, AgentLearningState>>
+  >({});
   const [personaDocs, setPersonaDocs] = useState<PersonaDoc[]>([]);
   const [detectedSources, setDetectedSources] = useState<DetectedAppSource[]>([]);
   const [vaultPath, setVaultPath] = useState("");
@@ -291,6 +297,15 @@ export const App: React.FC = () => {
         setApiKeys(boot.api_keys);
         setUiPrefs(mergedPrefs);
         setAgentGrowth(boot.agent_growth ?? []);
+        for (const f of FRIENDS_CATALOG) {
+          if (typeof api.getLearningState === "function") {
+            Promise.resolve(api.getLearningState(f.id))
+              .then((ls) => {
+                if (ls) setLearningStates((prev) => ({ ...prev, [f.id]: ls }));
+              })
+              .catch(() => {});
+          }
+        }
         setVaultPath(boot.vault_path ?? "");
         panesRef.current = [initialPane];
         setPanes([initialPane]);
@@ -349,18 +364,22 @@ export const App: React.FC = () => {
           streamingCitations: ev.citations ?? pane.streamingCitations,
         };
       }
+      if (ev.state === "verifying") {
+        return { ...pane, verifying: true, avatarState: "generating" as const };
+      }
       if (ev.state === "generating") {
         return { ...pane, avatarState: "generating" as const };
       }
       if (ev.state === "delta" && ev.delta) {
-        return { ...pane, streamingText: pane.streamingText + ev.delta };
+        return { ...pane, verifying: false, streamingText: pane.streamingText + ev.delta };
       }
       if (ev.state === "done") {
-        return { ...pane, avatarState: "idle" as const };
+        return { ...pane, verifying: false, avatarState: "idle" as const };
       }
       if (ev.state === "error") {
         return {
           ...pane,
+          verifying: false,
           avatarState: "error" as const,
           errorMsg: ev.error ?? pane.errorMsg,
         };
@@ -544,6 +563,7 @@ export const App: React.FC = () => {
     updateSingleOrMultiPane(paneId, (p) => ({
       ...p,
       sending: true,
+      verifying: false,
       errorMsg: null,
       streamingText: "",
       streamingCitations: [],
@@ -567,10 +587,12 @@ export const App: React.FC = () => {
         autoRoute: isAuto ? true : undefined,
         autonomousHandoffs: target.autonomousHandoffs,
         allowVaultWrites: uiPrefs.allow_vault_writes,
+        verifyPass: target.verifyPass,
       });
       updateSingleOrMultiPane(paneId, (p) => ({
         ...p,
         sending: false,
+        verifying: false,
         avatarState: "idle",
         streamingText: "",
         streamingCitations: [],
@@ -589,6 +611,7 @@ export const App: React.FC = () => {
       updateSingleOrMultiPane(paneId, (p) => ({
         ...p,
         sending: false,
+        verifying: false,
         avatarState: "error",
         errorMsg: msg,
       }));
@@ -944,6 +967,13 @@ export const App: React.FC = () => {
                     autonomousHandoffs: !p.autonomousHandoffs,
                   }))
                 }
+                learningStates={learningStates}
+                onTogglePaneVerify={(paneId) =>
+                  updateSingleOrMultiPane(paneId, (p) => ({
+                    ...p,
+                    verifyPass: !p.verifyPass,
+                  }))
+                }
                 onLoadConversationInPane={async (paneId, convId) => {
                   const msgs = await api.getConversationMessages(convId);
                   updateSingleOrMultiPane(paneId, (p) => ({
@@ -984,6 +1014,37 @@ export const App: React.FC = () => {
                 onDeleteMemory={async (avatarId, memoryId) => {
                   const updated = await api.deleteFriendMemory(avatarId, memoryId);
                   setAgentGrowth(updated);
+                }}
+                onRateMessage={async (paneId, promptText, responseText, rating, correctionNote) => {
+                  const target =
+                    paneId === "auto"
+                      ? autoPaneRef.current
+                      : panesRef.current.find((p) => p.paneId === paneId);
+                  const targetMsg = target?.messages.find(
+                    (m) => m.role === "assistant" && m.content === responseText,
+                  );
+                  const avatarId = normalizeAvatarId(
+                    targetMsg?.agent_id ?? target?.avatarId ?? "saku",
+                  );
+                  const modelUsed = target?.modelOverride || routingRef.current.default_model || "";
+                  const updated = await api.submitMessageFeedback({
+                    avatarId,
+                    promptText,
+                    responseText,
+                    rating,
+                    correctionNote,
+                    modelUsed,
+                  });
+                  setLearningStates((prev) => ({ ...prev, [avatarId]: updated }));
+                }}
+                onDeletePlaybookRule={async (avatarId, ruleId) => {
+                  const updated = await api.deletePlaybookRule(avatarId, ruleId);
+                  setLearningStates((prev) => ({ ...prev, [avatarId]: updated }));
+                }}
+                onConsolidatePlaybook={async (avatarId) => {
+                  const [report, updated] = await api.consolidateAgentPlaybook(avatarId);
+                  setLearningStates((prev) => ({ ...prev, [avatarId]: updated }));
+                  return `Merged ${report.merged_count}, pruned ${report.pruned_count} · ${report.active_rules} active rules`;
                 }}
                 onToggleDoc={(docId) =>
                   setSelectedDocIds((prev) =>

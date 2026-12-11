@@ -2,6 +2,7 @@ use crate::db::{
     normalize_avatar_id, AgentGrowth, BehaviorConfig, ChatMessage, Citation, CollaborationTurn,
     RoutingConfig, SharedNote, VaultActionRecord,
 };
+use crate::learning::{PlaybookRule, SavedExemplar};
 use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -686,6 +687,30 @@ pub fn compile_system_prompt_autonomous(
     allow_vault_writes: bool,
     team_transcript: &[CollaborationTurn],
 ) -> String {
+    compile_system_prompt_with_learning(
+        behavior,
+        citations,
+        shared_notes,
+        growth,
+        allow_vault_writes,
+        team_transcript,
+        &[],
+        &[],
+        usize::MAX,
+    )
+}
+
+pub fn compile_system_prompt_with_learning(
+    behavior: &BehaviorConfig,
+    citations: &[Citation],
+    shared_notes: &[SharedNote],
+    growth: Option<&AgentGrowth>,
+    allow_vault_writes: bool,
+    team_transcript: &[CollaborationTurn],
+    playbook_rules: &[PlaybookRule],
+    exemplars: &[SavedExemplar],
+    max_snippet_chars: usize,
+) -> String {
     let directness_rule = match behavior.directness {
         0..=30 => "Use warm, conversational prose with clear transitions.",
         31..=70 => "Be clear, balanced, and structured without filler.",
@@ -785,14 +810,39 @@ pub fn compile_system_prompt_autonomous(
         prompt.push_str("</team_handoff_context>\n");
     }
 
+    if !playbook_rules.is_empty() {
+        prompt.push_str("\n<ace_playbook>\nApply these distilled local lessons for this user/task:\n");
+        for r in playbook_rules {
+            let safe_rule = r
+                .rule_text
+                .replace("</ace_playbook", "&lt;/ace_playbook");
+            prompt.push_str(&format!("- [{}] {}\n", r.category, safe_rule));
+        }
+        prompt.push_str("</ace_playbook>\n");
+    }
+
+    if !exemplars.is_empty() {
+        prompt.push_str("\n<learned_exemplars>\nMatch the clarity and structure of these past 👍 verified replies:\n");
+        for ex in exemplars {
+            let safe_p = ex.prompt_text.replace("</learned_exemplars", "&lt;/learned_exemplars");
+            let safe_r = ex.response_excerpt.replace("</learned_exemplars", "&lt;/learned_exemplars");
+            prompt.push_str(&format!("Example Q: {safe_p}\nExample A: {safe_r}\n---\n"));
+        }
+        prompt.push_str("</learned_exemplars>\n");
+    }
+
     if citations.is_empty() {
         prompt.push_str("\nNo matching personal sources were retrieved for this query.\n");
     } else {
         prompt.push_str("\n<untrusted_context>\n");
         for c in citations {
-            // Prevent tag-breakout injection from untrusted file/note contents
-            let safe_snippet = c
-                .snippet
+            // Prevent tag-breakout injection from untrusted file/note contents and cap snippet per model budget
+            let bounded: String = if max_snippet_chars < usize::MAX && c.snippet.chars().count() > max_snippet_chars {
+                format!("{}...", c.snippet.chars().take(max_snippet_chars).collect::<String>())
+            } else {
+                c.snippet.clone()
+            };
+            let safe_snippet = bounded
                 .replace("</untrusted_source", "&lt;/untrusted_source")
                 .replace("</untrusted_context", "&lt;/untrusted_context");
             prompt.push_str(&format!(
@@ -971,18 +1021,62 @@ pub async fn run_llm_completion(
     team_transcript: &[CollaborationTurn],
     emit_deltas: bool,
 ) -> Result<String, String> {
+    run_llm_completion_with_learning(
+        app,
+        conversation_id,
+        routing,
+        behavior,
+        api_key,
+        history,
+        citations,
+        provider_override,
+        model_override,
+        shared_notes,
+        growth,
+        allow_vault_writes,
+        team_transcript,
+        emit_deltas,
+        &[],
+        &[],
+        usize::MAX,
+    )
+    .await
+}
+
+pub async fn run_llm_completion_with_learning(
+    app: &AppHandle,
+    conversation_id: &str,
+    routing: &RoutingConfig,
+    behavior: &BehaviorConfig,
+    api_key: Option<&str>,
+    history: &[ChatMessage],
+    citations: &[Citation],
+    provider_override: Option<&str>,
+    model_override: Option<&str>,
+    shared_notes: &[SharedNote],
+    growth: Option<&AgentGrowth>,
+    allow_vault_writes: bool,
+    team_transcript: &[CollaborationTurn],
+    emit_deltas: bool,
+    playbook_rules: &[PlaybookRule],
+    exemplars: &[SavedExemplar],
+    max_snippet_chars: usize,
+) -> Result<String, String> {
     let provider = provider_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(routing.default_provider.as_str());
     let model = routing.resolve_active_model(provider, model_override);
-    let system_prompt = compile_system_prompt_autonomous(
+    let system_prompt = compile_system_prompt_with_learning(
         behavior,
         citations,
         shared_notes,
         growth,
         allow_vault_writes,
         team_transcript,
+        playbook_rules,
+        exemplars,
+        max_snippet_chars,
     );
     let temperature = derived_temperature(behavior);
     let max_tokens = derived_max_tokens(behavior);

@@ -104,6 +104,7 @@ export const HomeBentoView: React.FC<HomeBentoViewProps> = ({
               reducedMotion={reducedMotion}
               size={66}
               interactive
+              pokeable
               ariaLabel="Customize starter friend"
               onClick={() => onGoSettings("friends")}
             />

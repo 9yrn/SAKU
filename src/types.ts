@@ -188,6 +188,32 @@ export interface VaultTreeNode {
   files: VaultFsEntry[];
 }
 
+export interface PlaybookRule {
+  id: string;
+  avatar_id: string;
+  rule_text: string;
+  category: string;
+  score: number;
+  helpful_count: number;
+  harmful_count: number;
+  updated_at: number;
+}
+
+export interface AgentLearningState {
+  avatar_id: string;
+  rules: PlaybookRule[];
+  exemplar_count: number;
+  positive_feedback: number;
+  negative_feedback: number;
+}
+
+export interface ConsolidationReport {
+  merged_count: number;
+  pruned_count: number;
+  active_rules: number;
+  exemplar_count: number;
+}
+
 export interface AgentGrowth {
   avatar_id: AvatarId;
   xp: number;
@@ -404,7 +430,7 @@ export interface SyncResult {
 
 export interface StreamEventPayload {
   conversation_id: string;
-  state: "retrieving" | "assigned" | "collab" | "vault_action" | "generating" | "delta" | "done" | "error";
+  state: "retrieving" | "assigned" | "collab" | "vault_action" | "verifying" | "generating" | "delta" | "done" | "error";
   delta?: string | null;
   citations?: Citation[] | null;
   error?: string | null;

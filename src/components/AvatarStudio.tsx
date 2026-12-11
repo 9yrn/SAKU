@@ -176,6 +176,7 @@ export const AvatarStudio: React.FC<AvatarStudioProps> = ({
             customization={current}
             state="idle"
             reducedMotion={reducedMotion}
+            pokeable
             showStatusDot={false}
             size={104}
           />
@@ -273,6 +274,7 @@ export const AvatarStudio: React.FC<AvatarStudioProps> = ({
             customization={current}
             state="idle"
             reducedMotion={reducedMotion}
+            pokeable
             showStatusDot={false}
             size={140}
           />
