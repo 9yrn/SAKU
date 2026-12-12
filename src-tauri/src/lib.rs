@@ -1705,43 +1705,11 @@ async fn send_chat_message(
     }
 }
 
-/// Minimalist 44x44 (@2x for 22pt macOS menu bar) monochrome template silhouette:
-/// an open thin orbital ring paired with a clean 4-point SAKU spark inside.
+/// 44x44 (@2x for 22pt macOS menu bar) monochrome template menu bar icon decoded from tray-template.png.
 pub(crate) fn build_minimal_tray_template_icon() -> tauri::image::Image<'static> {
-    const SIZE: usize = 44;
-    const CENTER: f32 = (SIZE as f32) * 0.5;
-    let mut rgba = vec![0u8; SIZE * SIZE * 4];
-
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let mut hits = 0u8;
-            for sy in 0..4 {
-                for sx in 0..4 {
-                    let px = x as f32 + (sx as f32 + 0.5) * 0.25 - CENTER;
-                    let py = y as f32 + (sy as f32 + 0.5) * 0.25 - CENTER;
-                    let dist = (px * px + py * py).sqrt();
-                    let angle = py.atan2(px);
-                    // Thin open orbital ring (gap at top-right -0.78..-0.18 rad)
-                    let in_gap = angle > -0.78 && angle < -0.18;
-                    let in_ring = !in_gap && (dist - 15.2).abs() <= 1.45;
-                    // Minimal 4-point center spark
-                    let spark = (px.abs() / 7.8).powf(0.68) + (py.abs() / 7.8).powf(0.68) <= 1.0;
-                    if in_ring || spark {
-                        hits += 1;
-                    }
-                }
-            }
-            if hits > 0 {
-                let idx = (y * SIZE + x) * 4;
-                rgba[idx] = 0;
-                rgba[idx + 1] = 0;
-                rgba[idx + 2] = 0;
-                rgba[idx + 3] = ((hits as u16 * 255) / 16) as u8;
-            }
-        }
-    }
-
-    tauri::image::Image::new_owned(rgba, SIZE as u32, SIZE as u32)
+    tauri::image::Image::from_bytes(include_bytes!("../icons/tray-template.png"))
+        .expect("embedded tray-template.png must decode cleanly")
+        .to_owned()
 }
 
 pub fn run() {
