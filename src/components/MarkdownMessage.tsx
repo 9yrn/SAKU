@@ -14,7 +14,7 @@ function renderInline(
   selectedId: string | null,
   onSelectCite: (id: string) => void,
 ): React.ReactNode[] {
-  const tokens = line.split(/(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|\[S\d+\])/g);
+  const tokens = line.split(/(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|\[[SW]\d+\])/g);
   return tokens.map((tok, idx) => {
     if (!tok) return null;
     if (tok.startsWith("`") && tok.endsWith("`") && tok.length >= 2) {
@@ -39,7 +39,7 @@ function renderInline(
         <button
           key={idx}
           type="button"
-          className={`cite-pill ${selectedId === id ? "active" : ""}`}
+          className={`cite-pill ${id.startsWith("W") ? "web" : ""} ${selectedId === id ? "active" : ""}`}
           aria-label={`Inspect source ${id}: ${matched.doc_title}`}
           onClick={() => onSelectCite(id)}
         >

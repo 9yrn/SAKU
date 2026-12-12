@@ -45,6 +45,7 @@ export const QuickSakuWindow: React.FC = () => {
   const [sending, setSending] = useState(false);
   const [streamText, setStreamText] = useState("");
   const [assignedId, setAssignedId] = useState<AvatarId | null>(null);
+  const [searchingWeb, setSearchingWeb] = useState(false);
   const [collabTurns, setCollabTurns] = useState<CollaborationTurn[]>([]);
   const [lastMessage, setLastMessage] = useState<ChatMessage | null>(null);
   const [statusNote, setStatusNote] = useState<string | null>(null);
@@ -85,9 +86,12 @@ export const QuickSakuWindow: React.FC = () => {
         if (disposed || ev.conversation_id !== convIdRef.current) return;
         if (ev.state === "assigned" && ev.agent_id) {
           setAssignedId(normalizeAvatarId(ev.agent_id));
+        } else if (ev.state === "searching_web") {
+          setSearchingWeb(true);
         } else if (ev.state === "collab" && ev.collab_turn) {
           setCollabTurns((prev) => [...prev, ev.collab_turn!]);
         } else if (ev.state === "delta" && ev.delta) {
+          setSearchingWeb(false);
           setStreamText((prev) => prev + ev.delta);
         }
       })
@@ -129,6 +133,7 @@ export const QuickSakuWindow: React.FC = () => {
     setSending(true);
     setStreamText("");
     setAssignedId(null);
+    setSearchingWeb(false);
     setCollabTurns([]);
     setLastMessage(null);
     setStatusNote(null);
@@ -146,6 +151,7 @@ export const QuickSakuWindow: React.FC = () => {
         autoRoute: isAuto,
         autonomousHandoffs: uiPrefs.autonomous_handoffs,
         allowVaultWrites: uiPrefs.allow_vault_writes,
+        webMode: "auto",
       });
       setLastMessage(saved);
     } catch (err) {
@@ -253,7 +259,7 @@ export const QuickSakuWindow: React.FC = () => {
             </div>
           ) : sending ? (
             <p className="muted-copy" style={{ fontSize: "0.82rem" }}>
-              {activeFriend.thinkingVerb}
+              {searchingWeb ? "Searching live web..." : activeFriend.thinkingVerb}
             </p>
           ) : lastMessage ? (
             <div className="bubble assistant" style={{ maxWidth: "100%" }}>

@@ -116,6 +116,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [themeJsonInput, setThemeJsonInput] = useState("");
   const [benchReport, setBenchReport] = useState<BenchmarkReport | null>(null);
   const [benchBusy, setBenchBusy] = useState(false);
+  const [benchError, setBenchError] = useState<string | null>(null);
   const [status, setStatus] = useState<string | null>(null);
 
   useEffect(() => {
@@ -772,9 +773,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               disabled={benchBusy}
               onClick={async () => {
                 setBenchBusy(true);
+                setBenchError(null);
                 try {
                   const rep = await onRunBenchmarks();
                   setBenchReport(rep);
+                } catch (err) {
+                  setBenchError(err instanceof Error ? err.message : String(err));
                 } finally {
                   setBenchBusy(false);
                 }
@@ -783,6 +787,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <Gauge size={15} /> {benchBusy ? "Running..." : "Run Benchmarks"}
             </button>
           </div>
+
+          {benchError && (
+            <div role="alert" className="pane-error" style={{ marginTop: "0.65rem" }}>
+              {benchError}
+            </div>
+          )}
 
           {benchReport && (
             <div className="bench-grid">

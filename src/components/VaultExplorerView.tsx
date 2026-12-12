@@ -1,29 +1,49 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronDown,
   ChevronRight,
+  Clock,
+  Columns2,
   Edit3,
   Eye,
   FilePlus2,
+  FileText,
   Folder,
+  HardDrive,
   KeyRound,
+  LayoutDashboard,
+  LayoutGrid,
+  LayoutList,
   Lock,
   RefreshCw,
+  RotateCcw,
   Save,
   ShieldCheck,
   Trash2,
   Unlock,
+  Upload,
 } from "lucide-react";
 import { api } from "../bridge";
-import type { UiPrefs, VaultAuthStatus, VaultFsEntry, VaultTreeNode } from "../types";
+import type {
+  UiPrefs,
+  VaultAuthStatus,
+  VaultFsEntry,
+  VaultOverviewMeta,
+  VaultTrashItem,
+  VaultTreeNode,
+} from "../types";
 import { CharacterAvatar } from "./CharacterAvatar";
 import { MarkdownMessage } from "./MarkdownMessage";
 
 interface VaultExplorerViewProps {
   vaultPath: string;
   uiPrefs: UiPrefs;
+  initialCreateOpen?: boolean;
+  onConsumeInitialCreate?: () => void;
   onVaultMutated: () => Promise<void>;
 }
+
+type VaultViewMode = "overview" | "list" | "cards" | "split" | "trash";
 
 const FOLDER_OPTIONS = [
   "00-inbox",
@@ -33,15 +53,57 @@ const FOLDER_OPTIONS = [
   "04-apps/web-clips",
   "04-apps/calendar",
   "04-apps/chat-exports",
+  "04-apps/email",
+  "04-apps/feeds",
+  "04-apps/bookmarks",
 ];
+
+const FOLDER_FRIENDLY_LABELS: Record<string, string> = {
+  "00-inbox": "Inbox",
+  "01-daily": "Daily Notes",
+  "02-projects": "Projects",
+  "03-knowledge": "Knowledge",
+  "04-apps": "Connected Apps",
+  "05-agents": "Agent Logs",
+};
+
+function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function formatShortDate(unix: number): string {
+  if (!unix) return "—";
+  try {
+    return new Date(unix * 1000).toLocaleDateString(undefined, {
+      month: "short",
+      day: "numeric",
+    });
+  } catch {
+    return "—";
+  }
+}
+
+function daysRemaining(expiresAt: number): number {
+  const now = Math.floor(Date.now() / 1000);
+  return Math.max(0, Math.ceil((expiresAt - now) / 86400));
+}
 
 export const VaultExplorerView: React.FC<VaultExplorerViewProps> = ({
   vaultPath,
   uiPrefs,
+  initialCreateOpen,
+  onConsumeInitialCreate,
   onVaultMutated,
 }) => {
   const [auth, setAuth] = useState<VaultAuthStatus | null>(null);
   const [tree, setTree] = useState<VaultTreeNode[]>([]);
+  const [trashItems, setTrashItems] = useState<VaultTrashItem[]>([]);
+  const [overviewMeta, setOverviewMeta] = useState<VaultOverviewMeta | null>(null);
+  const [viewMode, setViewMode] = useState<VaultViewMode>("overview");
+  const [folderFilter, setFolderFilter] = useState<string>("all");
   const [selectedRel, setSelectedRel] = useState<string>("INDEX.md");
   const [content, setContent] = useState<string>("");
   const [draftContent, setDraftContent] = useState<string>("");
@@ -51,6 +113,9 @@ export const VaultExplorerView: React.FC<VaultExplorerViewProps> = ({
   const [passcodeInput, setPasscodeInput] = useState("");
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [dropActive, setDropActive] = useState(false);
+  const [confirmEmptyTrash, setConfirmEmptyTrash] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   // Security setup/policy popover
   const [securityOpen, setSecurityOpen] = useState(false);
@@ -60,15 +125,36 @@ export const VaultExplorerView: React.FC<VaultExplorerViewProps> = ({
   const [shieldAi, setShieldAi] = useState(false);
 
   // New note modal/inline composer
-  const [creating, setCreating] = useState(false);
+  const [creating, setCreating] = useState(Boolean(initialCreateOpen));
   const [newFolder, setNewFolder] = useState("00-inbox");
   const [newTitle, setNewTitle] = useState("");
   const [newBody, setNewBody] = useState("");
   const [renameDraft, setRenameDraft] = useState("");
 
+  useEffect(() => {
+    if (initialCreateOpen) {
+      setCreating(true);
+      onConsumeInitialCreate?.();
+    }
+  }, [initialCreateOpen, onConsumeInitialCreate]);
+
+  const refreshTrashAndMeta = async () => {
+    const [trash, meta] = await Promise.all([
+      typeof api.vaultListTrash === "function"
+        ? api.vaultListTrash().catch(() => [])
+        : Promise.resolve([]),
+      typeof api.vaultGetOverview === "function"
+        ? api.vaultGetOverview().catch(() => null)
+        : Promise.resolve(null),
+    ]);
+    setTrashItems(trash);
+    setOverviewMeta(meta);
+  };
+
   const loadTreeAndFile = async (preferredRel?: string) => {
     const nodes = await api.vaultListTree();
     setTree(nodes);
+    await refreshTrashAndMeta();
     const allFiles = nodes.flatMap((n) => n.files);
     const pick =
       allFiles.find((f) => f.rel_path === (preferredRel ?? selectedRel)) ??
@@ -126,6 +212,29 @@ export const VaultExplorerView: React.FC<VaultExplorerViewProps> = ({
     }
   };
 
+  const handleUploadFiles = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    if (typeof api.vaultUploadBytes !== "function") return;
+    setErrorMsg(null);
+    const targetFolder =
+      folderFilter !== "all" && folderFilter !== "" ? folderFilter : "00-inbox";
+    let lastRel = "";
+    try {
+      for (const file of Array.from(files)) {
+        const bytes = Array.from(new Uint8Array(await file.arrayBuffer()));
+        const [rel] = await api.vaultUploadBytes(targetFolder, file.name, bytes);
+        lastRel = rel;
+      }
+      if (lastRel) {
+        await loadTreeAndFile(lastRel);
+        await onVaultMutated();
+        setStatusMsg(`Uploaded ${files.length} file${files.length > 1 ? "s" : ""} to Vault.`);
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const filteredTree = useMemo(() => {
     const q = filterText.trim().toLowerCase();
     if (!q) return tree;
@@ -141,6 +250,45 @@ export const VaultExplorerView: React.FC<VaultExplorerViewProps> = ({
       }))
       .filter((n) => n.files.length > 0 || n.name.toLowerCase().includes(q));
   }, [tree, filterText]);
+
+  const folderNodes = useMemo(
+    () => tree.filter((n) => n.rel_path !== ""),
+    [tree],
+  );
+
+  const visibleFiles = useMemo(() => {
+    const q = filterText.trim().toLowerCase();
+    return tree
+      .filter((n) => folderFilter === "all" || n.rel_path === folderFilter)
+      .flatMap((n) => n.files)
+      .filter((f) => {
+        if (!q) return true;
+        return (
+          f.name.toLowerCase().includes(q) ||
+          f.rel_path.toLowerCase().includes(q) ||
+          f.summary.toLowerCase().includes(q)
+        );
+      });
+  }, [tree, folderFilter, filterText]);
+
+  const computedStorage = useMemo(() => {
+    if (overviewMeta) return overviewMeta;
+    const all = tree.flatMap((n) => n.files);
+    const total_bytes = all.reduce((acc, f) => acc + f.size_bytes, 0);
+    return {
+      total_bytes,
+      total_files: all.length,
+      trash_bytes: trashItems.reduce((acc, t) => acc + t.size_bytes, 0),
+      trash_files: trashItems.length,
+      by_folder: folderNodes.map((n) => ({
+        folder: n.rel_path,
+        label: n.name,
+        file_count: n.file_count,
+        size_bytes: n.files.reduce((acc, f) => acc + f.size_bytes, 0),
+      })),
+      recent_activity: [],
+    } satisfies VaultOverviewMeta;
+  }, [overviewMeta, tree, trashItems, folderNodes]);
 
   const currentFolder = useMemo(() => {
     if (!selectedRel.includes("/")) return "00-inbox";
@@ -217,6 +365,162 @@ export const VaultExplorerView: React.FC<VaultExplorerViewProps> = ({
 
   const isIndex = selectedRel === "INDEX.md";
 
+  const renderReaderCard = () => (
+    <section className="bento-card vault-reader-pane">
+      {selectedRel ? (
+        <>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "0.5rem", flexWrap: "wrap", borderBottom: "1px solid var(--border-subtle)", paddingBottom: "0.55rem" }}>
+            <div>
+              <strong style={{ fontSize: "0.94rem", fontFamily: "var(--font-mono)" }}>
+                {selectedRel === "INDEX.md" ? "Vault Overview · INDEX" : `Path: ${selectedRel}`}
+              </strong>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: "0.4rem", flexWrap: "wrap" }}>
+              {!isIndex && (
+                <>
+                  <select
+                    aria-label="Move file to folder"
+                    className="pane-model-select"
+                    value={currentFolder}
+                    onChange={async (e) => {
+                      setErrorMsg(null);
+                      try {
+                        const [nextRel] = await api.vaultMoveFile(selectedRel, e.target.value);
+                        await loadTreeAndFile(nextRel);
+                        await onVaultMutated();
+                        setStatusMsg(`Moved to ${nextRel}`);
+                      } catch (err) {
+                        setErrorMsg(err instanceof Error ? err.message : String(err));
+                      }
+                    }}
+                  >
+                    {FOLDER_OPTIONS.map((f) => (
+                      <option key={f} value={f}>
+                        Move: {f}
+                      </option>
+                    ))}
+                  </select>
+
+                  <button
+                    type="button"
+                    className={editMode ? "btn-secondary" : "btn-ghost"}
+                    style={{ padding: "0.3rem 0.6rem", fontSize: "0.78rem" }}
+                    onClick={() => setEditMode((v) => !v)}
+                  >
+                    {editMode ? (
+                      <>
+                        <Eye size={13} /> Read
+                      </>
+                    ) : (
+                      <>
+                        <Edit3 size={13} /> Edit
+                      </>
+                    )}
+                  </button>
+
+                  {editMode && (
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      style={{ padding: "0.3rem 0.7rem", fontSize: "0.78rem" }}
+                      onClick={async () => {
+                        setErrorMsg(null);
+                        try {
+                          await api.vaultWriteFile(selectedRel, draftContent);
+                          setContent(draftContent);
+                          setEditMode(false);
+                          await loadTreeAndFile(selectedRel);
+                          await onVaultMutated();
+                          setStatusMsg(`Saved ${selectedRel}`);
+                        } catch (err) {
+                          setErrorMsg(err instanceof Error ? err.message : String(err));
+                        }
+                      }}
+                    >
+                      <Save size={13} /> Save File
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    aria-label="Delete vault file"
+                    style={{ padding: "0.3rem 0.5rem" }}
+                    onClick={async () => {
+                      setErrorMsg(null);
+                      try {
+                        const removedPath = selectedRel;
+                        await api.vaultDeleteFile(removedPath);
+                        await loadTreeAndFile("INDEX.md");
+                        await onVaultMutated();
+                        setStatusMsg(`Moved ${removedPath} to Recently Deleted.`);
+                      } catch (err) {
+                        setErrorMsg(err instanceof Error ? err.message : String(err));
+                      }
+                    }}
+                  >
+                    <Trash2 size={14} />
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+
+          {!isIndex && (
+            <div style={{ display: "flex", gap: "0.4rem", alignItems: "center" }}>
+              <input
+                aria-label="Rename vault file"
+                className="field-input"
+                style={{ maxWidth: 260, fontSize: "0.78rem", padding: "0.32rem 0.55rem" }}
+                value={renameDraft}
+                onChange={(e) => setRenameDraft(e.target.value)}
+              />
+              <button
+                type="button"
+                className="btn-secondary"
+                style={{ fontSize: "0.76rem", padding: "0.32rem 0.65rem" }}
+                onClick={async () => {
+                  if (!renameDraft.trim()) return;
+                  setErrorMsg(null);
+                  try {
+                    const [nextRel] = await api.vaultMoveFile(
+                      selectedRel,
+                      currentFolder,
+                      renameDraft.trim(),
+                    );
+                    await loadTreeAndFile(nextRel);
+                    await onVaultMutated();
+                  } catch (err) {
+                    setErrorMsg(err instanceof Error ? err.message : String(err));
+                  }
+                }}
+              >
+                Rename
+              </button>
+            </div>
+          )}
+
+          <div className="vault-file-body">
+            {editMode && !isIndex ? (
+              <textarea
+                aria-label="Vault Markdown Editor"
+                className="field-input"
+                rows={12}
+                style={{ fontFamily: "var(--font-mono)", fontSize: "0.84rem" }}
+                value={draftContent}
+                onChange={(e) => setDraftContent(e.target.value)}
+              />
+            ) : (
+              <MarkdownMessage text={content} citations={[]} />
+            )}
+          </div>
+        </>
+      ) : (
+        <p className="muted-copy">Select a file from your vault to inspect or edit.</p>
+      )}
+    </section>
+  );
+
   return (
     <div className="vault-shell">
       <header className="bento-card vault-toolbar">
@@ -247,6 +551,7 @@ export const VaultExplorerView: React.FC<VaultExplorerViewProps> = ({
               try {
                 const nodes = await api.vaultRebuildIndex();
                 setTree(nodes);
+                await refreshTrashAndMeta();
                 setStatusMsg("Rebuilt INDEX.md across organized folders.");
                 if (selectedRel === "INDEX.md") {
                   const raw = await api.vaultReadFile("INDEX.md");
@@ -394,6 +699,59 @@ export const VaultExplorerView: React.FC<VaultExplorerViewProps> = ({
         </div>
       </header>
 
+      {/* View Switcher Bar */}
+      <div className="vault-view-tabs" role="tablist" aria-label="Vault Views">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={viewMode === "overview"}
+          className={`vault-view-tab ${viewMode === "overview" ? "active" : ""}`}
+          onClick={() => setViewMode("overview")}
+        >
+          <LayoutDashboard size={14} strokeWidth={1.5} /> Overview
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={viewMode === "list"}
+          className={`vault-view-tab ${viewMode === "list" ? "active" : ""}`}
+          onClick={() => setViewMode("list")}
+        >
+          <LayoutList size={14} strokeWidth={1.5} /> List
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={viewMode === "cards"}
+          className={`vault-view-tab ${viewMode === "cards" ? "active" : ""}`}
+          onClick={() => setViewMode("cards")}
+        >
+          <LayoutGrid size={14} strokeWidth={1.5} /> Cards
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={viewMode === "split"}
+          className={`vault-view-tab ${viewMode === "split" ? "active" : ""}`}
+          onClick={() => setViewMode("split")}
+        >
+          <Columns2 size={14} strokeWidth={1.5} /> Split Reader
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={viewMode === "trash"}
+          className={`vault-view-tab ${viewMode === "trash" ? "active" : ""}`}
+          onClick={() => {
+            setViewMode("trash");
+            void refreshTrashAndMeta();
+          }}
+        >
+          <Trash2 size={14} strokeWidth={1.5} /> Recently Deleted
+          {trashItems.length > 0 && <span className="pill">{trashItems.length}</span>}
+        </button>
+      </div>
+
       {(errorMsg || statusMsg) && (
         <div
           role={errorMsg ? "alert" : "status"}
@@ -416,7 +774,7 @@ export const VaultExplorerView: React.FC<VaultExplorerViewProps> = ({
             >
               {FOLDER_OPTIONS.map((f) => (
                 <option key={f} value={f}>
-                  {f}
+                  {f}/
                 </option>
               ))}
             </select>
@@ -463,221 +821,388 @@ export const VaultExplorerView: React.FC<VaultExplorerViewProps> = ({
         </div>
       )}
 
-      <div className="vault-explorer-grid">
-        <aside className="bento-card vault-tree-pane" aria-label="Vault directory tree">
-          <input
-            className="field-input"
-            placeholder="Filter vault files..."
-            value={filterText}
-            onChange={(e) => setFilterText(e.target.value)}
-          />
-          <div className="vault-tree-list">
-            {filteredTree.map((node) => {
-              const collapsed = collapsedDirs[node.name] ?? false;
-              return (
-                <div key={node.name} className="vault-folder-group">
-                  <button
-                    type="button"
-                    className="btn-ghost"
-                    style={{ width: "100%", justifyContent: "space-between", padding: "0.3rem 0.45rem" }}
-                    onClick={() =>
-                      setCollapsedDirs((prev) => ({ ...prev, [node.name]: !collapsed }))
-                    }
-                  >
-                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontWeight: 650, fontSize: "0.82rem" }}>
-                      {collapsed ? <ChevronRight size={14} /> : <ChevronDown size={14} />}
-                      <Folder size={14} style={{ color: "var(--accent)" }} />
-                      {node.name}
-                    </span>
-                    <span className="pill" style={{ fontSize: "0.7rem", padding: "0.1rem 0.45rem" }}>
-                      {node.file_count}
-                    </span>
-                  </button>
-                  {!collapsed && (
-                    <div style={{ display: "grid", gap: "0.25rem", paddingLeft: "0.55rem" }}>
-                      {node.files.length === 0 ? (
-                        <span className="muted-copy" style={{ fontSize: "0.74rem", padding: "0.2rem 0.4rem" }}>
-                          {node.description}
-                        </span>
-                      ) : (
-                        node.files.map((f) => (
-                          <button
-                            key={f.rel_path}
-                            type="button"
-                            className={`vault-file-row ${selectedRel === f.rel_path ? "active" : ""}`}
-                            onClick={() => void handleOpenFile(f)}
-                          >
-                            <div style={{ fontWeight: 600, fontSize: "0.8rem" }}>{f.name}</div>
-                            {f.summary && (
-                              <div className="muted-copy" style={{ fontSize: "0.72rem", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
-                                {f.summary}
-                              </div>
-                            )}
-                          </button>
-                        ))
-                      )}
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        </aside>
-
-        <section className="bento-card vault-reader-pane">
-          {selectedRel ? (
-            <>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "0.5rem", flexWrap: "wrap", borderBottom: "1px solid var(--border-subtle)", paddingBottom: "0.55rem" }}>
-                <div>
-                  <strong style={{ fontSize: "0.94rem" }}>{selectedRel}</strong>
-                </div>
-                <div style={{ display: "flex", alignItems: "center", gap: "0.4rem", flexWrap: "wrap" }}>
-                  {!isIndex && (
-                    <>
-                      <select
-                        aria-label="Move file to folder"
-                        className="pane-model-select"
-                        value={currentFolder}
-                        onChange={async (e) => {
-                          setErrorMsg(null);
-                          try {
-                            const [nextRel] = await api.vaultMoveFile(
-                              selectedRel,
-                              e.target.value,
-                            );
-                            await loadTreeAndFile(nextRel);
-                            await onVaultMutated();
-                            setStatusMsg(`Moved to ${nextRel}`);
-                          } catch (err) {
-                            setErrorMsg(err instanceof Error ? err.message : String(err));
-                          }
-                        }}
-                      >
-                        {FOLDER_OPTIONS.map((f) => (
-                          <option key={f} value={f}>
-                            Move: {f}
-                          </option>
-                        ))}
-                      </select>
-
-                      <button
-                        type="button"
-                        className={editMode ? "btn-secondary" : "btn-ghost"}
-                        style={{ padding: "0.3rem 0.6rem", fontSize: "0.78rem" }}
-                        onClick={() => setEditMode((v) => !v)}
-                      >
-                        {editMode ? (
-                          <>
-                            <Eye size={13} /> Read
-                          </>
-                        ) : (
-                          <>
-                            <Edit3 size={13} /> Edit
-                          </>
-                        )}
-                      </button>
-
-                      {editMode && (
-                        <button
-                          type="button"
-                          className="btn-primary"
-                          style={{ padding: "0.3rem 0.7rem", fontSize: "0.78rem" }}
-                          onClick={async () => {
-                            setErrorMsg(null);
-                            try {
-                              await api.vaultWriteFile(selectedRel, draftContent);
-                              setContent(draftContent);
-                              setEditMode(false);
-                              await loadTreeAndFile(selectedRel);
-                              await onVaultMutated();
-                              setStatusMsg(`Saved ${selectedRel}`);
-                            } catch (err) {
-                              setErrorMsg(err instanceof Error ? err.message : String(err));
-                            }
-                          }}
-                        >
-                          <Save size={13} /> Save File
-                        </button>
-                      )}
-
-                      <button
-                        type="button"
-                        className="btn-ghost"
-                        aria-label="Delete vault file"
-                        style={{ padding: "0.3rem 0.5rem" }}
-                        onClick={async () => {
-                          setErrorMsg(null);
-                          try {
-                            await api.vaultDeleteFile(selectedRel);
-                            await loadTreeAndFile("INDEX.md");
-                            await onVaultMutated();
-                            setStatusMsg(`Deleted ${selectedRel}`);
-                          } catch (err) {
-                            setErrorMsg(err instanceof Error ? err.message : String(err));
-                          }
-                        }}
-                      >
-                        <Trash2 size={14} />
-                      </button>
-                    </>
-                  )}
-                </div>
-              </div>
-
-              {!isIndex && (
-                <div style={{ display: "flex", gap: "0.4rem", alignItems: "center" }}>
-                  <input
-                    aria-label="Rename vault file"
-                    className="field-input"
-                    style={{ maxWidth: 260, fontSize: "0.78rem", padding: "0.32rem 0.55rem" }}
-                    value={renameDraft}
-                    onChange={(e) => setRenameDraft(e.target.value)}
-                  />
+      {viewMode === "trash" ? (
+        <section className="bento-card" style={{ display: "grid", gap: "0.85rem" }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "0.5rem" }}>
+            <div>
+              <h2 className="section-title" style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                <Trash2 size={16} strokeWidth={1.5} /> Recently Deleted Context Files
+              </h2>
+              <p className="muted-copy" style={{ margin: "0.15rem 0 0", fontSize: "0.8rem" }}>
+                Deleted files stay isolated from AI search for 30 days before auto-purge. Restore anytime.
+              </p>
+            </div>
+            {trashItems.length > 0 && (
+              <div style={{ display: "flex", gap: "0.4rem", alignItems: "center" }}>
+                {confirmEmptyTrash ? (
+                  <>
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      onClick={async () => {
+                        setErrorMsg(null);
+                        try {
+                          const next = await api.vaultEmptyTrash();
+                          setTrashItems(next);
+                          setConfirmEmptyTrash(false);
+                          await refreshTrashAndMeta();
+                          setStatusMsg("Trash emptied permanently.");
+                        } catch (err) {
+                          setErrorMsg(err instanceof Error ? err.message : String(err));
+                        }
+                      }}
+                    >
+                      Confirm Empty Trash
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      onClick={() => setConfirmEmptyTrash(false)}
+                    >
+                      Cancel
+                    </button>
+                  </>
+                ) : (
                   <button
                     type="button"
                     className="btn-secondary"
-                    style={{ fontSize: "0.76rem", padding: "0.32rem 0.65rem" }}
-                    onClick={async () => {
-                      if (!renameDraft.trim()) return;
-                      setErrorMsg(null);
-                      try {
-                        const [nextRel] = await api.vaultMoveFile(
-                          selectedRel,
-                          currentFolder,
-                          renameDraft.trim(),
-                        );
-                        await loadTreeAndFile(nextRel);
-                        await onVaultMutated();
-                      } catch (err) {
-                        setErrorMsg(err instanceof Error ? err.message : String(err));
-                      }
-                    }}
+                    onClick={() => setConfirmEmptyTrash(true)}
                   >
-                    Rename
+                    <Trash2 size={14} /> Empty Trash
                   </button>
-                </div>
-              )}
-
-              <div className="vault-file-body">
-                {editMode && !isIndex ? (
-                  <textarea
-                    aria-label="Vault Markdown Editor"
-                    className="field-input"
-                    rows={16}
-                    style={{ fontFamily: "var(--font-mono)", fontSize: "0.84rem" }}
-                    value={draftContent}
-                    onChange={(e) => setDraftContent(e.target.value)}
-                  />
-                ) : (
-                  <MarkdownMessage text={content} citations={[]} />
                 )}
               </div>
-            </>
+            )}
+          </div>
+
+          {trashItems.length === 0 ? (
+            <p className="muted-copy" style={{ margin: 0 }}>
+              Recently Deleted is empty.
+            </p>
           ) : (
-            <p className="muted-copy">Select a file from the vault tree to inspect or edit.</p>
+            <div className="vault-trash-list">
+              {trashItems.map((item) => (
+                <div key={item.id} className="vault-trash-row">
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontWeight: 600, fontSize: "0.86rem" }}>{item.name}</div>
+                    <div className="muted-copy" style={{ fontSize: "0.75rem", fontFamily: "var(--font-mono)" }}>
+                      {item.original_rel_path} · {formatBytes(item.size_bytes)} · {daysRemaining(item.expires_at)}d left
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", gap: "0.4rem", flexShrink: 0 }}>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      aria-label={`Restore ${item.name}`}
+                      onClick={async () => {
+                        setErrorMsg(null);
+                        try {
+                          const [restoredRel] = await api.vaultRestoreFile(item.id);
+                          await loadTreeAndFile(restoredRel);
+                          await onVaultMutated();
+                          setStatusMsg(`Restored ${restoredRel}`);
+                        } catch (err) {
+                          setErrorMsg(err instanceof Error ? err.message : String(err));
+                        }
+                      }}
+                    >
+                      <RotateCcw size={13} /> Restore
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      aria-label={`Delete ${item.name} permanently`}
+                      onClick={async () => {
+                        setErrorMsg(null);
+                        try {
+                          const next = await api.vaultPurgeTrashItem(item.id);
+                          setTrashItems(next);
+                          await refreshTrashAndMeta();
+                          setStatusMsg(`Permanently deleted ${item.name}.`);
+                        } catch (err) {
+                          setErrorMsg(err instanceof Error ? err.message : String(err));
+                        }
+                      }}
+                    >
+                      <Trash2 size={13} /> Purge
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
           )}
         </section>
-      </div>
+      ) : viewMode === "split" ? (
+        <div className="vault-explorer-grid">
+          <aside className="bento-card vault-tree-pane" aria-label="Vault directory tree">
+            <input
+              className="field-input"
+              placeholder="Filter vault files..."
+              value={filterText}
+              onChange={(e) => setFilterText(e.target.value)}
+            />
+            <div className="vault-tree-list">
+              {filteredTree.map((node) => {
+                const collapsed = collapsedDirs[node.name] ?? false;
+                return (
+                  <div key={node.name} className="vault-folder-group">
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      style={{ width: "100%", justifyContent: "space-between", padding: "0.3rem 0.45rem" }}
+                      onClick={() =>
+                        setCollapsedDirs((prev) => ({ ...prev, [node.name]: !collapsed }))
+                      }
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontWeight: 650, fontSize: "0.82rem" }}>
+                        {collapsed ? <ChevronRight size={14} /> : <ChevronDown size={14} />}
+                        <Folder size={14} style={{ color: "var(--accent)" }} />
+                        {node.name}
+                      </span>
+                      <span className="pill" style={{ fontSize: "0.7rem", padding: "0.1rem 0.45rem" }}>
+                        {node.file_count}
+                      </span>
+                    </button>
+                    {!collapsed && (
+                      <div style={{ display: "grid", gap: "0.25rem", paddingLeft: "0.55rem" }}>
+                        {node.files.length === 0 ? (
+                          <span className="muted-copy" style={{ fontSize: "0.74rem", padding: "0.2rem 0.4rem" }}>
+                            {node.description}
+                          </span>
+                        ) : (
+                          node.files.map((f) => (
+                            <button
+                              key={f.rel_path}
+                              type="button"
+                              className={`vault-file-row ${selectedRel === f.rel_path ? "active" : ""}`}
+                              onClick={() => void handleOpenFile(f)}
+                            >
+                              <div style={{ fontWeight: 600, fontSize: "0.8rem" }}>{f.name}</div>
+                              {f.summary && (
+                                <div className="muted-copy" style={{ fontSize: "0.72rem", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                                  {f.summary}
+                                </div>
+                              )}
+                            </button>
+                          ))
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </aside>
+          {renderReaderCard()}
+        </div>
+      ) : (
+        <div className="vault-layout-with-rail">
+          <div className="vault-main-col">
+            {/* Folder Summary Cards (Overview mode) */}
+            {viewMode === "overview" && (
+              <section className="vault-folder-cards" aria-label="Vault folders">
+                {folderNodes.map((node) => {
+                  const bytes = node.files.reduce((acc, f) => acc + f.size_bytes, 0);
+                  const active = folderFilter === node.rel_path;
+                  return (
+                    <button
+                      key={node.rel_path}
+                      type="button"
+                      className={`vault-folder-card ${active ? "active" : ""}`}
+                      onClick={() =>
+                        setFolderFilter((cur) => (cur === node.rel_path ? "all" : node.rel_path))
+                      }
+                    >
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                        <Folder size={16} strokeWidth={1.6} style={{ color: "var(--accent)" }} />
+                        <span className="meta-stat">{formatBytes(bytes)}</span>
+                      </div>
+                      <strong style={{ fontSize: "0.84rem" }}>{node.name}</strong>
+                      <span className="muted-copy" style={{ fontSize: "0.74rem" }}>
+                        {node.file_count} {node.file_count === 1 ? "file" : "files"}
+                      </span>
+                    </button>
+                  );
+                })}
+              </section>
+            )}
+
+            {/* Inline Drag & Drop / Upload Zone */}
+            {viewMode !== "list" && (
+              <div
+                className={`vault-upload-dropzone ${dropActive ? "active" : ""}`}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setDropActive(true);
+                }}
+                onDragLeave={() => setDropActive(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setDropActive(false);
+                  void handleUploadFiles(e.dataTransfer.files);
+                }}
+              >
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  aria-label="Upload file to vault"
+                  style={{ display: "none" }}
+                  accept=".md,.markdown,.txt,.pdf,.csv,.json,.html,.htm,.eml,.emlx"
+                  onChange={(e) => void handleUploadFiles(e.target.files)}
+                />
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  style={{ width: "100%", justifyContent: "center", gap: "0.5rem" }}
+                  onClick={() => fileInputRef.current?.click()}
+                >
+                  <Upload size={15} strokeWidth={1.6} />
+                  <span>Click to upload or drop files into Vault</span>
+                  <span className="muted-copy" style={{ fontSize: "0.75rem" }}>
+                    (.md, .txt, .pdf, .eml, .csv, .json)
+                  </span>
+                </button>
+              </div>
+            )}
+
+            {/* File List / Cards + Reader */}
+            <section className="bento-card" style={{ display: "grid", gap: "0.65rem" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "0.5rem", flexWrap: "wrap" }}>
+                <div style={{ display: "flex", alignItems: "center", gap: "0.45rem" }}>
+                  <h2 className="section-title">Vault Files</h2>
+                  <span className="pill">{visibleFiles.length} total</span>
+                  {folderFilter !== "all" && (
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      style={{ fontSize: "0.74rem", padding: "0.2rem 0.45rem" }}
+                      onClick={() => setFolderFilter("all")}
+                    >
+                      Show all folders ×
+                    </button>
+                  )}
+                </div>
+                <input
+                  className="field-input"
+                  style={{ maxWidth: 240, padding: "0.35rem 0.6rem", fontSize: "0.8rem" }}
+                  placeholder="Filter vault files..."
+                  value={filterText}
+                  onChange={(e) => setFilterText(e.target.value)}
+                />
+              </div>
+
+              {viewMode === "cards" ? (
+                <div className="vault-cards-grid">
+                  {visibleFiles.map((f) => (
+                    <button
+                      key={f.rel_path}
+                      type="button"
+                      className={`vault-file-card ${selectedRel === f.rel_path ? "active" : ""}`}
+                      onClick={() => void handleOpenFile(f)}
+                    >
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                        <FileText size={15} style={{ color: "var(--accent)" }} />
+                        <span className="meta-stat">{formatBytes(f.size_bytes)}</span>
+                      </div>
+                      <strong style={{ fontSize: "0.82rem", textAlign: "left" }}>{f.name}</strong>
+                      {f.summary && (
+                        <span className="muted-copy" style={{ fontSize: "0.74rem", textAlign: "left" }}>
+                          {f.summary}
+                        </span>
+                      )}
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <div className="vault-file-table">
+                  {visibleFiles.map((f) => (
+                    <button
+                      key={f.rel_path}
+                      type="button"
+                      className={`vault-table-row ${selectedRel === f.rel_path ? "active" : ""}`}
+                      onClick={() => void handleOpenFile(f)}
+                    >
+                      <span style={{ display: "flex", alignItems: "center", gap: "0.45rem", minWidth: 0 }}>
+                        <FileText size={14} style={{ color: "var(--accent)", flexShrink: 0 }} />
+                        <span style={{ fontWeight: 600, fontSize: "0.82rem", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {f.name}
+                        </span>
+                      </span>
+                      <span className="meta-stat">{formatBytes(f.size_bytes)}</span>
+                      <span className="meta-stat">{formatShortDate(f.updated_at)}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </section>
+
+            {renderReaderCard()}
+          </div>
+
+          {/* Right Rail: Vault Storage + Recent Activity */}
+          <aside className="vault-right-rail" aria-label="Vault storage and activity">
+            <section className="bento-card" style={{ display: "grid", gap: "0.6rem" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <h2 className="section-title" style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <HardDrive size={15} strokeWidth={1.6} /> Vault Storage
+                </h2>
+                <span className="meta-stat">{formatBytes(computedStorage.total_bytes)}</span>
+              </div>
+
+              <div className="vault-storage-bar" aria-hidden="true">
+                {computedStorage.by_folder.map((stat, idx) => {
+                  const pct =
+                    computedStorage.total_bytes > 0
+                      ? Math.max(4, Math.round((stat.size_bytes / computedStorage.total_bytes) * 100))
+                      : 0;
+                  if (stat.size_bytes === 0) return null;
+                  return (
+                    <span
+                      key={stat.folder}
+                      className={`vault-storage-seg seg-${idx % 5}`}
+                      style={{ width: `${pct}%` }}
+                    />
+                  );
+                })}
+              </div>
+
+              <div style={{ display: "grid", gap: "0.35rem" }}>
+                {computedStorage.by_folder.map((stat) => (
+                  <div
+                    key={stat.folder}
+                    style={{ display: "flex", justifyContent: "space-between", fontSize: "0.78rem" }}
+                  >
+                    <span className="muted-copy">
+                      {FOLDER_FRIENDLY_LABELS[stat.folder] ?? stat.label} ({stat.file_count})
+                    </span>
+                    <span className="meta-stat">{formatBytes(stat.size_bytes)}</span>
+                  </div>
+                ))}
+              </div>
+            </section>
+
+            <section className="bento-card" style={{ display: "grid", gap: "0.55rem" }}>
+              <h2 className="section-title" style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                <Clock size={15} strokeWidth={1.6} /> Recent Activity
+              </h2>
+              {computedStorage.recent_activity.length === 0 ? (
+                <p className="muted-copy" style={{ margin: 0, fontSize: "0.78rem" }}>
+                  Creates, edits, uploads, deletes, and restores appear here.
+                </p>
+              ) : (
+                <div className="vault-activity-list">
+                  {computedStorage.recent_activity.slice(0, 8).map((act) => (
+                    <div key={act.id} className="vault-activity-row">
+                      <span style={{ fontSize: "0.79rem", fontWeight: 550 }}>{act.detail}</span>
+                      <span className="meta-stat">{formatShortDate(act.timestamp)}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+          </aside>
+        </div>
+      )}
     </div>
   );
 };

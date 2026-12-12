@@ -86,6 +86,9 @@ pub fn vault_bucket_rel(logical_bucket: &str) -> &'static str {
         "apps/web-clips" | "04-apps/web-clips" => "04-apps/web-clips",
         "apps/calendar" | "04-apps/calendar" => "04-apps/calendar",
         "apps/chat-exports" | "04-apps/chat-exports" => "04-apps/chat-exports",
+        "apps/email" | "04-apps/email" | "email" => "04-apps/email",
+        "apps/feeds" | "04-apps/feeds" | "feeds" | "rss" => "04-apps/feeds",
+        "apps/bookmarks" | "04-apps/bookmarks" | "bookmarks" => "04-apps/bookmarks",
         "apps" | "04-apps" => "04-apps",
         "growth" | "agents" | "05-agents" => "05-agents",
         _ => "00-inbox",
@@ -123,7 +126,11 @@ pub fn scaffold_organized_vault(base_dir: &Path) -> Result<PathBuf, String> {
         "04-apps/web-clips",
         "04-apps/calendar",
         "04-apps/chat-exports",
+        "04-apps/email",
+        "04-apps/feeds",
+        "04-apps/bookmarks",
         "05-agents",
+        ".trash",
     ] {
         std::fs::create_dir_all(vault.join(sub))
             .map_err(|e| format!("create organized vault dir {sub}: {e}"))?;
@@ -278,6 +285,302 @@ fn collect_entries_in_dir(
     }
 }
 
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+pub struct VaultTrashItem {
+    pub id: String,
+    pub name: String,
+    pub original_rel_path: String,
+    pub original_folder: String,
+    pub deleted_at: i64,
+    pub expires_at: i64,
+    pub size_bytes: u64,
+    pub summary: String,
+    #[serde(default)]
+    pub trash_filename: String,
+}
+
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+pub struct VaultActivityEntry {
+    pub id: String,
+    pub action: String,
+    pub target_rel: String,
+    pub detail: String,
+    pub timestamp: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VaultFolderStat {
+    pub folder: String,
+    pub label: String,
+    pub file_count: usize,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VaultOverviewMeta {
+    pub total_bytes: u64,
+    pub total_files: usize,
+    pub trash_bytes: u64,
+    pub trash_files: usize,
+    pub by_folder: Vec<VaultFolderStat>,
+    pub recent_activity: Vec<VaultActivityEntry>,
+}
+
+pub const TRASH_RETENTION_SECS: i64 = 30 * 86_400;
+
+fn trash_dir(vault_dir: &Path) -> PathBuf {
+    vault_dir.join(".trash")
+}
+
+fn load_trash_manifest(vault_dir: &Path) -> Vec<VaultTrashItem> {
+    let p = trash_dir(vault_dir).join("manifest.json");
+    let Ok(raw) = std::fs::read_to_string(p) else {
+        return Vec::new();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+fn save_trash_manifest(vault_dir: &Path, items: &[VaultTrashItem]) -> Result<(), String> {
+    let dir = trash_dir(vault_dir);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("create trash dir: {e}"))?;
+    let json = serde_json::to_string_pretty(items)
+        .map_err(|e| format!("encode trash manifest: {e}"))?;
+    std::fs::write(dir.join("manifest.json"), json)
+        .map_err(|e| format!("write trash manifest: {e}"))
+}
+
+pub fn append_vault_activity(
+    vault_dir: &Path,
+    action: &str,
+    target_rel: &str,
+    detail: &str,
+) {
+    let dir = trash_dir(vault_dir);
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let act_path = dir.join("activity.json");
+    let mut entries: Vec<VaultActivityEntry> = std::fs::read_to_string(&act_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let ts = now_unix();
+    entries.insert(
+        0,
+        VaultActivityEntry {
+            id: format!("act-{}-{}", ts, entries.len() + 1),
+            action: action.to_string(),
+            target_rel: target_rel.to_string(),
+            detail: detail.to_string(),
+            timestamp: ts,
+        },
+    );
+    entries.truncate(50);
+    if let Ok(json) = serde_json::to_string_pretty(&entries) {
+        let _ = std::fs::write(act_path, json);
+    }
+}
+
+pub fn prune_expired_trash(vault_dir: &Path, now_ts: i64) -> Result<usize, String> {
+    let mut items = load_trash_manifest(vault_dir);
+    let before = items.len();
+    let dir = trash_dir(vault_dir);
+    items.retain(|item| {
+        if item.expires_at <= now_ts {
+            if !item.trash_filename.is_empty() {
+                let _ = std::fs::remove_file(dir.join(&item.trash_filename));
+            }
+            false
+        } else {
+            true
+        }
+    });
+    let removed = before.saturating_sub(items.len());
+    if removed > 0 {
+        save_trash_manifest(vault_dir, &items)?;
+    }
+    Ok(removed)
+}
+
+pub fn list_vault_trash(vault_dir: &Path) -> Result<Vec<VaultTrashItem>, String> {
+    if !vault_dir.is_dir() {
+        return Err("Vault directory is not initialized.".into());
+    }
+    let _ = prune_expired_trash(vault_dir, now_unix());
+    Ok(load_trash_manifest(vault_dir))
+}
+
+pub fn restore_vault_file(vault_dir: &Path, trash_id: &str) -> Result<(String, PathBuf), String> {
+    let mut items = load_trash_manifest(vault_dir);
+    let idx = items
+        .iter()
+        .position(|i| i.id == trash_id)
+        .ok_or_else(|| "Trash item not found.".to_string())?;
+    let item = items.remove(idx);
+    let src = trash_dir(vault_dir).join(&item.trash_filename);
+    if !src.is_file() {
+        save_trash_manifest(vault_dir, &items)?;
+        return Err("Trashed file payload is missing on disk.".into());
+    }
+    let mut target_rel = item.original_rel_path.clone();
+    let mut dst = resolve_vault_rel_path(vault_dir, &target_rel)?;
+    if dst.exists() {
+        let stem = Path::new(&item.name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("restored");
+        let ext = Path::new(&item.name)
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("md");
+        let folder = if item.original_folder.is_empty() {
+            "00-inbox".to_string()
+        } else {
+            item.original_folder.clone()
+        };
+        target_rel = format!("{folder}/{stem}-restored-{}.{ext}", now_unix());
+        dst = resolve_vault_rel_path(vault_dir, &target_rel)?;
+    }
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create restore parent: {e}"))?;
+    }
+    std::fs::rename(&src, &dst).map_err(|e| format!("restore vault file: {e}"))?;
+    save_trash_manifest(vault_dir, &items)?;
+    let _ = rebuild_vault_index(vault_dir);
+    append_vault_activity(vault_dir, "restored", &target_rel, &format!("Restored {}", item.name));
+    Ok((target_rel, dst))
+}
+
+pub fn purge_vault_trash_item(vault_dir: &Path, trash_id: &str) -> Result<Vec<VaultTrashItem>, String> {
+    let mut items = load_trash_manifest(vault_dir);
+    let idx = items
+        .iter()
+        .position(|i| i.id == trash_id)
+        .ok_or_else(|| "Trash item not found.".to_string())?;
+    let item = items.remove(idx);
+    if !item.trash_filename.is_empty() {
+        let _ = std::fs::remove_file(trash_dir(vault_dir).join(&item.trash_filename));
+    }
+    save_trash_manifest(vault_dir, &items)?;
+    append_vault_activity(
+        vault_dir,
+        "purged",
+        &item.original_rel_path,
+        &format!("Permanently deleted {}", item.name),
+    );
+    Ok(items)
+}
+
+pub fn empty_vault_trash(vault_dir: &Path) -> Result<Vec<VaultTrashItem>, String> {
+    let items = load_trash_manifest(vault_dir);
+    let dir = trash_dir(vault_dir);
+    for item in &items {
+        if !item.trash_filename.is_empty() {
+            let _ = std::fs::remove_file(dir.join(&item.trash_filename));
+        }
+    }
+    save_trash_manifest(vault_dir, &[])?;
+    append_vault_activity(
+        vault_dir,
+        "emptied_trash",
+        ".trash",
+        &format!("Emptied {} deleted item(s)", items.len()),
+    );
+    Ok(Vec::new())
+}
+
+pub fn get_vault_overview_meta(vault_dir: &Path) -> Result<VaultOverviewMeta, String> {
+    let tree = list_vault_tree(vault_dir)?;
+    let trash = list_vault_trash(vault_dir)?;
+    let mut total_bytes = 0u64;
+    let mut total_files = 0usize;
+    let mut by_folder = Vec::new();
+    for node in &tree {
+        let folder_bytes: u64 = node.files.iter().map(|f| f.size_bytes).sum();
+        total_bytes += folder_bytes;
+        total_files += node.file_count;
+        if !node.rel_path.is_empty() {
+            by_folder.push(VaultFolderStat {
+                folder: node.rel_path.clone(),
+                label: node.name.clone(),
+                file_count: node.file_count,
+                size_bytes: folder_bytes,
+            });
+        }
+    }
+    let trash_bytes: u64 = trash.iter().map(|t| t.size_bytes).sum();
+    let act_path = trash_dir(vault_dir).join("activity.json");
+    let recent_activity: Vec<VaultActivityEntry> = std::fs::read_to_string(act_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+
+    Ok(VaultOverviewMeta {
+        total_bytes,
+        total_files,
+        trash_bytes,
+        trash_files: trash.len(),
+        by_folder,
+        recent_activity,
+    })
+}
+
+pub fn upload_vault_bytes(
+    vault_dir: &Path,
+    folder_rel: &str,
+    filename: &str,
+    bytes: &[u8],
+) -> Result<(String, PathBuf), String> {
+    if bytes.len() > crate::ingest::MAX_INGEST_BYTES {
+        return Err("File exceeds 10 MB limit.".into());
+    }
+    let ext = Path::new(filename)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "txt".into());
+    let stem = Path::new(filename)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("uploaded-note");
+
+    match ext.as_str() {
+        "md" | "markdown" | "txt" | "json" | "csv" | "log" | "yaml" | "yml" => {
+            let text = String::from_utf8(bytes.to_vec())
+                .map_err(|_| "Uploaded text file is not valid UTF-8.".to_string())?;
+            let (rel, abs, _) = create_structured_vault_file(vault_dir, folder_rel, stem, &text)?;
+            append_vault_activity(vault_dir, "uploaded", &rel, &format!("Uploaded {filename}"));
+            Ok((rel, abs))
+        }
+        "pdf" => {
+            let text = crate::ingest::extract_pdf_bytes(bytes)?;
+            let (rel, abs, _) = create_structured_vault_file(vault_dir, folder_rel, stem, &text)?;
+            append_vault_activity(vault_dir, "uploaded", &rel, &format!("Uploaded PDF {filename}"));
+            Ok((rel, abs))
+        }
+        "html" | "htm" => {
+            let raw = String::from_utf8_lossy(bytes).to_string();
+            let (title, md) = html_to_clean_markdown(filename, &raw);
+            let final_title = if title.is_empty() { stem.to_string() } else { title };
+            let (rel, abs, _) =
+                create_structured_vault_file(vault_dir, folder_rel, &final_title, &md)?;
+            append_vault_activity(vault_dir, "uploaded", &rel, &format!("Uploaded {filename}"));
+            Ok((rel, abs))
+        }
+        "eml" | "emlx" => {
+            let parsed = crate::connectors::parse_rfc822_email(bytes)?;
+            let md = crate::connectors::email_to_markdown(&parsed, filename);
+            let (rel, abs, _) =
+                create_structured_vault_file(vault_dir, "04-apps/email", &parsed.subject, &md)?;
+            append_vault_activity(vault_dir, "uploaded", &rel, &format!("Imported email {filename}"));
+            Ok((rel, abs))
+        }
+        other => Err(format!(
+            "Unsupported vault upload type '.{other}'. Supported: .md, .txt, .pdf, .csv, .json, .html, .eml"
+        )),
+    }
+}
+
 pub fn list_vault_tree(vault_dir: &Path) -> Result<Vec<VaultTreeNode>, String> {
     if !vault_dir.is_dir() {
         return Err("Vault directory is not initialized.".into());
@@ -385,6 +688,12 @@ pub fn create_structured_vault_file(
     );
     std::fs::write(&abs, &full_md).map_err(|e| format!("write structured vault file: {e}"))?;
     let _ = rebuild_vault_index(vault_dir);
+    append_vault_activity(
+        vault_dir,
+        "created",
+        &candidate_rel,
+        &format!("Created {}", abs.file_name().and_then(|s| s.to_str()).unwrap_or(&clean_title)),
+    );
     Ok((candidate_rel, abs, full_md))
 }
 
@@ -418,6 +727,7 @@ pub fn write_vault_file(vault_dir: &Path, rel_path: &str, content: &str) -> Resu
     }
     std::fs::write(&abs, content).map_err(|e| format!("save vault file: {e}"))?;
     let _ = rebuild_vault_index(vault_dir);
+    append_vault_activity(vault_dir, "edited", rel_path, &format!("Edited {rel_path}"));
     Ok(abs)
 }
 
@@ -456,6 +766,7 @@ pub fn move_vault_file(
     }
     std::fs::rename(&from_abs, &to_abs).map_err(|e| format!("move vault file: {e}"))?;
     let _ = rebuild_vault_index(vault_dir);
+    append_vault_activity(vault_dir, "moved", &to_rel, &format!("Moved to {to_rel}"));
     Ok((to_rel, to_abs))
 }
 
@@ -467,8 +778,49 @@ pub fn delete_vault_file(vault_dir: &Path, rel_path: &str) -> Result<PathBuf, St
     if !abs.is_file() {
         return Err(format!("Vault file not found: {rel_path}"));
     }
-    std::fs::remove_file(&abs).map_err(|e| format!("delete vault file: {e}"))?;
+    let size_bytes = std::fs::metadata(&abs).map(|m| m.len()).unwrap_or(0);
+    let summary = summarize_markdown_file(&abs);
+    let name = abs
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("note.md")
+        .to_string();
+    let original_folder = rel_path
+        .rsplit_once('/')
+        .map(|(f, _)| f.to_string())
+        .unwrap_or_default();
+
+    let dir = trash_dir(vault_dir);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("create trash dir: {e}"))?;
+    let ts = now_unix();
+    let mut items = load_trash_manifest(vault_dir);
+    let id = format!("trash-{ts}-{}", items.len() + 1);
+    let trash_filename = format!("{id}__{name}");
+    std::fs::rename(&abs, dir.join(&trash_filename))
+        .map_err(|e| format!("move vault file to trash: {e}"))?;
+
+    items.insert(
+        0,
+        VaultTrashItem {
+            id,
+            name: name.clone(),
+            original_rel_path: rel_path.to_string(),
+            original_folder,
+            deleted_at: ts,
+            expires_at: ts + TRASH_RETENTION_SECS,
+            size_bytes,
+            summary,
+            trash_filename,
+        },
+    );
+    save_trash_manifest(vault_dir, &items)?;
     let _ = rebuild_vault_index(vault_dir);
+    append_vault_activity(
+        vault_dir,
+        "deleted",
+        rel_path,
+        &format!("Moved {name} to Recently Deleted"),
+    );
     Ok(abs)
 }
 
@@ -755,6 +1107,9 @@ pub fn detect_local_markdown_vaults() -> Vec<DetectedAppSource> {
                 }
             }
         }
+    }
+    if let Some(mail_src) = crate::connectors::detect_apple_mail_source() {
+        found.push(mail_src);
     }
     found
 }
@@ -1322,6 +1677,112 @@ mod tests {
         assert!(resolve_vault_rel_path(&vault, "../secret.txt").is_err());
         assert!(resolve_vault_rel_path(&vault, "/etc/passwd").is_err());
         assert!(delete_vault_file(&vault, "INDEX.md").is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn soft_delete_moves_to_trash_and_excludes_from_tree_and_index() {
+        let tmp_dir = std::env::temp_dir().join(format!("saku_trash_soft_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let vault = scaffold_organized_vault(&tmp_dir).unwrap();
+        let (rel, abs, _) =
+            create_structured_vault_file(&vault, "00-inbox", "Draft Pitch", "Keep this safe in trash.")
+                .unwrap();
+        assert!(abs.is_file());
+
+        delete_vault_file(&vault, &rel).unwrap();
+        assert!(!abs.exists());
+
+        let trash = list_vault_trash(&vault).unwrap();
+        assert_eq!(trash.len(), 1);
+        assert_eq!(trash[0].original_rel_path, rel);
+        assert_eq!(trash[0].original_folder, "00-inbox");
+
+        let tree = list_vault_tree(&vault).unwrap();
+        assert!(!tree.iter().flat_map(|n| &n.files).any(|f| f.rel_path == rel));
+        let index_md = std::fs::read_to_string(vault.join("INDEX.md")).unwrap();
+        assert!(!index_md.contains("draft-pitch.md"));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn restore_vault_file_returns_file_to_original_folder_and_logs_activity() {
+        let tmp_dir = std::env::temp_dir().join(format!("saku_trash_restore_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let vault = scaffold_organized_vault(&tmp_dir).unwrap();
+        let (rel, abs, _) =
+            create_structured_vault_file(&vault, "02-projects", "Launch Spec", "Critical milestone.")
+                .unwrap();
+
+        delete_vault_file(&vault, &rel).unwrap();
+        let trash = list_vault_trash(&vault).unwrap();
+        assert_eq!(trash.len(), 1);
+
+        let (restored_rel, restored_abs) = restore_vault_file(&vault, &trash[0].id).unwrap();
+        assert_eq!(restored_rel, rel);
+        assert!(restored_abs.is_file());
+        assert_eq!(abs, restored_abs);
+        assert!(list_vault_trash(&vault).unwrap().is_empty());
+
+        let meta = get_vault_overview_meta(&vault).unwrap();
+        assert!(meta.recent_activity.iter().any(|a| a.action == "restored"));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn purge_and_empty_trash_permanently_delete_files() {
+        let tmp_dir = std::env::temp_dir().join(format!("saku_trash_purge_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let vault = scaffold_organized_vault(&tmp_dir).unwrap();
+        let (rel1, _, _) = create_structured_vault_file(&vault, "00-inbox", "One", "Alpha").unwrap();
+        let (rel2, _, _) = create_structured_vault_file(&vault, "00-inbox", "Two", "Beta").unwrap();
+
+        delete_vault_file(&vault, &rel1).unwrap();
+        delete_vault_file(&vault, &rel2).unwrap();
+        let trash = list_vault_trash(&vault).unwrap();
+        assert_eq!(trash.len(), 2);
+
+        purge_vault_trash_item(&vault, &trash[0].id).unwrap();
+        assert_eq!(list_vault_trash(&vault).unwrap().len(), 1);
+
+        empty_vault_trash(&vault).unwrap();
+        assert!(list_vault_trash(&vault).unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn prune_expired_trash_removes_items_older_than_30_days() {
+        let tmp_dir = std::env::temp_dir().join(format!("saku_trash_prune_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let vault = scaffold_organized_vault(&tmp_dir).unwrap();
+        let (rel, _, _) = create_structured_vault_file(&vault, "00-inbox", "Old Note", "Expire me").unwrap();
+        delete_vault_file(&vault, &rel).unwrap();
+
+        let future = now_unix() + (31 * 86_400);
+        let removed = prune_expired_trash(&vault, future).unwrap();
+        assert_eq!(removed, 1);
+        assert!(list_vault_trash(&vault).unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn storage_breakdown_computes_real_folder_bytes_and_counts() {
+        let tmp_dir = std::env::temp_dir().join(format!("saku_storage_meta_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let vault = scaffold_organized_vault(&tmp_dir).unwrap();
+        create_structured_vault_file(&vault, "03-knowledge", "Guide", "Useful summary content.").unwrap();
+
+        let meta = get_vault_overview_meta(&vault).unwrap();
+        assert!(meta.total_files >= 2);
+        assert!(meta.total_bytes > 0);
+        let k = meta.by_folder.iter().find(|f| f.folder == "03-knowledge").unwrap();
+        assert_eq!(k.file_count, 1);
+        assert!(k.size_bytes > 0);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

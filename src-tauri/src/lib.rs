@@ -1,3 +1,4 @@
+pub mod connectors;
 pub mod db;
 pub mod ingest;
 pub mod learning;
@@ -5,7 +6,13 @@ pub mod llm;
 pub mod search;
 pub mod vault;
 pub mod vault_auth;
+pub mod web;
 
+use connectors::{
+    delete_email_account_from_db, import_and_index_email_file, list_stored_email_accounts,
+    parse_bookmarks_html_to_markdown, parse_feed_to_markdown, save_email_account_to_db,
+    sync_imap_account_into_vault, EmailAccountInput, EmailAccountSummary,
+};
 use db::{
     append_message, append_message_full, delete_agent_memory, delete_document_by_id,
     delete_document_by_path, get_agent_growth, get_all_agent_growth, get_api_key_statuses,
@@ -41,11 +48,13 @@ use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 use vault::{
     classify_task_agent, create_structured_vault_file, delete_vault_file,
-    detect_local_markdown_vaults, extract_vault_save_blocks, html_to_clean_markdown,
-    import_code_repo_context, list_vault_tree, move_vault_file, parse_ics_to_markdown,
-    plan_friend_delegations, read_vault_file, rebuild_vault_index, run_dev_benchmarks,
-    sanitize_filename, scaffold_organized_vault, sync_growth_markdown, vault_bucket_rel,
-    write_vault_file, BenchmarkReport, DetectedAppSource, VaultTreeNode,
+    detect_local_markdown_vaults, empty_vault_trash, extract_vault_save_blocks,
+    get_vault_overview_meta, html_to_clean_markdown, import_code_repo_context, list_vault_trash,
+    list_vault_tree, move_vault_file, parse_ics_to_markdown, plan_friend_delegations,
+    purge_vault_trash_item, read_vault_file, rebuild_vault_index, restore_vault_file,
+    run_dev_benchmarks, sanitize_filename, scaffold_organized_vault, sync_growth_markdown,
+    upload_vault_bytes, vault_bucket_rel, write_vault_file, BenchmarkReport, DetectedAppSource,
+    VaultOverviewMeta, VaultTrashItem, VaultTreeNode,
 };
 use vault_auth::{
     compute_auth_status, disable_passcode, load_auth_config, lock_session, require_vault_unlocked,
@@ -855,6 +864,23 @@ async fn import_app_context_file(
         .unwrap_or("app-import")
         .to_string();
 
+    let app_kind_norm = app_kind.trim().to_ascii_lowercase();
+    if app_kind_norm == "email" || matches!(ext.as_str(), "eml" | "emlx" | "mbox") {
+        let routing = {
+            let conn = open_db(&state.db_path)?;
+            get_json_or_default::<RoutingConfig>(&conn, "routing")?
+        };
+        let (indexed, _) =
+            import_and_index_email_file(&state.db_path, &state.vault_path, &src, &routing).await?;
+        let conn = open_db(&state.db_path)?;
+        return Ok(SyncResult {
+            indexed,
+            skipped: 0,
+            stats: get_index_stats(&conn)?,
+            documents: list_documents(&conn)?,
+        });
+    }
+
     let (sub_dir, clean_md) = match ext.as_str() {
         "ics" => {
             let text = std::fs::read_to_string(&src).map_err(|e| format!("read ics: {e}"))?;
@@ -862,15 +888,20 @@ async fn import_app_context_file(
         }
         "html" | "htm" => {
             let html = std::fs::read_to_string(&src).map_err(|e| format!("read html: {e}"))?;
-            let (_, md) = html_to_clean_markdown(&file_path, &html);
-            (vault_bucket_rel("apps/web-clips"), md)
+            if app_kind_norm == "bookmarks" || html.contains("NETSCAPE-Bookmark-file") {
+                (vault_bucket_rel("apps/bookmarks"), parse_bookmarks_html_to_markdown(&html))
+            } else {
+                let (_, md) = html_to_clean_markdown(&file_path, &html);
+                (vault_bucket_rel("apps/web-clips"), md)
+            }
         }
         "pdf" => (vault_bucket_rel("apps/chat-exports"), extract_pdf_text(&src)?),
         _ => {
             let text = std::fs::read_to_string(&src).map_err(|e| format!("read file: {e}"))?;
-            let bucket = match app_kind.trim().to_ascii_lowercase().as_str() {
+            let bucket = match app_kind_norm.as_str() {
                 "calendar" => vault_bucket_rel("apps/calendar"),
                 "web" => vault_bucket_rel("apps/web-clips"),
+                "bookmarks" => vault_bucket_rel("apps/bookmarks"),
                 _ => vault_bucket_rel("apps/chat-exports"),
             };
             (bucket, format!("# {raw_name}\nSource App: {app_kind}\n\n{text}\n"))
@@ -1215,6 +1246,199 @@ fn vault_rebuild_index(state: State<AppState>) -> Result<Vec<VaultTreeNode>, Str
 }
 
 #[tauri::command]
+fn vault_list_trash(state: State<AppState>) -> Result<Vec<VaultTrashItem>, String> {
+    ensure_vault_gate(&state)?;
+    list_vault_trash(&state.vault_path)
+}
+
+#[tauri::command]
+async fn vault_restore_file(
+    state: State<'_, AppState>,
+    trash_id: String,
+) -> Result<(String, Vec<VaultTreeNode>), String> {
+    ensure_vault_gate(&state)?;
+    let (restored_rel, abs) = restore_vault_file(&state.vault_path, &trash_id)?;
+    let content = std::fs::read_to_string(&abs).unwrap_or_default();
+    let ollama_url = {
+        let conn = open_db(&state.db_path)?;
+        get_json_or_default::<RoutingConfig>(&conn, "routing")?.ollama_url
+    };
+    let title = abs
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Restored Note")
+        .to_string();
+    let _ = upsert_document(
+        &state.db_path,
+        "note",
+        &abs.to_string_lossy(),
+        &title,
+        &content,
+        Some(&ollama_url),
+    )
+    .await;
+    let tree = list_vault_tree(&state.vault_path)?;
+    Ok((restored_rel, tree))
+}
+
+#[tauri::command]
+fn vault_purge_trash_item(
+    state: State<AppState>,
+    trash_id: String,
+) -> Result<Vec<VaultTrashItem>, String> {
+    ensure_vault_gate(&state)?;
+    purge_vault_trash_item(&state.vault_path, &trash_id)
+}
+
+#[tauri::command]
+fn vault_empty_trash(state: State<AppState>) -> Result<Vec<VaultTrashItem>, String> {
+    ensure_vault_gate(&state)?;
+    empty_vault_trash(&state.vault_path)
+}
+
+#[tauri::command]
+fn vault_get_overview(state: State<AppState>) -> Result<VaultOverviewMeta, String> {
+    ensure_vault_gate(&state)?;
+    get_vault_overview_meta(&state.vault_path)
+}
+
+#[tauri::command]
+async fn vault_upload_bytes(
+    state: State<'_, AppState>,
+    folder_rel: String,
+    filename: String,
+    bytes: Vec<u8>,
+) -> Result<(String, Vec<VaultTreeNode>), String> {
+    ensure_vault_gate(&state)?;
+    let (rel, abs) = upload_vault_bytes(&state.vault_path, &folder_rel, &filename, &bytes)?;
+    let content = std::fs::read_to_string(&abs).unwrap_or_default();
+    let ollama_url = {
+        let conn = open_db(&state.db_path)?;
+        get_json_or_default::<RoutingConfig>(&conn, "routing")?.ollama_url
+    };
+    let title = abs
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Uploaded Note")
+        .to_string();
+    let _ = upsert_document(
+        &state.db_path,
+        "note",
+        &abs.to_string_lossy(),
+        &title,
+        &content,
+        Some(&ollama_url),
+    )
+    .await;
+    let tree = list_vault_tree(&state.vault_path)?;
+    Ok((rel, tree))
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EmailSyncResponse {
+    pub synced_count: usize,
+    pub skipped_blocked: usize,
+    pub sync: SyncResult,
+    pub accounts: Vec<EmailAccountSummary>,
+}
+
+#[tauri::command]
+fn list_email_accounts(state: State<AppState>) -> Result<Vec<EmailAccountSummary>, String> {
+    let conn = open_db(&state.db_path)?;
+    list_stored_email_accounts(&conn)
+}
+
+#[tauri::command]
+fn save_email_account(
+    state: State<AppState>,
+    account: EmailAccountInput,
+) -> Result<Vec<EmailAccountSummary>, String> {
+    let conn = open_db(&state.db_path)?;
+    save_email_account_to_db(&conn, account)?;
+    list_stored_email_accounts(&conn)
+}
+
+#[tauri::command]
+fn delete_email_account(
+    state: State<AppState>,
+    account_id: String,
+) -> Result<Vec<EmailAccountSummary>, String> {
+    let conn = open_db(&state.db_path)?;
+    delete_email_account_from_db(&conn, &account_id)
+}
+
+#[tauri::command]
+async fn sync_email_account(
+    state: State<'_, AppState>,
+    account_id: String,
+) -> Result<EmailSyncResponse, String> {
+    let routing = {
+        let conn = open_db(&state.db_path)?;
+        get_json_or_default::<RoutingConfig>(&conn, "routing")?
+    };
+    let (synced_count, skipped_blocked) =
+        sync_imap_account_into_vault(&state.db_path, &state.vault_path, &account_id, &routing)
+            .await?;
+    let conn = open_db(&state.db_path)?;
+    let accounts = list_stored_email_accounts(&conn)?;
+    let sync = SyncResult {
+        indexed: synced_count,
+        skipped: skipped_blocked,
+        stats: get_index_stats(&conn)?,
+        documents: list_documents(&conn)?,
+    };
+    Ok(EmailSyncResponse {
+        synced_count,
+        skipped_blocked,
+        sync,
+        accounts,
+    })
+}
+
+#[tauri::command]
+async fn connect_rss_feed(state: State<'_, AppState>, url: String) -> Result<SyncResult, String> {
+    let parsed_url = web::validate_public_web_url(&url)?;
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(6))
+        .timeout(std::time::Duration::from_secs(12))
+        .user_agent("SAKU-Feed-Reader/0.1")
+        .build()
+        .map_err(|e| format!("HTTP client error: {e}"))?;
+    let resp = client
+        .get(parsed_url.clone())
+        .send()
+        .await
+        .map_err(|e| format!("Could not fetch feed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Feed returned HTTP {}", resp.status()));
+    }
+    let xml = resp.text().await.map_err(|e| format!("Read feed error: {e}"))?;
+    let (title, md) = parse_feed_to_markdown(&xml, parsed_url.as_str())?;
+    let (_, abs, full) =
+        create_structured_vault_file(&state.vault_path, "04-apps/feeds", &title, &md)?;
+    let ollama_url = {
+        let conn = open_db(&state.db_path)?;
+        get_json_or_default::<RoutingConfig>(&conn, "routing")?.ollama_url
+    };
+    let indexed = upsert_document(
+        &state.db_path,
+        "note",
+        &abs.to_string_lossy(),
+        &title,
+        &full,
+        Some(&ollama_url),
+    )
+    .await?;
+    let conn = open_db(&state.db_path)?;
+    Ok(SyncResult {
+        indexed: usize::from(indexed),
+        skipped: usize::from(!indexed),
+        stats: get_index_stats(&conn)?,
+        documents: list_documents(&conn)?,
+    })
+}
+
+#[tauri::command]
 fn get_learning_state(
     state: State<AppState>,
     avatar_id: String,
@@ -1291,6 +1515,7 @@ async fn send_chat_message(
     autonomous_handoffs: Option<bool>,
     allow_vault_writes: Option<bool>,
     verify_pass: Option<bool>,
+    web_mode: Option<String>,
 ) -> Result<ChatMessage, String> {
     let clean_prompt = prompt.trim();
     if clean_prompt.is_empty() {
@@ -1382,7 +1607,7 @@ async fn send_chat_message(
     );
 
     let (qvec, qbackend) = search::embed_text(clean_prompt, Some(&routing.ollama_url)).await;
-    let (citations, history, playbook_rules, exemplars) = {
+    let (mut citations, history, playbook_rules, exemplars) = {
         let conn = open_db(&state.db_path)?;
         let shield_vault = {
             let mut session = state
@@ -1412,6 +1637,20 @@ async fn send_chat_message(
             retrieve_similar_exemplars(&conn, &routed_avatar, clean_prompt, budget.max_exemplars)?;
         (citations, all_msgs[start..].to_vec(), playbook_rules, exemplars)
     };
+
+    let eff_web_mode = web_mode.as_deref().unwrap_or("auto");
+    if web::detect_web_intent(clean_prompt, eff_web_mode) != web::WebIntent::None {
+        let _ = app.emit(
+            "saku://chat-stream",
+            StreamEventPayload {
+                conversation_id: conversation_id.clone(),
+                state: "searching_web".into(),
+                ..Default::default()
+            },
+        );
+        let web_citations = web::gather_web_citations(clean_prompt, eff_web_mode).await;
+        citations.extend(web_citations);
+    }
 
     let _ = app.emit(
         "saku://chat-stream",
@@ -1854,6 +2093,17 @@ pub fn run() {
             vault_move_file,
             vault_delete_file,
             vault_rebuild_index,
+            vault_list_trash,
+            vault_restore_file,
+            vault_purge_trash_item,
+            vault_empty_trash,
+            vault_get_overview,
+            vault_upload_bytes,
+            list_email_accounts,
+            save_email_account,
+            delete_email_account,
+            sync_email_account,
+            connect_rss_feed,
             get_learning_state,
             submit_message_feedback,
             delete_playbook_rule,

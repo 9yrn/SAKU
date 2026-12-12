@@ -5,6 +5,7 @@ import {
   Columns2,
   Compass,
   Copy,
+  Globe,
   History,
   Layers,
   LayoutList,
@@ -48,6 +49,7 @@ import {
   type RoutingConfig,
   type SharedNote,
   type SlashMode,
+  type WebAccessMode,
   type WorkspaceLayout,
 } from "../types";
 import { CharacterAvatar } from "./CharacterAvatar";
@@ -74,6 +76,8 @@ export interface AgentPaneState {
   autonomousHandoffs?: boolean;
   verifyPass?: boolean;
   verifying?: boolean;
+  webMode?: WebAccessMode;
+  searchingWeb?: boolean;
 }
 
 interface WorkspaceViewProps {
@@ -109,6 +113,7 @@ interface WorkspaceViewProps {
   onDeleteMemory: (avatarId: AvatarId, memoryId: string) => Promise<void>;
   learningStates?: Partial<Record<AvatarId, AgentLearningState>>;
   onTogglePaneVerify?: (paneId: string) => void;
+  onCyclePaneWebMode?: (paneId: string) => void;
   onRateMessage?: (
     paneId: string,
     promptText: string,
@@ -161,6 +166,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   onDeleteMemory,
   learningStates,
   onTogglePaneVerify,
+  onCyclePaneWebMode,
   onRateMessage,
   onDeletePlaybookRule,
   onConsolidatePlaybook,
@@ -606,6 +612,22 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                       <ShieldCheck size={13} strokeWidth={1.5} /> Verify
                     </button>
                   )}
+                  {onCyclePaneWebMode && (
+                    <button
+                      type="button"
+                      className={`toggle-chip ${(pane.webMode ?? "auto") !== "off" ? "active" : ""}`}
+                      title="Web context mode: Auto (weather, URLs, live queries), On (always search web), Off (local only)"
+                      aria-label={`Web access mode for ${isAuto ? "Auto" : friend.name}`}
+                      onClick={() => onCyclePaneWebMode(pane.paneId)}
+                    >
+                      <Globe size={13} strokeWidth={1.5} />{" "}
+                      {(pane.webMode ?? "auto") === "on"
+                        ? "Web: On"
+                        : (pane.webMode ?? "auto") === "off"
+                          ? "Web: Off"
+                          : "Web: Auto"}
+                    </button>
+                  )}
                   {!isAuto && (
                     <button
                       type="button"
@@ -1026,7 +1048,9 @@ const PaneStream: React.FC<PaneStreamProps> = ({
   }, [pane.sending, isAuto, pane.assignedAgentId]);
 
   useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: reducedMotion ? "auto" : "smooth" });
+    if (typeof endRef.current?.scrollIntoView === "function") {
+      endRef.current.scrollIntoView({ behavior: reducedMotion ? "auto" : "smooth" });
+    }
   }, [pane.messages.length, smoothText, reducedMotion]);
 
   return (
@@ -1248,13 +1272,15 @@ const PaneStream: React.FC<PaneStreamProps> = ({
                   <span />
                   <span />
                 </span>
-                {pane.verifying
-                  ? "Running 1-pass self-critique & verify..."
-                  : pane.avatarState === "retrieving"
-                    ? "Checking your local vault..."
-                    : isAuto
-                      ? "Picking the best friend & thinking..."
-                      : friend.thinkingVerb}
+                {pane.searchingWeb
+                  ? "Searching live web..."
+                  : pane.verifying
+                    ? "Running 1-pass self-critique & verify..."
+                    : pane.avatarState === "retrieving"
+                      ? "Checking your local vault..."
+                      : isAuto
+                        ? "Picking the best friend & thinking..."
+                        : friend.thinkingVerb}
               </span>
             )}
           </div>

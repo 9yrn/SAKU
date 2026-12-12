@@ -8,6 +8,7 @@ export type AvatarEyewear = "auto" | "none" | "round" | "square";
 export type AvatarShape = "squircle" | "circle" | "card";
 export type FontPreset = "rounded" | "humanist" | "editorial" | "system";
 export type WorkspaceLayout = "tabs" | "split";
+export type WebAccessMode = "auto" | "on" | "off";
 
 export interface AvatarCustomization {
   characterId: AvatarId;
@@ -186,6 +187,72 @@ export interface VaultTreeNode {
   description: string;
   file_count: number;
   files: VaultFsEntry[];
+}
+
+export interface VaultTrashItem {
+  id: string;
+  name: string;
+  original_rel_path: string;
+  original_folder: string;
+  deleted_at: number;
+  expires_at: number;
+  size_bytes: number;
+  summary: string;
+}
+
+export interface VaultActivityEntry {
+  id: string;
+  action: string;
+  target_rel: string;
+  detail: string;
+  timestamp: number;
+}
+
+export interface VaultFolderStat {
+  folder: string;
+  label: string;
+  file_count: number;
+  size_bytes: number;
+}
+
+export interface VaultOverviewMeta {
+  total_bytes: number;
+  total_files: number;
+  trash_bytes: number;
+  trash_files: number;
+  by_folder: VaultFolderStat[];
+  recent_activity: VaultActivityEntry[];
+}
+
+export interface EmailAccountInput {
+  id?: string;
+  label: string;
+  email: string;
+  imap_host: string;
+  imap_port: number;
+  password: string;
+  folder: string;
+  max_messages: number;
+}
+
+export interface EmailAccountSummary {
+  id: string;
+  label: string;
+  email: string;
+  imap_host: string;
+  imap_port: number;
+  folder: string;
+  max_messages: number;
+  configured: boolean;
+  password_hint: string;
+  last_synced_at?: number | null;
+}
+
+export interface EmailSyncResponse {
+  synced_count: number;
+  skipped_blocked: number;
+  sync: SyncResult;
+  accounts: EmailAccountSummary[];
 }
 
 export interface PlaybookRule {
@@ -430,7 +497,17 @@ export interface SyncResult {
 
 export interface StreamEventPayload {
   conversation_id: string;
-  state: "retrieving" | "assigned" | "collab" | "vault_action" | "verifying" | "generating" | "delta" | "done" | "error";
+  state:
+    | "retrieving"
+    | "searching_web"
+    | "assigned"
+    | "collab"
+    | "vault_action"
+    | "verifying"
+    | "generating"
+    | "delta"
+    | "done"
+    | "error";
   delta?: string | null;
   citations?: Citation[] | null;
   error?: string | null;

@@ -1,0 +1,642 @@
+use crate::db::{now_unix, Citation};
+use crate::vault::html_to_clean_markdown;
+use serde_json::Value;
+use std::net::IpAddr;
+use std::time::Duration;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WebIntent {
+    None,
+    Weather { location: String },
+    UrlFetch { url: String },
+    Search { query: String },
+}
+
+fn is_disallowed_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_unspecified()
+                || v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 64 // CGNAT 100.64.0.0/10
+        }
+        IpAddr::V6(v6) => {
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (seg0 & 0xfe00) == 0xfc00 // unique local fc00::/7
+                || (seg0 & 0xffc0) == 0xfe80 // link-local fe80::/10
+        }
+    }
+}
+
+pub fn validate_public_web_url(raw: &str) -> Result<reqwest::Url, String> {
+    let trimmed = raw.trim();
+    let url = reqwest::Url::parse(trimmed).map_err(|e| format!("Invalid URL: {e}"))?;
+    match url.scheme() {
+        "http" | "https" => {}
+        other => return Err(format!("Unsupported URL scheme '{other}'. Use http or https.")),
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| "URL must contain a valid hostname.".to_string())?
+        .to_ascii_lowercase();
+    if host == "localhost" || host.ends_with(".local") || host.ends_with(".internal") {
+        return Err("Local network hostnames are blocked for security.".into());
+    }
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        if is_disallowed_ip(ip) {
+            return Err("Private or loopback IP addresses are blocked for security.".into());
+        }
+    }
+    Ok(url)
+}
+
+fn extract_weather_location(prompt: &str) -> String {
+    let clean = prompt.trim().trim_end_matches(['?', '!', '.']);
+    let low = clean.to_ascii_lowercase();
+    for prep in [" in ", " for ", " at "] {
+        if let Some(idx) = low.rfind(prep) {
+            let mut candidate = clean[idx + prep.len()..].trim();
+            for suffix in [" today", " right now", " now", " this week", " tomorrow"] {
+                if candidate.to_ascii_lowercase().ends_with(suffix) {
+                    candidate = candidate[..candidate.len() - suffix.len()].trim();
+                }
+            }
+            if !candidate.is_empty() {
+                return candidate.to_string();
+            }
+        }
+    }
+    "New York".to_string()
+}
+
+fn extract_first_url(prompt: &str) -> Option<String> {
+    for tok in prompt.split_whitespace() {
+        let cleaned = tok.trim_matches(|c: char| matches!(c, '(' | ')' | '<' | '>' | ',' | ';' | '"'));
+        if (cleaned.starts_with("https://") || cleaned.starts_with("http://"))
+            && validate_public_web_url(cleaned).is_ok()
+        {
+            return Some(cleaned.to_string());
+        }
+    }
+    None
+}
+
+pub fn detect_web_intent(prompt: &str, mode: &str) -> WebIntent {
+    let clean_mode = mode.trim().to_ascii_lowercase();
+    if clean_mode == "off" {
+        return WebIntent::None;
+    }
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() {
+        return WebIntent::None;
+    }
+    let query_stripped = trimmed
+        .strip_prefix("/web")
+        .map(str::trim)
+        .unwrap_or(trimmed);
+
+    if let Some(url) = extract_first_url(query_stripped) {
+        return WebIntent::UrlFetch { url };
+    }
+
+    let low = query_stripped.to_ascii_lowercase();
+    let is_weather = [
+        "weather",
+        "forecast",
+        "temperature in",
+        "raining in",
+        "rain in",
+        "humidity in",
+    ]
+    .iter()
+    .any(|kw| low.contains(kw));
+    if is_weather {
+        return WebIntent::Weather {
+            location: extract_weather_location(query_stripped),
+        };
+    }
+
+    if clean_mode == "on" || trimmed.starts_with("/web ") {
+        return WebIntent::Search {
+            query: query_stripped.to_string(),
+        };
+    }
+
+    let live_signals = [
+        "latest news",
+        "current news",
+        "breaking news",
+        "stock price",
+        "exchange rate",
+        "what happened",
+        "who won",
+        "search the web",
+        "look up online",
+        "search online",
+        "on the internet",
+        "release date",
+    ];
+    if live_signals.iter().any(|kw| low.contains(kw)) {
+        return WebIntent::Search {
+            query: query_stripped.to_string(),
+        };
+    }
+
+    WebIntent::None
+}
+
+fn describe_wmo_code(code: i64) -> &'static str {
+    match code {
+        0 => "Clear sky",
+        1 | 2 => "Partly cloudy",
+        3 => "Overcast",
+        45 | 48 => "Fog",
+        51 | 53 | 55 => "Drizzle",
+        61 | 63 | 65 => "Rain",
+        71 | 73 | 75 => "Snow",
+        80..=82 => "Rain showers",
+        95..=99 => "Thunderstorm",
+        _ => "Variable conditions",
+    }
+}
+
+pub fn parse_open_meteo_forecast(city_label: &str, json: &Value) -> Result<Citation, String> {
+    let cur = json
+        .get("current")
+        .ok_or_else(|| "Missing current weather payload".to_string())?;
+    let temp = cur
+        .get("temperature_2m")
+        .and_then(|v| v.as_f64())
+        .ok_or_else(|| "Missing temperature_2m".to_string())?;
+    let feels = cur
+        .get("apparent_temperature")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(temp);
+    let humidity = cur
+        .get("relative_humidity_2m")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let wind = cur
+        .get("wind_speed_10m")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let code = cur.get("weather_code").and_then(|v| v.as_i64()).unwrap_or(-1);
+
+    let hi = json
+        .get("daily")
+        .and_then(|d| d.get("temperature_2m_max"))
+        .and_then(|a| a.as_array())
+        .and_then(|a| a.first())
+        .and_then(|v| v.as_f64());
+    let lo = json
+        .get("daily")
+        .and_then(|d| d.get("temperature_2m_min"))
+        .and_then(|a| a.as_array())
+        .and_then(|a| a.first())
+        .and_then(|v| v.as_f64());
+
+    let range = match (lo, hi) {
+        (Some(l), Some(h)) => format!(" | Today: {l:.1} C - {h:.1} C"),
+        _ => String::new(),
+    };
+    let snippet = format!(
+        "Condition: {}. Temperature: {temp:.1} C (feels like {feels:.1} C), Humidity: {humidity:.0}%, Wind: {wind:.1} km/h{range}.",
+        describe_wmo_code(code)
+    );
+
+    Ok(Citation {
+        citation_id: "W1".into(),
+        doc_id: 0,
+        doc_title: format!("Weather: {city_label}"),
+        path_or_ref: "https://api.open-meteo.com/v1/forecast".into(),
+        source_kind: "web-weather".into(),
+        heading: "Current Weather".into(),
+        start_line: 1,
+        end_line: 1,
+        snippet,
+        score: 1.0,
+        updated_at: now_unix(),
+    })
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        if bytes[i] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(bytes[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn strip_tags(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_tag = false;
+    for ch in raw.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#x27;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn resolve_ddg_href(raw_href: &str) -> String {
+    if let Some(pos) = raw_href.find("uddg=") {
+        let encoded = &raw_href[pos + 5..];
+        let end = encoded.find('&').unwrap_or(encoded.len());
+        return percent_decode(&encoded[..end]);
+    }
+    if raw_href.starts_with("//") {
+        return format!("https:{raw_href}");
+    }
+    raw_href.to_string()
+}
+
+pub fn parse_ddg_html_results(html: &str, limit: usize) -> Vec<(String, String, String)> {
+    let mut results = Vec::new();
+    for block in html.split("result__a").skip(1) {
+        if results.len() >= limit {
+            break;
+        }
+        let header_back_search_start = block.find("href=\"");
+        // In split("result__a"), href usually precedes "result__a" OR follows it on the same <a> tag; handle both
+        let href = if let Some(h_idx) = header_back_search_start.filter(|&i| i < 120) {
+            let s = &block[h_idx + 6..];
+            s.find('"').map(|e| &s[..e]).unwrap_or("")
+        } else {
+            ""
+        };
+        let gt = match block.find('>') {
+            Some(pos) => pos,
+            None => continue,
+        };
+        let after_gt = &block[gt + 1..];
+        let a_end = match after_gt.find("</a>") {
+            Some(pos) => pos,
+            None => continue,
+        };
+        let title = strip_tags(&after_gt[..a_end]);
+        let snip = if let Some(sp) = after_gt.find("result__snippet") {
+            let s_blk = &after_gt[sp..];
+            if let Some(sgt) = s_blk.find('>') {
+                let s_body = &s_blk[sgt + 1..];
+                let s_end = s_body.find("</").unwrap_or(s_body.len().min(320));
+                strip_tags(&s_body[..s_end])
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+        let url = resolve_ddg_href(href);
+        if !title.is_empty() && url.starts_with("http") {
+            results.push((title, url, snip));
+        }
+    }
+    // Also support <a class="result__a" href="..."> where href appeared BEFORE "result__a"
+    if results.is_empty() {
+        for chunk in html.split("<a ").skip(1) {
+            if results.len() >= limit {
+                break;
+            }
+            if !chunk.contains("result__a") {
+                continue;
+            }
+            let href = if let Some(h_idx) = chunk.find("href=\"") {
+                let s = &chunk[h_idx + 6..];
+                s.find('"').map(|e| &s[..e]).unwrap_or("")
+            } else {
+                ""
+            };
+            let gt = match chunk.find('>') {
+                Some(p) => p,
+                None => continue,
+            };
+            let after_gt = &chunk[gt + 1..];
+            let a_end = match after_gt.find("</a>") {
+                Some(p) => p,
+                None => continue,
+            };
+            let title = strip_tags(&after_gt[..a_end]);
+            let snip = if let Some(sp) = after_gt.find("result__snippet") {
+                let s_blk = &after_gt[sp..];
+                if let Some(sgt) = s_blk.find('>') {
+                    let s_body = &s_blk[sgt + 1..];
+                    let s_end = s_body.find("</").unwrap_or(s_body.len().min(320));
+                    strip_tags(&s_body[..s_end])
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
+            let url = resolve_ddg_href(href);
+            if !title.is_empty() && url.starts_with("http") {
+                results.push((title, url, snip));
+            }
+        }
+    }
+    results
+}
+
+async fn fetch_open_meteo_weather(client: &reqwest::Client, location: &str) -> Vec<Citation> {
+    let geo_url = format!(
+        "https://geocoding-api.open-meteo.com/v1/search?name={}&count=1&language=en&format=json",
+        url_encode_component(location)
+    );
+    let Ok(geo_resp) = client.get(geo_url).send().await else {
+        return Vec::new();
+    };
+    let Ok(geo_json) = geo_resp.json::<Value>().await else {
+        return Vec::new();
+    };
+    let Some(first) = geo_json
+        .get("results")
+        .and_then(|r| r.as_array())
+        .and_then(|a| a.first())
+    else {
+        return Vec::new();
+    };
+    let (Some(lat), Some(lon)) = (
+        first.get("latitude").and_then(|v| v.as_f64()),
+        first.get("longitude").and_then(|v| v.as_f64()),
+    ) else {
+        return Vec::new();
+    };
+    let name = first.get("name").and_then(|v| v.as_str()).unwrap_or(location);
+    let country = first.get("country").and_then(|v| v.as_str()).unwrap_or("");
+    let label = if country.is_empty() {
+        name.to_string()
+    } else {
+        format!("{name}, {country}")
+    };
+
+    let forecast_url = format!(
+        "https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}&current=temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,weather_code&daily=temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=2"
+    );
+    let Ok(fc_resp) = client.get(forecast_url).send().await else {
+        return Vec::new();
+    };
+    let Ok(fc_json) = fc_resp.json::<Value>().await else {
+        return Vec::new();
+    };
+    parse_open_meteo_forecast(&label, &fc_json).into_iter().collect()
+}
+
+fn url_encode_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(*b as char);
+        } else if *b == b' ' {
+            out.push('+');
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+async fn fetch_web_search_citations(client: &reqwest::Client, query: &str) -> Vec<Citation> {
+    let ddg_url = format!(
+        "https://html.duckduckgo.com/html/?q={}",
+        url_encode_component(query)
+    );
+    let mut citations = Vec::new();
+    if let Ok(resp) = client
+        .get(ddg_url)
+        .header("User-Agent", "SAKU-Desktop/0.1 (Local AI Workspace)")
+        .send()
+        .await
+    {
+        if let Ok(html) = resp.text().await {
+            for (idx, (title, url, snip)) in parse_ddg_html_results(&html, 3).into_iter().enumerate() {
+                if validate_public_web_url(&url).is_ok() {
+                    citations.push(Citation {
+                        citation_id: format!("W{}", idx + 1),
+                        doc_id: 0,
+                        doc_title: title,
+                        path_or_ref: url,
+                        source_kind: "web-search".into(),
+                        heading: "Web Result".into(),
+                        start_line: 1,
+                        end_line: 1,
+                        snippet: snip.chars().take(360).collect(),
+                        score: 0.9 - (idx as f64 * 0.1),
+                        updated_at: now_unix(),
+                    });
+                }
+            }
+        }
+    }
+
+    if citations.is_empty() {
+        let wiki_url = format!(
+            "https://en.wikipedia.org/api/rest_v1/page/summary/{}",
+            url_encode_component(query.trim())
+        );
+        if let Ok(resp) = client
+            .get(wiki_url)
+            .header("User-Agent", "SAKU-Desktop/0.1")
+            .send()
+            .await
+        {
+            if let Ok(json) = resp.json::<Value>().await {
+                if let Some(extract) = json.get("extract").and_then(|v| v.as_str()) {
+                    let title = json
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Wikipedia Summary");
+                    let page_url = json
+                        .get("content_urls")
+                        .and_then(|c| c.get("desktop"))
+                        .and_then(|d| d.get("page"))
+                        .and_then(|p| p.as_str())
+                        .unwrap_or("https://en.wikipedia.org");
+                    citations.push(Citation {
+                        citation_id: "W1".into(),
+                        doc_id: 0,
+                        doc_title: title.to_string(),
+                        path_or_ref: page_url.to_string(),
+                        source_kind: "web-search".into(),
+                        heading: "Web Summary".into(),
+                        start_line: 1,
+                        end_line: 1,
+                        snippet: extract.chars().take(420).collect(),
+                        score: 0.85,
+                        updated_at: now_unix(),
+                    });
+                }
+            }
+        }
+    }
+    citations
+}
+
+async fn fetch_url_citation(client: &reqwest::Client, raw_url: &str) -> Vec<Citation> {
+    let Ok(url) = validate_public_web_url(raw_url) else {
+        return Vec::new();
+    };
+    let Ok(resp) = client
+        .get(url.clone())
+        .header("User-Agent", "SAKU-Desktop/0.1")
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    let Ok(html) = resp.text().await else {
+        return Vec::new();
+    };
+    let (title, md) = html_to_clean_markdown(url.as_str(), &html);
+    let snippet: String = md.chars().take(700).collect();
+    if snippet.trim().is_empty() {
+        return Vec::new();
+    }
+    vec![Citation {
+        citation_id: "W1".into(),
+        doc_id: 0,
+        doc_title: if title.is_empty() { url.as_str().into() } else { title },
+        path_or_ref: url.to_string(),
+        source_kind: "web-page".into(),
+        heading: "Web Page".into(),
+        start_line: 1,
+        end_line: 1,
+        snippet,
+        score: 0.95,
+        updated_at: now_unix(),
+    }]
+}
+
+pub async fn gather_web_citations(prompt: &str, mode: &str) -> Vec<Citation> {
+    let intent = detect_web_intent(prompt, mode);
+    if intent == WebIntent::None {
+        return Vec::new();
+    }
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(7))
+        .redirect(reqwest::redirect::Policy::limited(3))
+        .build()
+    else {
+        return Vec::new();
+    };
+    match intent {
+        WebIntent::None => Vec::new(),
+        WebIntent::Weather { location } => fetch_open_meteo_weather(&client, &location).await,
+        WebIntent::UrlFetch { url } => fetch_url_citation(&client, &url).await,
+        WebIntent::Search { query } => fetch_web_search_citations(&client, &query).await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detect_web_intent_routes_weather_urls_and_live_queries_respecting_mode() {
+        assert_eq!(detect_web_intent("What is the weather in Tokyo?", "off"), WebIntent::None);
+
+        assert_eq!(
+            detect_web_intent("What's the weather in Colombo today?", "auto"),
+            WebIntent::Weather { location: "Colombo".into() }
+        );
+        assert_eq!(
+            detect_web_intent("Summarize https://example.com/post for me", "auto"),
+            WebIntent::UrlFetch { url: "https://example.com/post".into() }
+        );
+        assert_eq!(
+            detect_web_intent("Latest news on Rust 2026 release", "auto"),
+            WebIntent::Search { query: "Latest news on Rust 2026 release".into() }
+        );
+        assert_eq!(
+            detect_web_intent("Who won the game last night?", "on"),
+            WebIntent::Search { query: "Who won the game last night?".into() }
+        );
+        assert_eq!(
+            detect_web_intent("Summarize my notes in project folder", "auto"),
+            WebIntent::None
+        );
+    }
+
+    #[test]
+    fn validate_public_web_url_blocks_loopback_and_private_networks() {
+        assert!(validate_public_web_url("https://example.com/news").is_ok());
+        assert!(validate_public_web_url("http://127.0.0.1:8080/admin").is_err());
+        assert!(validate_public_web_url("http://localhost:11434").is_err());
+        assert!(validate_public_web_url("http://10.0.0.5/secret").is_err());
+        assert!(validate_public_web_url("http://192.168.1.1/router").is_err());
+        assert!(validate_public_web_url("http://169.254.169.254/latest/meta-data").is_err());
+        assert!(validate_public_web_url("file:///etc/passwd").is_err());
+    }
+
+    #[test]
+    fn parse_open_meteo_forecast_builds_w1_weather_citation() {
+        let payload = serde_json::json!({
+            "current": {
+                "temperature_2m": 28.4,
+                "apparent_temperature": 31.0,
+                "relative_humidity_2m": 74,
+                "wind_speed_10m": 14.2,
+                "weather_code": 2
+            },
+            "daily": {
+                "time": ["2026-12-12"],
+                "temperature_2m_max": [30.1],
+                "temperature_2m_min": [24.0]
+            }
+        });
+        let cite = parse_open_meteo_forecast("Colombo, Sri Lanka", &payload).unwrap();
+        assert_eq!(cite.citation_id, "W1");
+        assert!(cite.doc_title.contains("Colombo"));
+        assert!(cite.snippet.contains("28.4"));
+        assert!(cite.snippet.contains("30.1"));
+    }
+
+    #[test]
+    fn parse_ddg_html_results_extracts_clean_urls_and_snippets() {
+        let html = r#"
+        <div class="result">
+          <a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fweather">Example Weather Report</a>
+          <a class="result__snippet">Clear skies and mild temperatures all week.</a>
+        </div>
+        <div class="result">
+          <a class="result__a" href="https://rust-lang.org">Rust Language</a>
+          <a class="result__snippet">Empowering everyone to build reliable software.</a>
+        </div>"#;
+        let rows = parse_ddg_html_results(html, 3);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0, "Example Weather Report");
+        assert_eq!(rows[0].1, "https://example.com/weather");
+        assert!(rows[0].2.contains("Clear skies"));
+        assert_eq!(rows[1].1, "https://rust-lang.org");
+    }
+}

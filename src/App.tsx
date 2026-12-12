@@ -42,6 +42,8 @@ import {
   type ConversationSummary,
   type DetectedAppSource,
   type DocumentSummary,
+  type EmailAccountInput,
+  type EmailAccountSummary,
   type IndexStats,
   type PersonaDoc,
   type ProviderId,
@@ -111,6 +113,8 @@ function createPane(
     autonomousHandoffs,
     verifyPass: false,
     verifying: false,
+    webMode: "auto",
+    searchingWeb: false,
   };
 }
 
@@ -141,7 +145,9 @@ export const App: React.FC = () => {
   >({});
   const [personaDocs, setPersonaDocs] = useState<PersonaDoc[]>([]);
   const [detectedSources, setDetectedSources] = useState<DetectedAppSource[]>([]);
+  const [emailAccounts, setEmailAccounts] = useState<EmailAccountSummary[]>([]);
   const [vaultPath, setVaultPath] = useState("");
+  const [vaultInitialCreate, setVaultInitialCreate] = useState(false);
 
   const [panes, setPanes] = useState<AgentPaneState[]>(() => [
     createPane("saku", DEFAULT_BEHAVIOR, DEFAULT_ROUTING),
@@ -317,6 +323,9 @@ export const App: React.FC = () => {
 
         api.getPersonaProfiles().then(setPersonaDocs).catch(() => {});
         api.detectEverydaySources().then(setDetectedSources).catch(() => {});
+        if (typeof api.listEmailAccounts === "function") {
+          Promise.resolve(api.listEmailAccounts()).then(setEmailAccounts).catch(() => {});
+        }
       })
       .catch((err) => {
         const msg = err instanceof Error ? err.message : String(err);
@@ -364,6 +373,13 @@ export const App: React.FC = () => {
           streamingCitations: ev.citations ?? pane.streamingCitations,
         };
       }
+      if (ev.state === "searching_web") {
+        return {
+          ...pane,
+          searchingWeb: true,
+          avatarState: "retrieving" as const,
+        };
+      }
       if (ev.state === "verifying") {
         return { ...pane, verifying: true, avatarState: "generating" as const };
       }
@@ -371,15 +387,16 @@ export const App: React.FC = () => {
         return { ...pane, avatarState: "generating" as const };
       }
       if (ev.state === "delta" && ev.delta) {
-        return { ...pane, verifying: false, streamingText: pane.streamingText + ev.delta };
+        return { ...pane, verifying: false, searchingWeb: false, streamingText: pane.streamingText + ev.delta };
       }
       if (ev.state === "done") {
-        return { ...pane, verifying: false, avatarState: "idle" as const };
+        return { ...pane, verifying: false, searchingWeb: false, avatarState: "idle" as const };
       }
       if (ev.state === "error") {
         return {
           ...pane,
           verifying: false,
+          searchingWeb: false,
           avatarState: "error" as const,
           errorMsg: ev.error ?? pane.errorMsg,
         };
@@ -564,6 +581,7 @@ export const App: React.FC = () => {
       ...p,
       sending: true,
       verifying: false,
+      searchingWeb: false,
       errorMsg: null,
       streamingText: "",
       streamingCitations: [],
@@ -588,11 +606,13 @@ export const App: React.FC = () => {
         autonomousHandoffs: target.autonomousHandoffs,
         allowVaultWrites: uiPrefs.allow_vault_writes,
         verifyPass: target.verifyPass,
+        webMode: target.webMode ?? "auto",
       });
       updateSingleOrMultiPane(paneId, (p) => ({
         ...p,
         sending: false,
         verifying: false,
+        searchingWeb: false,
         avatarState: "idle",
         streamingText: "",
         streamingCitations: [],
@@ -696,28 +716,47 @@ export const App: React.FC = () => {
   };
 
   const pickDropFile = async () => {
-    const selected = await open({
-      multiple: false,
-      filters: [{ name: "Documents", extensions: ["md", "markdown", "txt", "pdf", "csv", "json"] }],
-    });
-    if (typeof selected === "string") {
-      const res = await api.ingestDropboxFile(selected);
-      setStats(res.stats);
-      setDocuments(res.documents);
+    try {
+      const selected = await open({
+        multiple: false,
+        filters: [
+          {
+            name: "Documents",
+            extensions: ["md", "markdown", "txt", "pdf", "csv", "json", "eml", "emlx", "mbox"],
+          },
+        ],
+      });
+      if (typeof selected === "string") {
+        const res = await api.ingestDropboxFile(selected);
+        setStats(res.stats);
+        setDocuments(res.documents);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setPanes((prev) =>
+        prev.map((p, idx) => (idx === 0 ? { ...p, avatarState: "error", errorMsg: msg } : p)),
+      );
     }
   };
 
   const pickFolder = async () => {
-    const selected = await open({ directory: true, multiple: false });
-    if (typeof selected === "string") {
-      setSyncing(true);
-      try {
-        const res = await api.addWatchedFolder(selected);
-        setStats(res.stats);
-        setDocuments(res.documents);
-      } finally {
-        setSyncing(false);
+    try {
+      const selected = await open({ directory: true, multiple: false });
+      if (typeof selected === "string") {
+        setSyncing(true);
+        try {
+          const res = await api.addWatchedFolder(selected);
+          setStats(res.stats);
+          setDocuments(res.documents);
+        } finally {
+          setSyncing(false);
+        }
       }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setPanes((prev) =>
+        prev.map((p, idx) => (idx === 0 ? { ...p, avatarState: "error", errorMsg: msg } : p)),
+      );
     }
   };
 
@@ -795,6 +834,7 @@ export const App: React.FC = () => {
                   key={item.id}
                   type="button"
                   title={item.label}
+                  aria-label={item.label}
                   className={`rail-item ${view === item.id ? "active" : ""}`}
                   onClick={() => setView(item.id)}
                 >
@@ -828,6 +868,11 @@ export const App: React.FC = () => {
               avatarId={uiPrefs.default_avatar}
               customization={uiPrefs.avatar_customizations[uiPrefs.default_avatar]}
               reducedMotion={true}
+              ariaLabel="Open Avatar Studio"
+              onClick={() => {
+                setSettingsTab("friends");
+                setView("settings");
+              }}
               size={36}
             />
           )}
@@ -846,14 +891,27 @@ export const App: React.FC = () => {
               <kbd className="keycap">⌘K</kbd>
             </button>
 
-            <div style={{ display: "flex", gap: 12, alignItems: "center" }}>
-              <span className="meta-stat">
+            <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+              <button
+                type="button"
+                className="btn-ghost header-stat-btn"
+                onClick={() => {
+                  setSettingsTab("ai");
+                  setView("settings");
+                }}
+              >
                 {routing.enabled_providers.length > 0
                   ? `${routing.enabled_providers.length} AI ${routing.enabled_providers.length === 1 ? "provider" : "providers"}`
                   : "Setup AI"}
-                {" · "}
-                {stats.doc_count} docs
-              </span>
+              </button>
+              <span className="muted-copy" aria-hidden="true">·</span>
+              <button
+                type="button"
+                className="btn-ghost header-stat-btn"
+                onClick={() => setView("vault")}
+              >
+                {stats.doc_count} {stats.doc_count === 1 ? "doc" : "docs"}
+              </button>
             </div>
           </header>
 
@@ -886,7 +944,10 @@ export const App: React.FC = () => {
                   setSettingsTab(tab);
                   setView("settings");
                 }}
-                onQuickDropNote={() => setView("sources")}
+                onQuickDropNote={() => {
+                  setVaultInitialCreate(true);
+                  setView("vault");
+                }}
                 onDropTextOrFiles={handleDropTextOrFiles}
                 onResync={async () => {
                   setSyncing(true);
@@ -994,6 +1055,13 @@ export const App: React.FC = () => {
                     ...p,
                     verifyPass: !p.verifyPass,
                   }))
+                }
+                onCyclePaneWebMode={(paneId) =>
+                  updateSingleOrMultiPane(paneId, (p) => {
+                    const cur = p.webMode ?? "auto";
+                    const next = cur === "auto" ? "on" : cur === "on" ? "off" : "auto";
+                    return { ...p, webMode: next };
+                  })
                 }
                 onLoadConversationInPane={async (paneId, convId) => {
                   const msgs = await api.getConversationMessages(convId);
@@ -1110,6 +1178,8 @@ export const App: React.FC = () => {
               <VaultExplorerView
                 vaultPath={vaultPath}
                 uiPrefs={uiPrefs}
+                initialCreateOpen={vaultInitialCreate}
+                onConsumeInitialCreate={() => setVaultInitialCreate(false)}
                 onVaultMutated={async () => {
                   const boot = await api.getBootstrap();
                   setStats(boot.stats);
@@ -1126,6 +1196,7 @@ export const App: React.FC = () => {
                 detectedSources={detectedSources}
                 vaultPath={vaultPath}
                 syncing={syncing}
+                emailAccounts={emailAccounts}
                 onAddFolderPath={async (path) => {
                   setSyncing(true);
                   try {
@@ -1178,7 +1249,19 @@ export const App: React.FC = () => {
                     filters: [
                       {
                         name: "App Exports",
-                        extensions: ["ics", "txt", "json", "csv", "md", "html", "htm", "pdf"],
+                        extensions: [
+                          "ics",
+                          "eml",
+                          "emlx",
+                          "mbox",
+                          "txt",
+                          "json",
+                          "csv",
+                          "md",
+                          "html",
+                          "htm",
+                          "pdf",
+                        ],
                       },
                     ],
                   });
@@ -1199,6 +1282,32 @@ export const App: React.FC = () => {
                 onRefreshDetected={async () => {
                   const found = await api.detectEverydaySources();
                   setDetectedSources(found);
+                }}
+                onSaveEmailAccount={async (account: EmailAccountInput) => {
+                  const updated = await api.saveEmailAccount(account);
+                  setEmailAccounts(updated);
+                  const latest = updated[updated.length - 1];
+                  if (latest) {
+                    const synced = await api.syncEmailAccount(latest.id);
+                    setEmailAccounts(synced.accounts);
+                    setStats(synced.sync.stats);
+                    setDocuments(synced.sync.documents);
+                  }
+                }}
+                onSyncEmailAccount={async (accountId) => {
+                  const synced = await api.syncEmailAccount(accountId);
+                  setEmailAccounts(synced.accounts);
+                  setStats(synced.sync.stats);
+                  setDocuments(synced.sync.documents);
+                }}
+                onDeleteEmailAccount={async (accountId) => {
+                  const next = await api.deleteEmailAccount(accountId);
+                  setEmailAccounts(next);
+                }}
+                onConnectRssFeed={async (url) => {
+                  const res = await api.connectRssFeed(url);
+                  setStats(res.stats);
+                  setDocuments(res.documents);
                 }}
               />
             )}

@@ -13,6 +13,9 @@ import type {
   ContextScope,
   ConversationSummary,
   DetectedAppSource,
+  EmailAccountInput,
+  EmailAccountSummary,
+  EmailSyncResponse,
   PersonaDoc,
   QuickAccessStatus,
   RoutingConfig,
@@ -20,8 +23,11 @@ import type {
   SyncResult,
   UiPrefs,
   VaultAuthStatus,
+  VaultOverviewMeta,
+  VaultTrashItem,
   VaultTreeNode,
   VerifyProviderResult,
+  WebAccessMode,
 } from "./types";
 
 export const api = {
@@ -72,6 +78,7 @@ export const api = {
       autonomousHandoffs?: boolean;
       allowVaultWrites?: boolean;
       verifyPass?: boolean;
+      webMode?: WebAccessMode;
     },
   ) =>
     invoke<ChatMessage>("send_chat_message", {
@@ -85,6 +92,7 @@ export const api = {
       autonomousHandoffs: options?.autonomousHandoffs ?? null,
       allowVaultWrites: options?.allowVaultWrites ?? null,
       verifyPass: options?.verifyPass ?? null,
+      webMode: options?.webMode ?? null,
     }),
   autoClassifyPrompt: (prompt: string) =>
     invoke<{ avatar_id: string; reason: string }>("auto_classify_prompt", { prompt }),
@@ -137,6 +145,23 @@ export const api = {
     }),
   vaultDeleteFile: (relPath: string) => invoke<VaultTreeNode[]>("vault_delete_file", { relPath }),
   vaultRebuildIndex: () => invoke<VaultTreeNode[]>("vault_rebuild_index"),
+  vaultListTrash: () => invoke<VaultTrashItem[]>("vault_list_trash"),
+  vaultRestoreFile: (trashId: string) =>
+    invoke<[string, VaultTreeNode[]]>("vault_restore_file", { trashId }),
+  vaultPurgeTrashItem: (trashId: string) =>
+    invoke<VaultTrashItem[]>("vault_purge_trash_item", { trashId }),
+  vaultEmptyTrash: () => invoke<VaultTrashItem[]>("vault_empty_trash"),
+  vaultGetOverview: () => invoke<VaultOverviewMeta>("vault_get_overview"),
+  vaultUploadBytes: (folderRel: string, filename: string, bytes: number[]) =>
+    invoke<[string, VaultTreeNode[]]>("vault_upload_bytes", { folderRel, filename, bytes }),
+  listEmailAccounts: () => invoke<EmailAccountSummary[]>("list_email_accounts"),
+  saveEmailAccount: (account: EmailAccountInput) =>
+    invoke<EmailAccountSummary[]>("save_email_account", { account }),
+  deleteEmailAccount: (accountId: string) =>
+    invoke<EmailAccountSummary[]>("delete_email_account", { accountId }),
+  syncEmailAccount: (accountId: string) =>
+    invoke<EmailSyncResponse>("sync_email_account", { accountId }),
+  connectRssFeed: (url: string) => invoke<SyncResult>("connect_rss_feed", { url }),
   getLearningState: (avatarId: string) =>
     invoke<AgentLearningState>("get_learning_state", { avatarId }),
   submitMessageFeedback: (payload: {

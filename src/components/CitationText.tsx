@@ -10,7 +10,7 @@ export function parseCitationSegments(
   text: string,
 ): Array<{ kind: "text"; value: string } | { kind: "cite"; id: string }> {
   const parts: Array<{ kind: "text"; value: string } | { kind: "cite"; id: string }> = [];
-  const regex = /\[(S\d+)\]/g;
+  const regex = /\[([SW]\d+)\]/g;
   let lastIdx = 0;
   let match: RegExpExecArray | null;
   while ((match = regex.exec(text)) !== null) {

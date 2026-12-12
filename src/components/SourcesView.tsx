@@ -1,16 +1,27 @@
 import React, { useState } from "react";
 import {
+  Bookmark,
   Calendar,
   Code2,
+  Eye,
+  EyeOff,
   FileUp,
   FolderPlus,
   Globe,
+  Mail,
   MessageSquareText,
   RefreshCw,
+  Rss,
   ShieldBan,
   Trash2,
 } from "lucide-react";
-import type { DetectedAppSource, DocumentSummary, IndexStats } from "../types";
+import type {
+  DetectedAppSource,
+  DocumentSummary,
+  EmailAccountInput,
+  EmailAccountSummary,
+  IndexStats,
+} from "../types";
 
 interface SourcesViewProps {
   stats: IndexStats;
@@ -19,6 +30,7 @@ interface SourcesViewProps {
   detectedSources: DetectedAppSource[];
   vaultPath: string;
   syncing: boolean;
+  emailAccounts?: EmailAccountSummary[];
   onAddFolderPath: (path: string) => Promise<void>;
   onPickFolder: () => Promise<void>;
   onRemoveFolder: (path: string) => Promise<void>;
@@ -31,7 +43,19 @@ interface SourcesViewProps {
   onImportAppFile: (appKind: string) => Promise<void>;
   onConnectCodeProject: () => Promise<void>;
   onRefreshDetected: () => Promise<void>;
+  onSaveEmailAccount?: (account: EmailAccountInput) => Promise<void>;
+  onSyncEmailAccount?: (accountId: string) => Promise<void>;
+  onDeleteEmailAccount?: (accountId: string) => Promise<void>;
+  onConnectRssFeed?: (url: string) => Promise<void>;
 }
+
+const EMAIL_PRESETS: Record<string, { label: string; host: string; port: number }> = {
+  gmail: { label: "Gmail (App Password)", host: "imap.gmail.com", port: 993 },
+  icloud: { label: "iCloud Mail (App Password)", host: "imap.mail.me.com", port: 993 },
+  outlook: { label: "Outlook / Microsoft 365", host: "outlook.office365.com", port: 993 },
+  fastmail: { label: "Fastmail", host: "imap.fastmail.com", port: 993 },
+  custom: { label: "Custom IMAP", host: "", port: 993 },
+};
 
 const VAULT_CATEGORIES: Array<{ id: string; label: string }> = [
   { id: "all", label: "All" },
@@ -39,6 +63,8 @@ const VAULT_CATEGORIES: Array<{ id: string; label: string }> = [
   { id: "daily", label: "Daily" },
   { id: "projects", label: "Projects" },
   { id: "apps", label: "Connected Apps" },
+  { id: "email", label: "Email" },
+  { id: "feeds", label: "Feeds" },
   { id: "growth", label: "Growth" },
   { id: "note", label: "Notes" },
 ];
@@ -50,6 +76,7 @@ export const SourcesView: React.FC<SourcesViewProps> = ({
   detectedSources,
   vaultPath,
   syncing,
+  emailAccounts = [],
   onAddFolderPath,
   onPickFolder,
   onRemoveFolder,
@@ -62,15 +89,30 @@ export const SourcesView: React.FC<SourcesViewProps> = ({
   onImportAppFile,
   onConnectCodeProject,
   onRefreshDetected,
+  onSaveEmailAccount,
+  onSyncEmailAccount,
+  onDeleteEmailAccount,
+  onConnectRssFeed,
 }) => {
   const [folderInput, setFolderInput] = useState("");
   const [noteTitle, setNoteTitle] = useState("");
   const [noteBody, setNoteBody] = useState("");
   const [noteBucket, setNoteBucket] = useState<"inbox" | "daily">("inbox");
   const [webUrl, setWebUrl] = useState("");
+  const [rssUrl, setRssUrl] = useState("");
   const [newPattern, setNewPattern] = useState("");
   const [categoryFilter, setCategoryFilter] = useState("all");
   const [status, setStatus] = useState<string | null>(null);
+
+  // Email IMAP connector state
+  const [emailPreset, setEmailPreset] = useState("gmail");
+  const [emailLabel, setEmailLabel] = useState("");
+  const [emailAddress, setEmailAddress] = useState("");
+  const [imapHost, setImapHost] = useState(EMAIL_PRESETS.gmail.host);
+  const [imapPort, setImapPort] = useState(EMAIL_PRESETS.gmail.port);
+  const [imapPassword, setImapPassword] = useState("");
+  const [showImapPass, setShowImapPass] = useState(false);
+  const [emailBusy, setEmailBusy] = useState<string | null>(null);
 
   const runAction = async (fn: () => Promise<void>, okMsg?: string) => {
     setStatus(null);
@@ -84,6 +126,12 @@ export const SourcesView: React.FC<SourcesViewProps> = ({
 
   const filteredDocs = documents.filter((d) => {
     if (categoryFilter === "all") return true;
+    if (categoryFilter === "email") {
+      return d.path_or_ref.toLowerCase().includes("/04-apps/email/");
+    }
+    if (categoryFilter === "feeds") {
+      return d.path_or_ref.toLowerCase().includes("/04-apps/feeds/");
+    }
     const cat = d.category ?? (d.source_kind === "dropbox" ? "inbox" : "note");
     if (categoryFilter === "inbox") return cat === "inbox" || cat === "dropbox";
     return cat === categoryFilter;
@@ -163,10 +211,52 @@ export const SourcesView: React.FC<SourcesViewProps> = ({
           >
             <MessageSquareText size={16} style={{ color: "var(--accent)" }} />
             <div style={{ textAlign: "left" }}>
-              <div style={{ fontWeight: 650, fontSize: "0.85rem" }}>Chats, Notion & Bookmarks</div>
-              <div className="muted-copy" style={{ fontSize: "0.75rem" }}>Import .txt, .json, .csv, .html</div>
+              <div style={{ fontWeight: 650, fontSize: "0.85rem" }}>Chats & Notion Exports</div>
+              <div className="muted-copy" style={{ fontSize: "0.75rem" }}>Import .txt, .json, .csv, .md</div>
             </div>
           </button>
+
+          <button
+            type="button"
+            className="connector-tile btn-tile"
+            onClick={() => runAction(() => onImportAppFile("bookmarks"), "Bookmarks imported into 04-apps/bookmarks/.")}
+          >
+            <Bookmark size={16} style={{ color: "var(--accent)" }} />
+            <div style={{ textAlign: "left" }}>
+              <div style={{ fontWeight: 650, fontSize: "0.85rem" }}>Browser Bookmarks</div>
+              <div className="muted-copy" style={{ fontSize: "0.75rem" }}>Chrome, Safari, Firefox .html</div>
+            </div>
+          </button>
+
+          <div className="connector-tile">
+            <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 650, fontSize: "0.86rem" }}>
+              <Rss size={15} style={{ color: "var(--accent)" }} /> RSS / Atom Feeds
+            </div>
+            <div style={{ display: "flex", gap: "0.4rem" }}>
+              <input
+                className="field-input"
+                style={{ fontSize: "0.8rem", padding: "0.4rem 0.65rem" }}
+                placeholder="https://feeds.example.org/rss.xml"
+                value={rssUrl}
+                onChange={(e) => setRssUrl(e.target.value)}
+              />
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={!rssUrl.trim() || !onConnectRssFeed}
+                style={{ padding: "0.4rem 0.75rem", fontSize: "0.8rem" }}
+                onClick={() =>
+                  runAction(async () => {
+                    if (!onConnectRssFeed) return;
+                    await onConnectRssFeed(rssUrl.trim());
+                    setRssUrl("");
+                  }, "RSS feed synced to 04-apps/feeds/.")
+                }
+              >
+                Add Feed
+              </button>
+            </div>
+          </div>
 
           <button
             type="button"
@@ -179,6 +269,176 @@ export const SourcesView: React.FC<SourcesViewProps> = ({
               <div className="muted-copy" style={{ fontSize: "0.75rem" }}>Pull README, SPEC & docs/</div>
             </div>
           </button>
+        </div>
+
+        {/* Email & Direct IMAP Sync */}
+        <div className="email-connector-panel">
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "0.5rem" }}>
+            <div>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 650, fontSize: "0.9rem" }}>
+                <Mail size={16} style={{ color: "var(--accent)" }} /> Email & Mailbox Context
+              </div>
+              <p className="muted-copy" style={{ margin: "0.15rem 0 0", fontSize: "0.76rem" }}>
+                Import `.eml` / `.mbox` / Apple Mail archives or sync via read-only IMAP App Password. OTPs and blocklist matches are skipped automatically.
+              </p>
+            </div>
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => runAction(() => onImportAppFile("email"), "Email export imported into 04-apps/email/.")}
+            >
+              <Mail size={14} /> Import .eml / .mbox / Apple Mail
+            </button>
+          </div>
+
+          <div className="email-imap-grid">
+            <select
+              aria-label="Email provider preset"
+              className="field-input"
+              value={emailPreset}
+              onChange={(e) => {
+                const val = e.target.value;
+                setEmailPreset(val);
+                const preset = EMAIL_PRESETS[val];
+                if (preset) {
+                  if (preset.host) setImapHost(preset.host);
+                  setImapPort(preset.port);
+                }
+              }}
+            >
+              {Object.entries(EMAIL_PRESETS).map(([k, v]) => (
+                <option key={k} value={k}>
+                  {v.label}
+                </option>
+              ))}
+            </select>
+            <input
+              className="field-input"
+              placeholder="Account label (e.g. Work)"
+              value={emailLabel}
+              onChange={(e) => setEmailLabel(e.target.value)}
+            />
+            <input
+              className="field-input"
+              placeholder="you@example.com"
+              value={emailAddress}
+              onChange={(e) => setEmailAddress(e.target.value)}
+            />
+            <input
+              aria-label="IMAP host"
+              className="field-input"
+              placeholder="imap.gmail.com"
+              value={imapHost}
+              onChange={(e) => setImapHost(e.target.value)}
+            />
+            <input
+              aria-label="IMAP port"
+              type="number"
+              className="field-input"
+              value={String(imapPort)}
+              onChange={(e) => setImapPort(Number(e.target.value) || 993)}
+            />
+            <div style={{ display: "flex", gap: "0.3rem", alignItems: "center" }}>
+              <input
+                type={showImapPass ? "text" : "password"}
+                className="field-input"
+                placeholder="App password (stored locally 0600)"
+                value={imapPassword}
+                onChange={(e) => setImapPassword(e.target.value)}
+              />
+              <button
+                type="button"
+                className="btn-ghost"
+                aria-label={showImapPass ? "Hide app password" : "Show app password"}
+                onClick={() => setShowImapPass((v) => !v)}
+              >
+                {showImapPass ? <EyeOff size={14} /> : <Eye size={14} />}
+              </button>
+            </div>
+            <button
+              type="button"
+              className="btn-primary"
+              disabled={
+                emailBusy === "save" ||
+                !emailAddress.trim() ||
+                !imapHost.trim() ||
+                !imapPassword.trim() ||
+                !onSaveEmailAccount
+              }
+              onClick={() =>
+                runAction(async () => {
+                  if (!onSaveEmailAccount) return;
+                  setEmailBusy("save");
+                  try {
+                    await onSaveEmailAccount({
+                      label: emailLabel.trim() || emailAddress.trim(),
+                      email: emailAddress.trim(),
+                      imap_host: imapHost.trim(),
+                      imap_port: imapPort,
+                      password: imapPassword.trim(),
+                      folder: "INBOX",
+                      max_messages: 20,
+                    });
+                    setImapPassword("");
+                  } finally {
+                    setEmailBusy(null);
+                  }
+                }, "Email account saved & synced.")
+              }
+            >
+              {emailBusy === "save" ? "Connecting…" : "Connect & Sync Email"}
+            </button>
+          </div>
+
+          {emailAccounts.length > 0 && (
+            <div style={{ display: "grid", gap: "0.4rem" }}>
+              {emailAccounts.map((acc) => (
+                <div key={acc.id} className="email-account-row">
+                  <div style={{ minWidth: 0 }}>
+                    <strong style={{ fontSize: "0.83rem" }}>{acc.label}</strong>
+                    <div className="muted-copy" style={{ fontSize: "0.74rem", fontFamily: "var(--font-mono)" }}>
+                      {acc.email} · {acc.imap_host}:{acc.imap_port} · Key {acc.password_hint || "configured"}
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", gap: "0.35rem", alignItems: "center" }}>
+                    {onSyncEmailAccount && (
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        style={{ padding: "0.3rem 0.65rem", fontSize: "0.76rem" }}
+                        disabled={emailBusy === acc.id}
+                        onClick={() =>
+                          runAction(async () => {
+                            setEmailBusy(acc.id);
+                            try {
+                              await onSyncEmailAccount(acc.id);
+                            } finally {
+                              setEmailBusy(null);
+                            }
+                          }, `Synced recent emails for ${acc.label}.`)
+                        }
+                      >
+                        <RefreshCw size={13} className={emailBusy === acc.id ? "icon-spin" : undefined} />{" "}
+                        Sync Now
+                      </button>
+                    )}
+                    {onDeleteEmailAccount && (
+                      <button
+                        type="button"
+                        className="btn-ghost"
+                        aria-label={`Remove email ${acc.label}`}
+                        onClick={() =>
+                          runAction(() => onDeleteEmailAccount(acc.id), `Removed ${acc.label}.`)
+                        }
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
 
         {detectedSources.length > 0 && (
