@@ -2,7 +2,27 @@ use crate::db::{now_unix, Citation};
 use crate::vault::html_to_clean_markdown;
 use serde_json::Value;
 use std::net::IpAddr;
+use std::sync::OnceLock;
 use std::time::Duration;
+
+static WEB_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn shared_web_client() -> Option<&'static reqwest::Client> {
+    if let Some(c) = WEB_HTTP_CLIENT.get() {
+        return Some(c);
+    }
+    let built = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(4))
+        .timeout(Duration::from_secs(7))
+        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_max_idle_per_host(6)
+        .tcp_keepalive(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::limited(3))
+        .build()
+        .ok()?;
+    let _ = WEB_HTTP_CLIENT.set(built);
+    WEB_HTTP_CLIENT.get()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WebIntent {
@@ -542,18 +562,14 @@ pub async fn gather_web_citations(prompt: &str, mode: &str) -> Vec<Citation> {
     if intent == WebIntent::None {
         return Vec::new();
     }
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_secs(7))
-        .redirect(reqwest::redirect::Policy::limited(3))
-        .build()
-    else {
+    let Some(client) = shared_web_client() else {
         return Vec::new();
     };
     match intent {
         WebIntent::None => Vec::new(),
-        WebIntent::Weather { location } => fetch_open_meteo_weather(&client, &location).await,
-        WebIntent::UrlFetch { url } => fetch_url_citation(&client, &url).await,
-        WebIntent::Search { query } => fetch_web_search_citations(&client, &query).await,
+        WebIntent::Weather { location } => fetch_open_meteo_weather(client, &location).await,
+        WebIntent::UrlFetch { url } => fetch_url_citation(client, &url).await,
+        WebIntent::Search { query } => fetch_web_search_citations(client, &query).await,
     }
 }
 

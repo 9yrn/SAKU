@@ -233,6 +233,15 @@ describe("Streaming Integrity, Auto-Assign, Autonomous Team Chat & Quick SAKU", 
     expect(result.current).toBe("Hello world!");
   });
 
+  it("useSmoothStream flushes initial short token bursts immediately without sluggish delay", () => {
+    const { result, rerender } = renderHook(
+      ({ text, active, rm }) => useSmoothStream(text, active, rm),
+      { initialProps: { text: "", active: true, rm: false } },
+    );
+    rerender({ text: "Sure! Here is ", active: true, rm: false });
+    expect(result.current).toBe("Sure! Here is ");
+  });
+
   it("renders Onboarding Step 4 permission toggles and persists them on Finish Setup", async () => {
     const onComplete = vi.fn().mockResolvedValue(undefined);
     const boot = makeBootstrap();

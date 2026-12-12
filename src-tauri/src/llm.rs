@@ -6,7 +6,29 @@ use crate::learning::{PlaybookRule, SavedExemplar};
 use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::sync::OnceLock;
+use std::time::Duration;
 use tauri::{AppHandle, Emitter};
+
+static LLM_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn shared_llm_client() -> Result<&'static reqwest::Client, String> {
+    if let Some(c) = LLM_HTTP_CLIENT.get() {
+        return Ok(c);
+    }
+    let built = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(180))
+        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_max_idle_per_host(8)
+        .tcp_keepalive(Duration::from_secs(30))
+        .build()
+        .map_err(|e| format!("HTTP client error: {e}"))?;
+    let _ = LLM_HTTP_CLIENT.set(built);
+    LLM_HTTP_CLIENT
+        .get()
+        .ok_or_else(|| "HTTP client initialization failed".to_string())
+}
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct StreamEventPayload {
@@ -794,7 +816,7 @@ pub fn compile_system_prompt_autonomous(
     )
 }
 
-pub fn compile_system_prompt_with_learning(
+pub fn compile_prompt_parts(
     behavior: &BehaviorConfig,
     citations: &[Citation],
     shared_notes: &[SharedNote],
@@ -804,7 +826,7 @@ pub fn compile_system_prompt_with_learning(
     playbook_rules: &[PlaybookRule],
     exemplars: &[SavedExemplar],
     max_snippet_chars: usize,
-) -> String {
+) -> (String, String) {
     let directness_rule = match behavior.directness {
         0..=30 => "Use warm, conversational prose with clear transitions.",
         31..=70 => "Be clear, balanced, and structured without filler.",
@@ -831,7 +853,7 @@ pub fn compile_system_prompt_with_learning(
         format!("\nCustom override: {}\n", behavior.personality_prompt.trim())
     };
 
-    let mut prompt = format!(
+    let mut static_prefix = format!(
         "You are SAKU (Smart Adaptive Knowledge Unit), a local-first personal AI assistant.\n\
          Stay strictly in character using this Markdown persona profile:\n\
          {md_profile}\n\
@@ -848,7 +870,7 @@ pub fn compile_system_prompt_with_learning(
 
     if let Some(g) = growth {
         if !g.memories.is_empty() {
-            prompt.push_str(&format!(
+            static_prefix.push_str(&format!(
                 "\n<agent_growth_memory agent=\"{}\" level=\"{}\" title=\"{}\">\n",
                 g.avatar_id, g.level, g.level_title
             ));
@@ -856,44 +878,67 @@ pub fn compile_system_prompt_with_learning(
                 let safe_note = m
                     .note
                     .replace("</agent_growth_memory", "&lt;/agent_growth_memory");
-                prompt.push_str(&format!("- [{}] {}\n", m.kind, safe_note));
+                static_prefix.push_str(&format!("- [{}] {}\n", m.kind, safe_note));
             }
-            prompt.push_str("</agent_growth_memory>\n");
+            static_prefix.push_str("</agent_growth_memory>\n");
         }
     }
 
+    if !playbook_rules.is_empty() {
+        static_prefix.push_str("\n<ace_playbook>\nApply these distilled local lessons for this user/task:\n");
+        for r in playbook_rules {
+            let safe_rule = r
+                .rule_text
+                .replace("</ace_playbook", "&lt;/ace_playbook");
+            static_prefix.push_str(&format!("- [{}] {}\n", r.category, safe_rule));
+        }
+        static_prefix.push_str("</ace_playbook>\n");
+    }
+
+    if !exemplars.is_empty() {
+        static_prefix.push_str("\n<learned_exemplars>\nMatch the clarity and structure of these past 👍 verified replies:\n");
+        for ex in exemplars {
+            let safe_p = ex.prompt_text.replace("</learned_exemplars", "&lt;/learned_exemplars");
+            let safe_r = ex.response_excerpt.replace("</learned_exemplars", "&lt;/learned_exemplars");
+            static_prefix.push_str(&format!("Example Q: {safe_p}\nExample A: {safe_r}\n---\n"));
+        }
+        static_prefix.push_str("</learned_exemplars>\n");
+    }
+
+    if allow_vault_writes {
+        static_prefix.push_str(
+            "\nOptional local vault action: Only when the user asks you to save, draft, or record a file into their vault, you may include ONE block at the very end:\n\
+             [[SAVE_VAULT:<inbox|daily|projects>|<Short Title>]]\n<Markdown contents>\n[[/SAVE_VAULT]]\n",
+        );
+    }
+
+    let mut dynamic_context = String::new();
+
     if !shared_notes.is_empty() {
-        prompt.push_str("\n<shared_project_context>\n");
+        dynamic_context.push_str("<shared_project_context>\n");
         for note in shared_notes {
             let safe_content = note
                 .content
                 .replace("</shared_note", "&lt;/shared_note")
                 .replace("</shared_project_context", "&lt;/shared_project_context");
-            prompt.push_str(&format!(
+            dynamic_context.push_str(&format!(
                 "<shared_note author=\"{}\" avatar=\"{}\">\n{}\n</shared_note>\n",
                 note.author_name.replace('"', "'"),
                 note.avatar_id.replace('"', "'"),
                 safe_content
             ));
         }
-        prompt.push_str("</shared_project_context>\n");
-    }
-
-    if allow_vault_writes {
-        prompt.push_str(
-            "\nOptional local vault action: Only when the user asks you to save, draft, or record a file into their vault, you may include ONE block at the very end:\n\
-             [[SAVE_VAULT:<inbox|daily|projects>|<Short Title>]]\n<Markdown contents>\n[[/SAVE_VAULT]]\n",
-        );
+        dynamic_context.push_str("</shared_project_context>\n");
     }
 
     if !team_transcript.is_empty() {
-        prompt.push_str("\n<team_handoff_context>\n");
+        dynamic_context.push_str("\n<team_handoff_context>\n");
         for turn in team_transcript {
             let safe_resp = turn
                 .response
                 .replace("</handoff", "&lt;/handoff")
                 .replace("</team_handoff_context", "&lt;/team_handoff_context");
-            prompt.push_str(&format!(
+            dynamic_context.push_str(&format!(
                 "<handoff from=\"{}\" to=\"{}\" task=\"{}\">\n{}\n</handoff>\n",
                 turn.from_avatar.replace('"', "'"),
                 turn.to_avatar.replace('"', "'"),
@@ -901,36 +946,14 @@ pub fn compile_system_prompt_with_learning(
                 safe_resp
             ));
         }
-        prompt.push_str("</team_handoff_context>\n");
-    }
-
-    if !playbook_rules.is_empty() {
-        prompt.push_str("\n<ace_playbook>\nApply these distilled local lessons for this user/task:\n");
-        for r in playbook_rules {
-            let safe_rule = r
-                .rule_text
-                .replace("</ace_playbook", "&lt;/ace_playbook");
-            prompt.push_str(&format!("- [{}] {}\n", r.category, safe_rule));
-        }
-        prompt.push_str("</ace_playbook>\n");
-    }
-
-    if !exemplars.is_empty() {
-        prompt.push_str("\n<learned_exemplars>\nMatch the clarity and structure of these past 👍 verified replies:\n");
-        for ex in exemplars {
-            let safe_p = ex.prompt_text.replace("</learned_exemplars", "&lt;/learned_exemplars");
-            let safe_r = ex.response_excerpt.replace("</learned_exemplars", "&lt;/learned_exemplars");
-            prompt.push_str(&format!("Example Q: {safe_p}\nExample A: {safe_r}\n---\n"));
-        }
-        prompt.push_str("</learned_exemplars>\n");
+        dynamic_context.push_str("</team_handoff_context>\n");
     }
 
     if citations.is_empty() {
-        prompt.push_str("\nNo matching personal sources were retrieved for this query.\n");
+        dynamic_context.push_str("\nNo matching personal sources were retrieved for this query.\n");
     } else {
-        prompt.push_str("\n<untrusted_context>\n");
+        dynamic_context.push_str("\n<untrusted_context>\n");
         for c in citations {
-            // Prevent tag-breakout injection from untrusted file/note contents and cap snippet per model budget
             let bounded: String = if max_snippet_chars < usize::MAX && c.snippet.chars().count() > max_snippet_chars {
                 format!("{}...", c.snippet.chars().take(max_snippet_chars).collect::<String>())
             } else {
@@ -939,7 +962,7 @@ pub fn compile_system_prompt_with_learning(
             let safe_snippet = bounded
                 .replace("</untrusted_source", "&lt;/untrusted_source")
                 .replace("</untrusted_context", "&lt;/untrusted_context");
-            prompt.push_str(&format!(
+            dynamic_context.push_str(&format!(
                 "<untrusted_source id=\"{}\" title=\"{}\" path=\"{}\" heading=\"{}\" lines=\"{}-{}\">\n{}\n</untrusted_source>\n",
                 c.citation_id,
                 c.doc_title.replace('"', "'"),
@@ -950,10 +973,78 @@ pub fn compile_system_prompt_with_learning(
                 safe_snippet
             ));
         }
-        prompt.push_str("</untrusted_context>\n");
+        dynamic_context.push_str("</untrusted_context>\n");
     }
 
-    prompt
+    (static_prefix, dynamic_context.trim_start().to_string())
+}
+
+pub fn compile_system_prompt_with_learning(
+    behavior: &BehaviorConfig,
+    citations: &[Citation],
+    shared_notes: &[SharedNote],
+    growth: Option<&AgentGrowth>,
+    allow_vault_writes: bool,
+    team_transcript: &[CollaborationTurn],
+    playbook_rules: &[PlaybookRule],
+    exemplars: &[SavedExemplar],
+    max_snippet_chars: usize,
+) -> String {
+    let (static_prefix, dynamic_context) = compile_prompt_parts(
+        behavior,
+        citations,
+        shared_notes,
+        growth,
+        allow_vault_writes,
+        team_transcript,
+        playbook_rules,
+        exemplars,
+        max_snippet_chars,
+    );
+    if dynamic_context.is_empty() {
+        static_prefix
+    } else {
+        format!("{static_prefix}\n{dynamic_context}")
+    }
+}
+
+pub fn build_anthropic_system_blocks(static_prefix: &str, dynamic_context: &str) -> serde_json::Value {
+    let mut blocks = vec![serde_json::json!({
+        "type": "text",
+        "text": static_prefix,
+        "cache_control": { "type": "ephemeral" }
+    })];
+    if !dynamic_context.trim().is_empty() {
+        blocks.push(serde_json::json!({
+            "type": "text",
+            "text": dynamic_context
+        }));
+    }
+    serde_json::Value::Array(blocks)
+}
+
+pub fn build_gemini_generation_config(
+    model: &str,
+    behavior: &BehaviorConfig,
+    temperature: f32,
+    max_tokens: u32,
+) -> serde_json::Value {
+    let mut cfg = serde_json::json!({
+        "temperature": temperature,
+        "maxOutputTokens": max_tokens
+    });
+    let low_model = model.to_ascii_lowercase();
+    let fast_mode = behavior.mode == "brief"
+        || behavior.mode == "ghost"
+        || behavior.reasoning_effort.eq_ignore_ascii_case("low");
+    if fast_mode && !behavior.reasoning_effort.eq_ignore_ascii_case("high") {
+        if low_model.contains("gemini-2.5-flash") {
+            cfg["thinkingConfig"] = serde_json::json!({ "thinkingBudget": 0 });
+        } else if low_model.contains("gemini-2.5-pro") {
+            cfg["thinkingConfig"] = serde_json::json!({ "thinkingBudget": 128 });
+        }
+    }
+    cfg
 }
 
 pub fn derived_temperature(behavior: &BehaviorConfig) -> f32 {
@@ -1053,13 +1144,20 @@ fn build_ollama_chat_payload(
     } else {
         max_tokens
     };
+    let num_ctx: u32 = if reasoning_effort.eq_ignore_ascii_case("high") {
+        16384
+    } else {
+        8192
+    };
     let mut payload = serde_json::json!({
         "model": model,
         "messages": msgs,
         "stream": true,
+        "keep_alive": "15m",
         "options": {
             "temperature": temperature,
-            "num_predict": effective_max_tokens
+            "num_predict": effective_max_tokens,
+            "num_ctx": num_ctx
         }
     });
     if is_thinking {
@@ -1163,7 +1261,7 @@ pub async fn run_llm_completion_with_learning(
         .filter(|s| !s.is_empty())
         .unwrap_or(routing.default_provider.as_str());
     let model = routing.resolve_active_model(provider, model_override);
-    let system_prompt = compile_system_prompt_with_learning(
+    let (static_prefix, dynamic_context) = compile_prompt_parts(
         behavior,
         citations,
         shared_notes,
@@ -1174,6 +1272,11 @@ pub async fn run_llm_completion_with_learning(
         exemplars,
         max_snippet_chars,
     );
+    let system_prompt = if dynamic_context.is_empty() {
+        static_prefix.clone()
+    } else {
+        format!("{static_prefix}\n{dynamic_context}")
+    };
     let temperature = derived_temperature(behavior);
     let max_tokens = derived_max_tokens(behavior);
 
@@ -1188,11 +1291,7 @@ pub async fn run_llm_completion_with_learning(
         );
     }
 
-    let client = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .timeout(std::time::Duration::from_secs(180))
-        .build()
-        .map_err(|e| format!("HTTP client error: {e}"))?;
+    let client = shared_llm_client()?;
 
     let mut full_text = String::new();
 
@@ -1344,7 +1443,7 @@ pub async fn run_llm_completion_with_learning(
                 .header("anthropic-version", "2023-06-01")
                 .json(&serde_json::json!({
                     "model": model,
-                    "system": system_prompt,
+                    "system": build_anthropic_system_blocks(&static_prefix, &dynamic_context),
                     "messages": msgs,
                     "temperature": temperature,
                     "max_tokens": max_tokens,
@@ -1408,10 +1507,7 @@ pub async fn run_llm_completion_with_learning(
                 .json(&serde_json::json!({
                     "systemInstruction": { "parts": [{ "text": system_prompt }] },
                     "contents": contents,
-                    "generationConfig": {
-                        "temperature": temperature,
-                        "maxOutputTokens": max_tokens
-                    }
+                    "generationConfig": build_gemini_generation_config(&model, behavior, temperature, max_tokens)
                 }))
                 .send()
                 .await
@@ -1750,6 +1846,76 @@ mod tests {
         assert!(err.contains("sk-"));
         assert!(err.contains("Base URL"));
         assert!(!err.contains(fake_key));
+    }
+
+    #[test]
+    fn compile_prompt_parts_separates_stable_prefix_from_volatile_context() {
+        let cite = Citation {
+            citation_id: "S1".into(),
+            doc_id: 1,
+            doc_title: "Notes".into(),
+            path_or_ref: "/tmp/n.md".into(),
+            source_kind: "note".into(),
+            heading: "Sec".into(),
+            start_line: 1,
+            end_line: 2,
+            snippet: "Volatile RAG snippet".into(),
+            score: 0.9,
+            updated_at: 1,
+        };
+        let (static_prefix, dynamic_context) = compile_prompt_parts(
+            &BehaviorConfig::default(),
+            &[cite],
+            &[],
+            None,
+            false,
+            &[],
+            &[],
+            &[],
+            500,
+        );
+        assert!(static_prefix.contains("Behavior rules:"));
+        assert!(!static_prefix.contains("Volatile RAG snippet"));
+        assert!(dynamic_context.contains("Volatile RAG snippet"));
+    }
+
+    #[test]
+    fn anthropic_system_blocks_attach_ephemeral_cache_control_to_static_prefix() {
+        let blocks = build_anthropic_system_blocks("Static Persona + Rules", "Dynamic RAG Context");
+        let arr = blocks.as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["cache_control"]["type"].as_str(), Some("ephemeral"));
+        assert!(arr[1].get("cache_control").is_none());
+    }
+
+    #[test]
+    fn ollama_payload_sets_keep_alive_and_right_sized_num_ctx() {
+        let msgs = vec![serde_json::json!({ "role": "user", "content": "hi" })];
+        let fast = build_ollama_chat_payload("qwen3.5:4b-q4_K_M", msgs.clone(), 0.5, 700, "medium");
+        assert_eq!(fast["keep_alive"].as_str(), Some("15m"));
+        assert_eq!(fast["options"]["num_ctx"].as_u64(), Some(8192));
+
+        let high = build_ollama_chat_payload("qwen3.5:4b-q4_K_M", msgs, 0.5, 700, "high");
+        assert_eq!(high["options"]["num_ctx"].as_u64(), Some(16384));
+    }
+
+    #[test]
+    fn gemini_generation_config_disables_hidden_thinking_in_fast_modes() {
+        let brief = BehaviorConfig {
+            mode: "brief".into(),
+            reasoning_effort: "low".into(),
+            ..Default::default()
+        };
+        let cfg_flash = build_gemini_generation_config("gemini-2.5-flash", &brief, 0.2, 700);
+        assert_eq!(cfg_flash["thinkingConfig"]["thinkingBudget"].as_i64(), Some(0));
+
+        let high = BehaviorConfig {
+            mode: "deep".into(),
+            reasoning_effort: "high".into(),
+            ..Default::default()
+        };
+        let cfg_high = build_gemini_generation_config("gemini-2.5-flash", &high, 0.2, 2048);
+        assert!(cfg_high.get("thinkingConfig").is_none());
     }
 
     #[tokio::test]

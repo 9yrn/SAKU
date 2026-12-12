@@ -1501,6 +1501,30 @@ fn run_benchmarks() -> Result<BenchmarkReport, String> {
     run_dev_benchmarks()
 }
 
+pub(crate) fn is_trivial_greeting(prompt: &str) -> bool {
+    let trimmed = prompt.trim();
+    if trimmed.len() > 28 {
+        return false;
+    }
+    let norm = trimmed
+        .trim_end_matches(['!', '.', '?', ' '])
+        .to_ascii_lowercase();
+    matches!(
+        norm.as_str(),
+        "hi" | "hello"
+            | "hey"
+            | "yo"
+            | "gm"
+            | "good morning"
+            | "good afternoon"
+            | "good evening"
+            | "thanks"
+            | "thank you"
+            | "ok"
+            | "okay"
+    )
+}
+
 #[tauri::command]
 async fn send_chat_message(
     app: AppHandle,
@@ -1606,29 +1630,77 @@ async fn send_chat_message(
         },
     );
 
-    let (qvec, qbackend) = search::embed_text(clean_prompt, Some(&routing.ollama_url)).await;
-    let (mut citations, history, playbook_rules, exemplars) = {
+    let eff_web_mode = web_mode.as_deref().unwrap_or("auto");
+    let has_explicit_scope = context_scope.as_ref().is_some_and(|s| {
+        s.doc_ids.as_ref().is_some_and(|d| !d.is_empty())
+            || s.folders.as_ref().is_some_and(|f| !f.is_empty())
+            || !s.shared_notes.is_empty()
+    });
+    let skip_retrieval = is_trivial_greeting(clean_prompt) && !has_explicit_scope;
+
+    let want_web = !skip_retrieval && web::detect_web_intent(clean_prompt, eff_web_mode) != web::WebIntent::None;
+    if want_web {
+        let _ = app.emit(
+            "saku://chat-stream",
+            StreamEventPayload {
+                conversation_id: conversation_id.clone(),
+                state: "searching_web".into(),
+                ..Default::default()
+            },
+        );
+    }
+
+    let has_ollama_chunks = if skip_retrieval {
+        false
+    } else {
         let conn = open_db(&state.db_path)?;
-        let shield_vault = {
-            let mut session = state
-                .vault_auth
-                .lock()
-                .map_err(|_| "vault auth lock poisoned".to_string())?;
-            should_shield_ai_vault(&conn, &mut session, now_unix())
+        search::db_has_ollama_embeddings(&conn)
+    };
+
+    let (local_embed_res, web_citations) = if skip_retrieval {
+        ((Vec::new(), "local-hash".to_string()), Vec::new())
+    } else {
+        tokio::join!(
+            search::embed_query_for_db(has_ollama_chunks, clean_prompt, Some(&routing.ollama_url)),
+            async {
+                if want_web {
+                    web::gather_web_citations(clean_prompt, eff_web_mode).await
+                } else {
+                    Vec::new()
+                }
+            }
+        )
+    };
+    let (qvec, qbackend) = local_embed_res;
+
+    let (citations, history, playbook_rules, exemplars) = {
+        let conn = open_db(&state.db_path)?;
+        let mut citations = if skip_retrieval {
+            Vec::new()
+        } else {
+            let shield_vault = {
+                let mut session = state
+                    .vault_auth
+                    .lock()
+                    .map_err(|_| "vault auth lock poisoned".to_string())?;
+                should_shield_ai_vault(&conn, &mut session, now_unix())
+            };
+            let mut local_hits = search::hybrid_search_scoped(
+                &conn,
+                clean_prompt,
+                &qvec,
+                &qbackend,
+                effective_behavior.recency_bias,
+                budget.max_chunks,
+                context_scope.as_ref(),
+            )?;
+            if shield_vault {
+                let vault_prefix = state.vault_path.to_string_lossy().to_string();
+                local_hits.retain(|c| !c.path_or_ref.starts_with(&vault_prefix));
+            }
+            local_hits
         };
-        let mut citations = search::hybrid_search_scoped(
-            &conn,
-            clean_prompt,
-            &qvec,
-            &qbackend,
-            effective_behavior.recency_bias,
-            budget.max_chunks,
-            context_scope.as_ref(),
-        )?;
-        if shield_vault {
-            let vault_prefix = state.vault_path.to_string_lossy().to_string();
-            citations.retain(|c| !c.path_or_ref.starts_with(&vault_prefix));
-        }
+        citations.extend(web_citations);
         let all_msgs = get_messages(&conn, &conversation_id)?;
         let start = all_msgs.len().saturating_sub(budget.max_history_msgs);
         let playbook_rules =
@@ -1638,19 +1710,9 @@ async fn send_chat_message(
         (citations, all_msgs[start..].to_vec(), playbook_rules, exemplars)
     };
 
-    let eff_web_mode = web_mode.as_deref().unwrap_or("auto");
-    if web::detect_web_intent(clean_prompt, eff_web_mode) != web::WebIntent::None {
-        let _ = app.emit(
-            "saku://chat-stream",
-            StreamEventPayload {
-                conversation_id: conversation_id.clone(),
-                state: "searching_web".into(),
-                ..Default::default()
-            },
-        );
-        let web_citations = web::gather_web_citations(clean_prompt, eff_web_mode).await;
-        citations.extend(web_citations);
-    }
+    // Keep full UI citation snippets, pass query-dense compressed snippets to the LLM for fast prefill.
+    let prompt_citations =
+        search::compress_citations_for_query(clean_prompt, &citations, budget.max_snippet_chars);
 
     let _ = app.emit(
         "saku://chat-stream",
@@ -1667,13 +1729,16 @@ async fn send_chat_message(
         .map(|s| s.shared_notes.as_slice())
         .unwrap_or(&[]);
 
-    // Plan multi-friend autonomous handoffs (explicit @mentions or smart multi-skill delegation, max 2 hops)
-    let handoff_plan = plan_friend_delegations(
-        &routed_avatar,
-        clean_prompt,
-        autonomous_handoffs.unwrap_or(false),
-    );
-    let mut collab_turns: Vec<CollaborationTurn> = Vec::new();
+    let handoff_plan = if skip_retrieval {
+        Vec::new()
+    } else {
+        plan_friend_delegations(
+            &routed_avatar,
+            clean_prompt,
+            autonomous_handoffs.unwrap_or(false),
+        )
+    };
+    let mut delegate_futs = Vec::with_capacity(handoff_plan.len());
     for (delegate_id, subtask) in handoff_plan {
         let delegate_growth = {
             let conn = open_db(&state.db_path)?;
@@ -1696,24 +1761,37 @@ async fn send_chat_message(
             collab_turns: vec![],
             vault_actions: vec![],
         }];
-        if let Ok(delegate_reply) = run_llm_completion(
-            &app,
-            &conversation_id,
-            &routing,
-            &delegate_behavior,
-            api_key.as_deref(),
-            &delegate_history,
-            &citations,
-            Some(&effective_provider),
-            model_override.as_deref(),
-            shared_notes,
-            Some(&delegate_growth),
-            false,
-            &[],
-            false,
-        )
-        .await
-        {
+        let app_ref = &app;
+        let conv_ref = &conversation_id;
+        let routing_ref = &routing;
+        let key_ref = api_key.as_deref();
+        let prompt_cites_ref = &prompt_citations;
+        let prov_ref = effective_provider.as_str();
+        let mod_ref = model_override.as_deref();
+        delegate_futs.push(async move {
+            let res = run_llm_completion(
+                app_ref,
+                conv_ref,
+                routing_ref,
+                &delegate_behavior,
+                key_ref,
+                &delegate_history,
+                prompt_cites_ref,
+                Some(prov_ref),
+                mod_ref,
+                shared_notes,
+                Some(&delegate_growth),
+                false,
+                &[],
+                false,
+            )
+            .await;
+            (delegate_id, subtask, res)
+        });
+    }
+    let mut collab_turns: Vec<CollaborationTurn> = Vec::new();
+    for (delegate_id, subtask, delegate_res) in futures_util::future::join_all(delegate_futs).await {
+        if let Ok(delegate_reply) = delegate_res {
             if let Ok(conn) = open_db(&state.db_path) {
                 if let Ok(g) = record_agent_interaction(&conn, &delegate_id, &subtask) {
                     let _ = sync_growth_markdown(&state.vault_path, &g);
@@ -1747,7 +1825,7 @@ async fn send_chat_message(
             &effective_behavior,
             api_key.as_deref(),
             &history,
-            &citations,
+            &prompt_citations,
             Some(&effective_provider),
             model_override.as_deref(),
             shared_notes,
@@ -1815,7 +1893,7 @@ async fn send_chat_message(
                     &effective_behavior,
                     api_key.as_deref(),
                     &verify_history,
-                    &citations,
+                    &prompt_citations,
                     Some(&effective_provider),
                     model_override.as_deref(),
                     shared_notes,
@@ -1839,7 +1917,7 @@ async fn send_chat_message(
             &effective_behavior,
             api_key.as_deref(),
             &history,
-            &citations,
+            &prompt_citations,
             Some(&effective_provider),
             model_override.as_deref(),
             shared_notes,
@@ -2137,5 +2215,14 @@ mod tests {
             }
         }
         assert!(fg_pixels > 120 && fg_pixels < 1200, "unexpected tray pixel count: {fg_pixels}");
+    }
+
+    #[test]
+    fn trivial_greeting_fast_path_detects_short_greetings_without_false_positives() {
+        assert!(super::is_trivial_greeting("hi"));
+        assert!(super::is_trivial_greeting("Hello!"));
+        assert!(super::is_trivial_greeting("thanks"));
+        assert!(!super::is_trivial_greeting("hi, summarize my roadmap"));
+        assert!(!super::is_trivial_greeting("weather in Tokyo"));
     }
 }

@@ -20,6 +20,12 @@ export function useSmoothStream(targetText: string, active: boolean, reducedMoti
     if (reducedMotion || !active) {
       displayedLenRef.current = targetText.length;
       setDisplayed(targetText);
+      return;
+    }
+    // Flush the first small chunk immediately so time-to-first-visible-word feels instant.
+    if (displayedLenRef.current === 0 && targetText.length <= 24) {
+      displayedLenRef.current = targetText.length;
+      setDisplayed(targetText);
     }
   }, [targetText, active, reducedMotion]);
 
@@ -41,8 +47,8 @@ export function useSmoothStream(targetText: string, active: boolean, reducedMoti
 
       if (curLen < target.length) {
         const backlog = target.length - curLen;
-        // Scale reveal pace smoothly with buffered backlog while gliding at a comfortable base rate.
-        const charsPerSec = Math.min(950, 58 + backlog * 4.5);
+        // Scale reveal pace with buffered backlog for crisp, low-latency streaming.
+        const charsPerSec = Math.min(2600, 160 + backlog * 8.0);
         carry += charsPerSec * dtSec;
         const advance = Math.floor(carry);
         if (advance >= 1) {

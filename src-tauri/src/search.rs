@@ -2,9 +2,31 @@ use crate::db::{now_unix, Citation, ContextScope};
 use rusqlite::{params, Connection};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 pub const HASH_EMBED_DIM: usize = 384;
+const OLLAMA_EMBED_COOLDOWN_SECS: i64 = 300;
+const TWO_STAGE_SCAN_THRESHOLD: i64 = 2_000;
+
+static EMBED_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static QUERY_EMBED_CACHE: OnceLock<Mutex<HashMap<String, (Vec<f32>, String)>>> = OnceLock::new();
+static OLLAMA_EMBED_COOLDOWN_UNTIL: AtomicI64 = AtomicI64::new(0);
+
+fn shared_embed_client() -> Option<&'static reqwest::Client> {
+    if let Some(c) = EMBED_HTTP_CLIENT.get() {
+        return Some(c);
+    }
+    let built = reqwest::Client::builder()
+        .connect_timeout(Duration::from_millis(350))
+        .timeout(Duration::from_millis(1200))
+        .pool_idle_timeout(Duration::from_secs(60))
+        .build()
+        .ok()?;
+    let _ = EMBED_HTTP_CLIENT.set(built);
+    EMBED_HTTP_CLIENT.get()
+}
 
 pub fn hash_embed(text: &str) -> Vec<f32> {
     let mut vec = vec![0.0_f32; HASH_EMBED_DIM];
@@ -78,20 +100,65 @@ pub fn cosine_sim(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
 }
 
+/// Computes cosine similarity directly over little-endian f32 bytes with zero heap allocation.
+pub fn cosine_sim_bytes(query_vec: &[f32], blob: &[u8]) -> f32 {
+    if query_vec.is_empty() || blob.len() != query_vec.len() * 4 {
+        return 0.0;
+    }
+    query_vec
+        .iter()
+        .zip(blob.chunks_exact(4))
+        .map(|(&q, c)| q * f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .sum()
+}
+
+pub fn db_has_ollama_embeddings(conn: &Connection) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM chunks WHERE embedding_backend = 'ollama' LIMIT 1",
+        [],
+        |_| Ok(1i64),
+    )
+    .is_ok()
+}
+
 #[derive(Deserialize)]
 struct OllamaEmbedResp {
     embeddings: Option<Vec<Vec<f32>>>,
 }
 
-/// Attempts local Ollama embeddings with a short timeout; falls back cleanly to deterministic local-hash embeddings.
-pub async fn embed_text(text: &str, ollama_url: Option<&str>) -> (Vec<f32>, String) {
-    if let Some(base) = ollama_url.map(str::trim).filter(|s| !s.is_empty()) {
+fn normalize_cache_key(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+/// Embeds queries using cached vectors, bypassing Ollama HTTP whenever the vault has no Ollama vectors or is in cooldown.
+pub async fn embed_query_for_db(
+    has_ollama_chunks: bool,
+    text: &str,
+    ollama_url: Option<&str>,
+) -> (Vec<f32>, String) {
+    let cache_key = format!(
+        "{}:{}",
+        if has_ollama_chunks { "o" } else { "h" },
+        normalize_cache_key(text)
+    );
+    let cache = QUERY_EMBED_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(&cache_key) {
+            return hit.clone();
+        }
+    }
+
+    let now = now_unix();
+    let in_cooldown = now < OLLAMA_EMBED_COOLDOWN_UNTIL.load(Ordering::Relaxed);
+    let res = if !has_ollama_chunks || in_cooldown {
+        (hash_embed(text), "local-hash".to_string())
+    } else if let Some(base) = ollama_url.map(str::trim).filter(|s| !s.is_empty()) {
         let endpoint = format!("{}/api/embed", base.trim_end_matches('/'));
-        if let Ok(client) = reqwest::Client::builder()
-            .connect_timeout(Duration::from_millis(600))
-            .timeout(Duration::from_millis(2500))
-            .build()
-        {
+        let mut out = None;
+        if let Some(client) = shared_embed_client() {
             if let Ok(resp) = client
                 .post(&endpoint)
                 .json(&serde_json::json!({
@@ -106,15 +173,37 @@ pub async fn embed_text(text: &str, ollama_url: Option<&str>) -> (Vec<f32>, Stri
                         if let Some(mut first) = parsed.embeddings.and_then(|mut v| v.pop()) {
                             if !first.is_empty() {
                                 normalize(&mut first);
-                                return (first, "ollama".to_string());
+                                out = Some((first, "ollama".to_string()));
                             }
                         }
                     }
                 }
             }
         }
+        if let Some(found) = out {
+            found
+        } else {
+            OLLAMA_EMBED_COOLDOWN_UNTIL.store(now + OLLAMA_EMBED_COOLDOWN_SECS, Ordering::Relaxed);
+            (hash_embed(text), "local-hash".to_string())
+        }
+    } else {
+        (hash_embed(text), "local-hash".to_string())
+    };
+
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 64 {
+            if let Some(old_k) = guard.keys().next().cloned() {
+                guard.remove(&old_k);
+            }
+        }
+        guard.insert(cache_key, res.clone());
     }
-    (hash_embed(text), "local-hash".to_string())
+    res
+}
+
+/// Attempts local Ollama embeddings with a short timeout; falls back cleanly to deterministic local-hash embeddings.
+pub async fn embed_text(text: &str, ollama_url: Option<&str>) -> (Vec<f32>, String) {
+    embed_query_for_db(true, text, ollama_url).await
 }
 
 pub fn sanitize_fts_query(raw: &str) -> Option<String> {
@@ -263,14 +352,63 @@ pub fn hybrid_search_scoped(
         }
     }
 
-    // shortcut: exact linear cosine scan over SQLite f32 BLOBs + local hashed n-gram fallback when Ollama is offline (<5ms up to ~50k chunks); upgrade to sqlite-vec ANN when exceeding 50k chunks.
+    // Two-stage vector rescore: full zero-alloc scan up to 2,000 chunks, or FTS5 + 400 recent chunks above threshold.
+    let total_chunks: i64 = conn
+        .query_row("SELECT COUNT(*) FROM chunks", [], |r| r.get(0))
+        .unwrap_or(0);
     let mut vec_scored: Vec<(i64, f32)> = Vec::new();
+    let fallback_hash_query = if query_backend != "local-hash" {
+        Some(hash_embed(query))
+    } else {
+        None
+    };
+
+    let sql = if total_chunks > TWO_STAGE_SCAN_THRESHOLD && !fts_ranks.is_empty() {
+        "SELECT DISTINCT c.id, c.embedding, c.embedding_backend, d.id, d.path_or_ref
+         FROM chunks c
+         JOIN documents d ON d.id = c.doc_id
+         ORDER BY d.updated_at DESC
+         LIMIT 400"
+    } else {
+        "SELECT c.id, c.embedding, c.embedding_backend, d.id, d.path_or_ref
+         FROM chunks c
+         JOIN documents d ON d.id = c.doc_id"
+    };
+
+    let mut seen_scan_ids: HashSet<i64> = HashSet::new();
+    let score_chunk_row = |chunk_id: i64,
+                           blob: &[u8],
+                           backend: &str,
+                           doc_id: i64,
+                           path_or_ref: &str,
+                           seen_scan_ids: &mut HashSet<i64>,
+                           vec_scored: &mut Vec<(i64, f32)>| {
+        if !seen_scan_ids.insert(chunk_id) {
+            return;
+        }
+        if !row_matches_scope(
+            doc_id,
+            path_or_ref,
+            allowed_ids.as_ref(),
+            allowed_folders.as_ref(),
+        ) {
+            return;
+        }
+        let sim = if backend == query_backend {
+            cosine_sim_bytes(query_vec, blob)
+        } else if backend == "local-hash" {
+            let qv = fallback_hash_query.as_deref().unwrap_or(query_vec);
+            cosine_sim_bytes(qv, blob)
+        } else {
+            0.0
+        };
+        if sim > 0.02 || fts_ranks.contains_key(&chunk_id) {
+            vec_scored.push((chunk_id, sim));
+        }
+    };
+
     let mut stmt = conn
-        .prepare(
-            "SELECT c.id, c.embedding, c.embedding_backend, c.content, d.id, d.path_or_ref
-             FROM chunks c
-             JOIN documents d ON d.id = c.doc_id",
-        )
+        .prepare(sql)
         .map_err(|e| format!("prepare vector scan: {e}"))?;
     let scan_rows = stmt
         .query_map([], |r| {
@@ -278,46 +416,62 @@ pub fn hybrid_search_scoped(
                 r.get::<_, i64>(0)?,
                 r.get::<_, Vec<u8>>(1)?,
                 r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, i64>(4)?,
-                r.get::<_, String>(5)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, String>(4)?,
             ))
         })
         .map_err(|e| format!("query vector scan: {e}"))?;
-
-    let fallback_hash_query = if query_backend != "local-hash" {
-        Some(hash_embed(query))
-    } else {
-        None
-    };
-
     for row in scan_rows {
-        let (chunk_id, blob, backend, content, doc_id, path_or_ref) =
+        let (chunk_id, blob, backend, doc_id, path_or_ref) =
             row.map_err(|e| format!("read vector row: {e}"))?;
-        if !row_matches_scope(
+        score_chunk_row(
+            chunk_id,
+            &blob,
+            &backend,
             doc_id,
             &path_or_ref,
-            allowed_ids.as_ref(),
-            allowed_folders.as_ref(),
-        ) {
-            continue;
-        }
-        let sim = if backend == query_backend {
-            let vec = decode_f32_blob(&blob);
-            cosine_sim(query_vec, &vec)
-        } else if backend == "local-hash" {
-            let vec = decode_f32_blob(&blob);
-            let qv = fallback_hash_query.as_deref().unwrap_or(query_vec);
-            cosine_sim(qv, &vec)
-        } else {
-            // Re-hash on the fly only if chunk was stored with a different external backend than active query.
-            let qv = fallback_hash_query.as_deref().unwrap_or(query_vec);
-            cosine_sim(qv, &hash_embed(&content))
-        };
-        if sim > 0.02 || fts_ranks.contains_key(&chunk_id) {
-            vec_scored.push((chunk_id, sim));
+            &mut seen_scan_ids,
+            &mut vec_scored,
+        );
+    }
+
+    if total_chunks > TWO_STAGE_SCAN_THRESHOLD && !fts_ranks.is_empty() {
+        let mut by_id_stmt = conn
+            .prepare(
+                "SELECT c.id, c.embedding, c.embedding_backend, d.id, d.path_or_ref
+                 FROM chunks c JOIN documents d ON d.id = c.doc_id
+                 WHERE c.id = ?1",
+            )
+            .map_err(|e| format!("prepare fts vector rescore: {e}"))?;
+        for &cid in fts_ranks.keys() {
+            if seen_scan_ids.contains(&cid) {
+                continue;
+            }
+            if let Ok((chunk_id, blob, backend, doc_id, path_or_ref)) = by_id_stmt.query_row(
+                params![cid],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, Vec<u8>>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                },
+            ) {
+                score_chunk_row(
+                    chunk_id,
+                    &blob,
+                    &backend,
+                    doc_id,
+                    &path_or_ref,
+                    &mut seen_scan_ids,
+                    &mut vec_scored,
+                );
+            }
         }
     }
+
     vec_scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
     vec_scored.truncate(40);
 
@@ -369,9 +523,30 @@ pub fn hybrid_search_scoped(
         .collect();
 
     combined.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-    combined.truncate(limit);
 
-    Ok(combined
+    // Per-document diversity cap (<= 2 chunks per document before relaxing)
+    let mut doc_counts: HashMap<i64, usize> = HashMap::new();
+    let mut picked = Vec::with_capacity(limit);
+    let mut overflow = Vec::new();
+    for entry in combined {
+        let c = doc_counts.entry(entry.1.doc_id).or_insert(0);
+        if *c < 2 && picked.len() < limit {
+            *c += 1;
+            picked.push(entry);
+        } else {
+            overflow.push(entry);
+        }
+    }
+    for entry in overflow {
+        if picked.len() >= limit {
+            break;
+        }
+        picked.push(entry);
+    }
+
+    let picked = reorder_lost_in_middle(picked);
+
+    Ok(picked
         .into_iter()
         .enumerate()
         .map(|(i, (score, row))| Citation {
@@ -388,6 +563,98 @@ pub fn hybrid_search_scoped(
             updated_at: row.updated_at,
         })
         .collect())
+}
+
+/// Mitigates lost-in-the-middle attention decay by anchoring highest-scoring chunks at start and end.
+pub fn reorder_lost_in_middle<T>(mut items: Vec<T>) -> Vec<T> {
+    if items.len() < 3 {
+        return items;
+    }
+    let mut head = Vec::with_capacity((items.len() + 1) / 2);
+    let mut tail = Vec::with_capacity(items.len() / 2);
+    for (idx, item) in items.drain(..).enumerate() {
+        if idx % 2 == 0 {
+            head.push(item);
+        } else {
+            tail.push(item);
+        }
+    }
+    tail.reverse();
+    head.extend(tail);
+    head
+}
+
+/// Compresses noisy retrieved chunks to the highest query-term-density lines under max_chars.
+pub fn compress_snippet_for_query(query: &str, snippet: &str, max_chars: usize) -> String {
+    if snippet.chars().count() <= max_chars || max_chars == 0 {
+        return snippet.to_string();
+    }
+    let q_terms: Vec<String> = query
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| t.chars().count() >= 3)
+        .map(|t| t.to_ascii_lowercase())
+        .collect();
+    if q_terms.is_empty() {
+        return snippet.chars().take(max_chars).collect();
+    }
+
+    let lines: Vec<&str> = snippet.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if lines.len() <= 1 {
+        return snippet.chars().take(max_chars).collect();
+    }
+
+    let mut scored: Vec<(usize, usize)> = lines
+        .iter()
+        .enumerate()
+        .map(|(idx, line)| {
+            let low = line.to_ascii_lowercase();
+            let hits = q_terms.iter().filter(|t| low.contains(t.as_str())).count();
+            (idx, hits)
+        })
+        .collect();
+    scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let mut chosen_idxs = Vec::new();
+    let mut budget_used = 0usize;
+    for (idx, hits) in scored {
+        if hits == 0 && !chosen_idxs.is_empty() {
+            continue;
+        }
+        let line_len = lines[idx].chars().count() + 1;
+        if budget_used + line_len <= max_chars || chosen_idxs.is_empty() {
+            budget_used += line_len;
+            chosen_idxs.push(idx);
+        }
+    }
+    chosen_idxs.sort_unstable();
+    let joined = chosen_idxs
+        .into_iter()
+        .map(|i| lines[i])
+        .collect::<Vec<_>>()
+        .join("\n");
+    if joined.chars().count() > max_chars {
+        joined.chars().take(max_chars).collect()
+    } else {
+        joined
+    }
+}
+
+pub fn compress_citations_for_query(
+    query: &str,
+    citations: &[Citation],
+    max_snippet_chars: usize,
+) -> Vec<Citation> {
+    if max_snippet_chars == usize::MAX {
+        return citations.to_vec();
+    }
+    citations
+        .iter()
+        .cloned()
+        .map(|mut c| {
+            c.snippet = compress_snippet_for_query(query, &c.snippet, max_snippet_chars);
+            c
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -527,6 +794,157 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].doc_id, beta_doc);
         assert_eq!(results[0].doc_title, "Beta");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn zero_alloc_cosine_sim_bytes_matches_float_cosine_sim() {
+        let a = hash_embed("fast local context caching");
+        let b = hash_embed("fast local caching optimization");
+        let blob = encode_f32_blob(&b);
+        let expected = cosine_sim(&a, &b);
+        let actual = cosine_sim_bytes(&a, &blob);
+        assert!((expected - actual).abs() < 1e-5);
+    }
+
+    #[tokio::test]
+    async fn embed_query_for_db_skips_ollama_http_when_vault_is_local_hash_and_caches_queries() {
+        // Closed unreachable port proves HTTP is completely bypassed when vault only uses local-hash
+        let t0 = std::time::Instant::now();
+        let (v1, backend1) = embed_query_for_db(false, "fast context query", Some("http://127.0.0.1:9")).await;
+        let elapsed1 = t0.elapsed();
+        assert_eq!(backend1, "local-hash");
+        assert!(elapsed1.as_millis() < 50, "expected instant local-hash embed, took {:?}", elapsed1);
+
+        let (v2, backend2) = embed_query_for_db(false, "  FAST context query  ", Some("http://127.0.0.1:9")).await;
+        assert_eq!(backend2, "local-hash");
+        assert_eq!(v1, v2);
+    }
+
+    #[test]
+    fn hybrid_search_caps_chunks_per_document_and_reorders_lost_in_middle() {
+        let path = temp_db_path("diversity_order");
+        let _ = std::fs::remove_file(&path);
+        let conn = open_db(&path).unwrap();
+        let now = now_unix();
+        let q = "apollo budget architecture";
+        let qv = hash_embed(q);
+        let blob = encode_f32_blob(&qv);
+
+        conn.execute(
+            "INSERT INTO documents(source_kind, path_or_ref, title, sha256, updated_at, byte_len)
+             VALUES('note', '/tmp/big.md', 'Big Doc', 'd1', ?1, 500)",
+            params![now],
+        )
+        .unwrap();
+        let doc1 = conn.last_insert_rowid();
+        for i in 0..5 {
+            let txt = format!("apollo budget architecture section {i}");
+            conn.execute(
+                "INSERT INTO chunks(doc_id, chunk_index, heading, content, start_line, end_line, embedding, embedding_backend)
+                 VALUES(?1, ?2, 'S', ?3, 1, 2, ?4, 'local-hash')",
+                params![doc1, i, txt, blob],
+            ).unwrap();
+            let cid = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO chunks_fts(chunk_id, title, heading, content) VALUES(?1, 'Big Doc', 'S', ?2)",
+                params![cid, txt],
+            ).unwrap();
+        }
+
+        conn.execute(
+            "INSERT INTO documents(source_kind, path_or_ref, title, sha256, updated_at, byte_len)
+             VALUES('note', '/tmp/other.md', 'Other Doc', 'd2', ?1, 200)",
+            params![now - 10],
+        )
+        .unwrap();
+        let doc2 = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO chunks(doc_id, chunk_index, heading, content, start_line, end_line, embedding, embedding_backend)
+             VALUES(?1, 0, 'O', 'apollo architecture overview', 1, 2, ?2, 'local-hash')",
+            params![doc2, blob],
+        ).unwrap();
+        let c2 = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO chunks_fts(chunk_id, title, heading, content) VALUES(?1, 'Other Doc', 'O', 'apollo architecture overview')",
+            params![c2],
+        ).unwrap();
+
+        let hits = hybrid_search_scoped(&conn, q, &qv, "local-hash", 50, 3, None).unwrap();
+        assert_eq!(hits.len(), 3);
+        let doc1_count = hits.iter().filter(|c| c.doc_id == doc1).count();
+        assert!(doc1_count <= 2, "expected <= 2 chunks from Big Doc, got {doc1_count}");
+        assert!(hits.iter().any(|c| c.doc_id == doc2));
+
+        // Lost-in-the-middle edge ordering puts [0] first and [1] last
+        let ordered = reorder_lost_in_middle(vec![10, 9, 8, 7]);
+        assert_eq!(ordered[0], 10);
+        assert_eq!(ordered[ordered.len() - 1], 9);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn compress_snippet_for_query_keeps_query_dense_lines_within_budget() {
+        let noisy = (0..25)
+            .map(|i| {
+                if i == 17 {
+                    "Approved Apollo budget is $48,500 and cache TTL is 45s."
+                } else {
+                    "General filler line about unrelated formatting and meeting minutes."
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let compact = compress_snippet_for_query("What is the Apollo budget and cache TTL?", &noisy, 160);
+        assert!(compact.chars().count() <= 160);
+        assert!(compact.contains("$48,500"));
+        assert!(compact.contains("45s"));
+    }
+
+    #[test]
+    fn two_stage_candidate_search_scales_fast_over_2500_chunks() {
+        let path = temp_db_path("scale_2500");
+        let _ = std::fs::remove_file(&path);
+        let mut conn = open_db(&path).unwrap();
+        let now = now_unix();
+        let noise_vec = encode_f32_blob(&hash_embed("ordinary background filler document text"));
+        let target_q = "quantumphoton calibration protocol";
+        let target_vec = encode_f32_blob(&hash_embed(target_q));
+
+        let tx = conn.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO documents(source_kind, path_or_ref, title, sha256, updated_at, byte_len)
+             VALUES('note', '/tmp/big_corpus.md', 'Large Corpus', 'lc', ?1, 100000)",
+            params![now - 1000],
+        ).unwrap();
+        let doc_id = tx.last_insert_rowid();
+        for i in 0..2500 {
+            let (txt, blob) = if i == 1234 {
+                ("Exact quantumphoton calibration protocol: set bias to 42mV.", &target_vec)
+            } else {
+                ("Ordinary background note entry without special keywords.", &noise_vec)
+            };
+            tx.execute(
+                "INSERT INTO chunks(doc_id, chunk_index, heading, content, start_line, end_line, embedding, embedding_backend)
+                 VALUES(?1, ?2, 'Sec', ?3, 1, 2, ?4, 'local-hash')",
+                params![doc_id, i, txt, blob],
+            ).unwrap();
+            let cid = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO chunks_fts(chunk_id, title, heading, content) VALUES(?1, 'Large Corpus', 'Sec', ?2)",
+                params![cid, txt],
+            ).unwrap();
+        }
+        tx.commit().unwrap();
+
+        let qv = hash_embed(target_q);
+        let t0 = std::time::Instant::now();
+        let hits = hybrid_search(&conn, target_q, &qv, "local-hash", 50, 4).unwrap();
+        let elapsed = t0.elapsed();
+        assert!(!hits.is_empty());
+        assert!(hits[0].snippet.contains("42mV"));
+        assert!(elapsed.as_millis() < 40, "two-stage scan too slow: {:?}", elapsed);
         let _ = std::fs::remove_file(&path);
     }
 }
