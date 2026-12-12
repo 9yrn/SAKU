@@ -1,5 +1,7 @@
 # SAKU: Smart Adaptive Knowledge Unit
 
+![Tauri](https://img.shields.io/badge/Tauri-%2324C8DB.svg?style=for-the-badge&logo=tauri&logoColor=white)
+
 **Desktop AI companions that run locally, remember your context, and plug into your daily tools.**
 
 SAKU pairs five pixel-art companions with a local Markdown vault, hybrid search (`SQLite FTS5` + vector similarity), read-only personal connectors, and optional live web search inside a native Tauri v2 app with an `Option+Space` quick launcher.
@@ -23,18 +25,18 @@ Use your own API key (Google Gemini, OpenAI, Anthropic Claude) or run offline wi
 
 ![SAKU Architecture](docs/diagrams/architecture.svg)
 
-*(Editable Excalidraw source: [docs/diagrams/architecture.excalidraw](docs/diagrams/architecture.excalidraw)*
+_(Editable Excalidraw source: [docs/diagrams/architecture.excalidraw](docs/diagrams/architecture.excalidraw)_
 
 ### How it works under the hood
 
-| Layer | Modules | Responsibility |
-| :--- | :--- | :--- |
-| **Desktop UI** | `src/` (React 18 + TypeScript + Vite) | Tabbed and multi-pane chat, 5 customizable 40×40 SVG companions, Vault Explorer, Sources Manager, Settings, and the menu bar Quick SAKU window. |
-| **IPC & Orchestration** | `src-tauri/src/lib.rs` | Routes Tauri commands, runs local RAG and web lookups in parallel (`tokio::join!`), handles multi-companion handoffs, and manages global shortcuts (`Option+Space`). |
-| **Hybrid RAG Engine** | `src-tauri/src/search.rs` | Two-stage retrieval (FTS5 candidate pruning + zero-allocation cosine scan), 64-entry query embedding cache, per-doc diversity cap, lost-in-the-middle reordering, and snippet compression. |
-| **Vault & Security** | `src-tauri/src/vault.rs`, `vault_auth.rs`, `ingest.rs` | Markdown folder tree with filesystem watching (`notify`), PDF extraction (`lopdf`), PBKDF2 passcode lock, AI-excluded folders, and 30-day soft-delete `.trash/`. |
-| **Connectors & Web** | `src-tauri/src/connectors.rs`, `web.rs` | Read-only IMAPS (`tokio-rustls` + `EXAMINE`/`BODY.PEEK[]`), `.eml`/`.mbox`/`.emlx`, RSS/Atom, `.ics`, Bookmarks, SSRF-checked web fetcher, and automatic OTP/secret scrubbing on import. |
-| **LLM & Learning** | `src-tauri/src/llm.rs`, `learning.rs`, `db.rs` | Pooled HTTPS clients (`reqwest`), Anthropic ephemeral prompt caching, Ollama `keep_alive` context sizing, Gemini thinking-budget control, and local ACE playbook updates stored in `0600` SQLite WAL. |
+| Layer                   | Modules                                                | Responsibility                                                                                                                                                                                        |
+| :---------------------- | :----------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Desktop UI**          | `src/` (React 18 + TypeScript + Vite)                  | Tabbed and multi-pane chat, 5 customizable 40×40 SVG companions, Vault Explorer, Sources Manager, Settings, and the menu bar Quick SAKU window.                                                       |
+| **IPC & Orchestration** | `src-tauri/src/lib.rs`                                 | Routes Tauri commands, runs local RAG and web lookups in parallel (`tokio::join!`), handles multi-companion handoffs, and manages global shortcuts (`Option+Space`).                                  |
+| **Hybrid RAG Engine**   | `src-tauri/src/search.rs`                              | Two-stage retrieval (FTS5 candidate pruning + zero-allocation cosine scan), 64-entry query embedding cache, per-doc diversity cap, lost-in-the-middle reordering, and snippet compression.            |
+| **Vault & Security**    | `src-tauri/src/vault.rs`, `vault_auth.rs`, `ingest.rs` | Markdown folder tree with filesystem watching (`notify`), PDF extraction (`lopdf`), PBKDF2 passcode lock, AI-excluded folders, and 30-day soft-delete `.trash/`.                                      |
+| **Connectors & Web**    | `src-tauri/src/connectors.rs`, `web.rs`                | Read-only IMAPS (`tokio-rustls` + `EXAMINE`/`BODY.PEEK[]`), `.eml`/`.mbox`/`.emlx`, RSS/Atom, `.ics`, Bookmarks, SSRF-checked web fetcher, and automatic OTP/secret scrubbing on import.              |
+| **LLM & Learning**      | `src-tauri/src/llm.rs`, `learning.rs`, `db.rs`         | Pooled HTTPS clients (`reqwest`), Anthropic ephemeral prompt caching, Ollama `keep_alive` context sizing, Gemini thinking-budget control, and local ACE playbook updates stored in `0600` SQLite WAL. |
 
 ---
 
@@ -79,6 +81,7 @@ npm run tauri build
 ```
 
 Find your app and installer in:
+
 - **macOS:** `src-tauri/target/release/bundle/macos/SAKU.app` and `src-tauri/target/release/bundle/dmg/`
 - **Windows:** `src-tauri/target/release/bundle/msi/` and `nsis/`
 - **Linux:** `src-tauri/target/release/bundle/appimage/` and `deb/`
