@@ -11,11 +11,11 @@ import {
   Palette,
   RefreshCw,
   RotateCcw,
-  Sparkles,
   Sprout,
   Trash2,
   Type,
   Upload,
+  Users,
 } from "lucide-react";
 import {
   BUILTIN_THEMES,
@@ -233,7 +233,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               className={`seg-btn ${tab === "friends" ? "active" : ""}`}
               onClick={() => setTab("friends")}
             >
-              <Sparkles size={14} /> Friends & Avatars
+              <Users size={16} strokeWidth={1.5} /> Friends & Avatars
             </button>
             <button
               type="button"

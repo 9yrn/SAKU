@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { MotionConfig } from "motion/react";
-import { ArrowUpRight, FolderPlus, SendHorizontal, Sparkles, Users } from "lucide-react";
+import { ArrowUpRight, Compass, FolderPlus, SendHorizontal, Users } from "lucide-react";
 import { api } from "../bridge";
 import {
   FRIENDS_CATALOG,
@@ -167,9 +167,9 @@ export const QuickSakuWindow: React.FC = () => {
               reducedMotion={uiPrefs.reduced_motion}
               size={30}
             />
-            <strong style={{ fontSize: "0.92rem" }}>Quick SAKU</strong>
-            <span className="pill" style={{ fontSize: "0.7rem", padding: "0.12rem 0.45rem" }}>
-              {targetMode === "auto" ? "Auto Crew" : `${activeFriend.name} ${activeFriend.emoji}`}
+            <strong style={{ fontSize: "0.92rem", fontWeight: 550 }}>Quick SAKU</strong>
+            <span className="pill">
+              {targetMode === "auto" ? "Auto-routed" : activeFriend.name}
             </span>
           </div>
           <button
@@ -188,7 +188,7 @@ export const QuickSakuWindow: React.FC = () => {
             className={`friend-tab ${targetMode === "auto" ? "active" : ""}`}
             onClick={() => setTargetMode("auto")}
           >
-            <Sparkles size={13} /> Auto
+            <Compass size={14} strokeWidth={1.5} /> Auto
           </button>
           {FRIENDS_CATALOG.map((f) => (
             <button
@@ -197,7 +197,7 @@ export const QuickSakuWindow: React.FC = () => {
               className={`friend-tab ${targetMode === f.id ? "active" : ""}`}
               onClick={() => setTargetMode(f.id)}
             >
-              <span>{f.emoji}</span> {f.name}
+              {f.name}
             </button>
           ))}
         </div>
@@ -225,7 +225,7 @@ export const QuickSakuWindow: React.FC = () => {
         <div className="quick-window-body">
           {assignedId && targetMode === "auto" && (
             <div className="auto-assign-banner" style={{ marginBottom: "0.5rem" }}>
-              <Sparkles size={13} /> Assigned to <strong>{getFriendProfile(assignedId).name}</strong>
+              <Compass size={14} strokeWidth={1.5} /> Assigned to <strong>{getFriendProfile(assignedId).name}</strong>
             </div>
           )}
 

@@ -141,13 +141,18 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                 <div className="onboarding-eyebrow">Step 1 of 4 · How SAKU Works</div>
                 <div className="onboarding-welcome-hero">
                   <div className="onboarding-orbit-mark" aria-hidden="true">
-                    <svg width="36" height="36" viewBox="0 0 40 40">
-                      <rect x="2" y="2" width="36" height="36" rx="10" fill="#1D1536" />
-                      <ellipse cx="20" cy="22" rx="13" ry="5" transform="rotate(-16 20 22)" fill="none" stroke="#9B85F5" strokeWidth="1.8" />
-                      <circle cx="20" cy="20" r="7" fill="#FFFDF8" />
-                      <circle cx="17.5" cy="19.5" r="1.4" fill="#1D1536" />
-                      <circle cx="22.5" cy="19.5" r="1.4" fill="#1D1536" />
-                      <path d="M29 7 L30 9.5 L32.5 10.5 L30 11.5 L29 14 L28 11.5 L25.5 10.5 L28 9.5 Z" fill="#FCD34D" />
+                    <svg width="32" height="32" viewBox="0 0 24 24">
+                      <circle
+                        cx="12"
+                        cy="12"
+                        r="8.5"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2"
+                        strokeDasharray="44 10"
+                        strokeLinecap="round"
+                      />
+                      <circle cx="12" cy="12" r="2.6" fill="currentColor" />
                     </svg>
                   </div>
                   <h1 className="display-title" style={{ textAlign: "center" }}>

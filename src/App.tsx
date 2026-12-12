@@ -738,11 +738,11 @@ export const App: React.FC = () => {
   };
 
   const navItems: Array<{ id: AppView; label: string; icon: React.ReactNode }> = [
-    { id: "home", label: "Home", icon: <Home size={18} /> },
-    { id: "workspace", label: "Workspace", icon: <MessageSquare size={18} /> },
-    { id: "vault", label: "Vault", icon: <Lock size={18} /> },
-    { id: "sources", label: "Sources", icon: <FolderKanban size={18} /> },
-    { id: "settings", label: "Settings", icon: <Settings size={18} /> },
+    { id: "home", label: "Home", icon: <Home size={16} strokeWidth={1.5} /> },
+    { id: "workspace", label: "Workspace", icon: <MessageSquare size={16} strokeWidth={1.5} /> },
+    { id: "vault", label: "Vault", icon: <Lock size={16} strokeWidth={1.5} /> },
+    { id: "sources", label: "Sources", icon: <FolderKanban size={16} strokeWidth={1.5} /> },
+    { id: "settings", label: "Settings", icon: <Settings size={16} strokeWidth={1.5} /> },
   ];
 
   return (
@@ -756,11 +756,18 @@ export const App: React.FC = () => {
             <div className="rail-brand">
               {uiPrefs.rail_expanded && (
                 <div className="rail-logo">
-                  <svg width="20" height="20" viewBox="0 0 40 40" aria-hidden="true">
-                    <path
-                      d="M20 4 C22 15 25 18 36 20 C25 22 22 25 20 36 C18 25 15 22 4 20 C15 18 18 15 20 4 Z"
-                      fill="var(--accent)"
+                  <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
+                    <circle
+                      cx="12"
+                      cy="12"
+                      r="8.5"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      strokeDasharray="44 10"
+                      strokeLinecap="round"
                     />
+                    <circle cx="12" cy="12" r="2.6" fill="currentColor" />
                   </svg>
                   <span>SAKU</span>
                 </div>
@@ -774,7 +781,11 @@ export const App: React.FC = () => {
                   saveUiPrefs({ ...uiPrefs, rail_expanded: !uiPrefs.rail_expanded })
                 }
               >
-                {uiPrefs.rail_expanded ? <PanelLeftClose size={17} /> : <PanelLeftOpen size={17} />}
+                {uiPrefs.rail_expanded ? (
+                  <PanelLeftClose size={16} strokeWidth={1.5} />
+                ) : (
+                  <PanelLeftOpen size={16} strokeWidth={1.5} />
+                )}
               </button>
             </div>
 
@@ -791,7 +802,7 @@ export const App: React.FC = () => {
                     <motion.span
                       layoutId="rail-active-pill"
                       className="rail-active-pill"
-                      transition={{ type: "spring", duration: 0.32, bounce: 0.14 }}
+                      transition={{ type: "spring", duration: 0.22, bounce: 0 }}
                       aria-hidden="true"
                     />
                   )}
@@ -805,11 +816,11 @@ export const App: React.FC = () => {
           {uiPrefs.rail_expanded ? (
             <div className="rail-status-card">
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                <strong>Local Vault</strong>
-                <span style={{ color: "var(--accent)" }}>●</span>
+                <span style={{ fontWeight: 500 }}>Local Vault</span>
+                <span className="live-dot" aria-hidden="true" />
               </div>
-              <span style={{ opacity: 0.82 }}>
-                {stats.doc_count} docs · {panes.length} {panes.length === 1 ? "friend" : "friends"}
+              <span style={{ opacity: 0.72 }}>
+                {stats.doc_count} docs · {panes.length} {panes.length === 1 ? "companion" : "companions"}
               </span>
             </div>
           ) : (
@@ -829,19 +840,20 @@ export const App: React.FC = () => {
               className="search-trigger"
               onClick={() => setSearchOpen(true)}
             >
-              <span style={{ display: "inline-flex", gap: 6, alignItems: "center" }}>
-                <Search size={15} /> Search notes, apps & dropped files...
+              <span style={{ display: "inline-flex", gap: 8, alignItems: "center" }}>
+                <Search size={15} strokeWidth={1.5} /> Search vault and notes
               </span>
-              <span className="pill">⌘K</span>
+              <kbd className="keycap">⌘K</kbd>
             </button>
 
-            <div style={{ display: "flex", gap: "0.45rem", alignItems: "center" }}>
-              <span className="pill">
+            <div style={{ display: "flex", gap: 12, alignItems: "center" }}>
+              <span className="meta-stat">
                 {routing.enabled_providers.length > 0
                   ? `${routing.enabled_providers.length} AI ${routing.enabled_providers.length === 1 ? "provider" : "providers"}`
                   : "Setup AI"}
+                {" · "}
+                {stats.doc_count} docs
               </span>
-              <span className="pill">{stats.doc_count} docs</span>
             </div>
           </header>
 

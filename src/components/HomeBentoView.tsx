@@ -1,12 +1,12 @@
 import React, { useState } from "react";
 import {
+  Compass,
   FolderPlus,
   KeyRound,
   MessageSquarePlus,
   RefreshCw,
   SendHorizontal,
-  Sparkles,
-  Sprout,
+  SlidersHorizontal,
   StickyNote,
   Trash2,
 } from "lucide-react";
@@ -109,25 +109,29 @@ export const HomeBentoView: React.FC<HomeBentoViewProps> = ({
               onClick={() => onGoSettings("friends")}
             />
             <div>
-              <span className="pill" style={{ marginBottom: "0.45rem" }}>
-                <Sparkles size={12} /> Cosmic Local Vault · {friend.name} ({friend.role})
-              </span>
               <h1 className="display-title">
-                {greeting}, {userName || "Friend"}!
+                {userName ? `${userName}'s Desk` : "SAKU Desk"}
               </h1>
-              <p className="muted-copy" style={{ margin: "0.3rem 0 0" }}>
-                {stats.doc_count} local docs indexed across {stats.chunk_count} chunks — ready for the crew.
+              <p className="muted-copy" style={{ margin: "4px 0 0" }}>
+                {greeting} · {friend.name} ({friend.role}) ·{" "}
+                <span className="meta-stat">
+                  {stats.doc_count} docs · {stats.chunk_count} chunks
+                </span>
               </p>
             </div>
           </div>
 
-          <div style={{ display: "flex", gap: "0.55rem", flexWrap: "wrap" }}>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
             <button type="button" className="btn-primary" onClick={onNewChat}>
-              <MessageSquarePlus size={16} /> Open Workspace
+              <MessageSquarePlus size={16} strokeWidth={1.5} /> Open Workspace
             </button>
             <button type="button" className="btn-secondary" onClick={onResync} disabled={syncing}>
-              <RefreshCw size={15} className={syncing ? "icon-spin" : undefined} />{" "}
-              {syncing ? "Syncing..." : "Resync Vault"}
+              <RefreshCw
+                size={16}
+                strokeWidth={1.5}
+                className={syncing ? "icon-spin" : undefined}
+              />{" "}
+              {syncing ? "Syncing" : "Resync Vault"}
             </button>
           </div>
         </div>
@@ -143,15 +147,15 @@ export const HomeBentoView: React.FC<HomeBentoViewProps> = ({
             onQuickAutoAsk(trimmed);
           }}
         >
-          <Sparkles size={16} style={{ color: "var(--accent)", flexShrink: 0 }} />
+          <Compass size={16} strokeWidth={1.5} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
           <input
             className="home-auto-input"
-            placeholder="Ask anything — SAKU will auto-pick the right friend for the task..."
+            placeholder="Ask across your local vault"
             value={quickPrompt}
             onChange={(e) => setQuickPrompt(e.target.value)}
           />
-          <button type="submit" className="btn-primary" disabled={!quickPrompt.trim()} style={{ padding: "0.42rem 0.8rem" }}>
-            <SendHorizontal size={14} /> Ask Auto
+          <button type="submit" className="btn-primary" disabled={!quickPrompt.trim()} style={{ padding: "6px 12px" }}>
+            <SendHorizontal size={14} strokeWidth={1.5} /> Ask Auto
           </button>
         </form>
       </section>
@@ -159,7 +163,7 @@ export const HomeBentoView: React.FC<HomeBentoViewProps> = ({
       {/* Playful Friend Squad Showcase */}
       <section className="bento-card span-12">
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-          <h2 className="section-title">Saku & Friends Crew</h2>
+          <h2 className="section-title">Companions</h2>
           <button type="button" className="btn-ghost" onClick={() => onGoSettings("friends")}>
             Customize & Read Profiles →
           </button>
@@ -185,14 +189,14 @@ export const HomeBentoView: React.FC<HomeBentoViewProps> = ({
                     size={48}
                   />
                   <div style={{ textAlign: "left", minWidth: 0 }}>
-                    <div style={{ fontWeight: 700, fontSize: "0.9rem" }}>
-                      {f.name} {f.emoji}
+                    <div style={{ fontWeight: 500, fontSize: "0.9rem" }}>
+                      {f.name}
                     </div>
                     <div className="muted-copy" style={{ fontSize: "0.75rem" }}>
                       {f.role}
                     </div>
-                    <div style={{ marginTop: "0.25rem", display: "inline-flex", alignItems: "center", gap: 4, fontSize: "0.72rem", color: "var(--accent)", fontWeight: 600 }}>
-                      <Sprout size={12} /> Lv.{lvl} · {xp} XP
+                    <div className="meta-stat" style={{ marginTop: 4 }}>
+                      Lv.{lvl} · {xp} XP
                     </div>
                   </div>
                 </span>
@@ -205,20 +209,20 @@ export const HomeBentoView: React.FC<HomeBentoViewProps> = ({
       <section className="bento-card span-7">
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
           <h2 className="section-title">Quick Actions</h2>
-          <span className="muted-copy">Local-first & private</span>
+          <span className="meta-stat">Local-first</span>
         </div>
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: "0.65rem" }}>
-          <button type="button" className="btn-secondary" style={{ justifyContent: "flex-start", padding: "0.75rem" }} onClick={onNewChat}>
-            <MessageSquarePlus size={16} /> Open Tabbed Chat
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 8 }}>
+          <button type="button" className="btn-secondary" style={{ justifyContent: "flex-start", padding: 12 }} onClick={onNewChat}>
+            <MessageSquarePlus size={16} strokeWidth={1.5} /> Open Tabbed Chat
           </button>
-          <button type="button" className="btn-secondary" style={{ justifyContent: "flex-start", padding: "0.75rem" }} onClick={onGoSources}>
-            <FolderPlus size={16} /> Connect Apps & Folders
+          <button type="button" className="btn-secondary" style={{ justifyContent: "flex-start", padding: 12 }} onClick={onGoSources}>
+            <FolderPlus size={16} strokeWidth={1.5} /> Connect Apps & Folders
           </button>
-          <button type="button" className="btn-secondary" style={{ justifyContent: "flex-start", padding: "0.75rem" }} onClick={() => onGoSettings("friends")}>
-            <Sparkles size={16} /> Avatar Studio
+          <button type="button" className="btn-secondary" style={{ justifyContent: "flex-start", padding: 12 }} onClick={() => onGoSettings("friends")}>
+            <SlidersHorizontal size={16} strokeWidth={1.5} /> Avatar Studio
           </button>
-          <button type="button" className="btn-secondary" style={{ justifyContent: "flex-start", padding: "0.75rem" }} onClick={onQuickDropNote}>
-            <StickyNote size={16} /> Quick Capture Note
+          <button type="button" className="btn-secondary" style={{ justifyContent: "flex-start", padding: 12 }} onClick={onQuickDropNote}>
+            <StickyNote size={16} strokeWidth={1.5} /> Quick Capture Note
           </button>
         </div>
       </section>
@@ -265,11 +269,11 @@ export const HomeBentoView: React.FC<HomeBentoViewProps> = ({
       <section className="bento-card span-7">
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
           <h2 className="section-title">Recent Conversations</h2>
-          <span className="muted-copy">{conversations.length} total</span>
+          <span className="meta-stat">{conversations.length} total</span>
         </div>
         {conversations.length === 0 ? (
           <p className="muted-copy" style={{ margin: 0 }}>
-            No conversations yet. Ask anything above or open a friend tab to get started!
+            No conversations yet. Start a prompt above or pick a companion
           </p>
         ) : (
           <div style={{ display: "grid", gap: "0.45rem" }}>

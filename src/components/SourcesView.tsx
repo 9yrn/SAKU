@@ -8,7 +8,6 @@ import {
   MessageSquareText,
   RefreshCw,
   ShieldBan,
-  Sparkles,
   Trash2,
 } from "lucide-react";
 import type { DetectedAppSource, DocumentSummary, IndexStats } from "../types";
@@ -103,7 +102,7 @@ export const SourcesView: React.FC<SourcesViewProps> = ({
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "0.5rem" }}>
           <div>
             <h2 className="section-title" style={{ display: "flex", gap: 6, alignItems: "center" }}>
-              <Sparkles size={16} /> Connect Everyday Apps & Context Vault
+              <FolderPlus size={16} strokeWidth={1.5} /> Connect Everyday Apps & Context Vault
             </h2>
             <p className="muted-copy" style={{ margin: "0.2rem 0 0", fontSize: "0.8rem" }}>
               Files are organized into <code>00-inbox/</code>, <code>01-daily/</code>, <code>02-projects/</code>, <code>03-knowledge/</code>, <code>04-apps/</code>, and <code>05-agents/</code>

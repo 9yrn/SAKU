@@ -3,6 +3,7 @@ import { AnimatePresence, motion } from "motion/react";
 import {
   Check,
   Columns2,
+  Compass,
   Copy,
   History,
   Layers,
@@ -14,7 +15,6 @@ import {
   SendHorizontal,
   ShieldCheck,
   SlidersHorizontal,
-  Sparkles,
   Sprout,
   ThumbsDown,
   ThumbsUp,
@@ -234,7 +234,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
               className={`tab-pill auto-tab ${activeTabId === "auto" ? "active" : ""}`}
               onClick={() => onSelectTab("auto")}
             >
-              <Sparkles size={14} /> Auto
+              <Compass size={14} strokeWidth={1.5} /> Auto
               {autoPane.sending && <span className="live-dot" />}
             </button>
 
@@ -376,7 +376,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                 <div style={{ display: "flex", alignItems: "center", gap: "0.65rem", minWidth: 0, position: "relative" }}>
                   {isAuto ? (
                     <div className="auto-badge-avatar">
-                      <Sparkles size={18} />
+                      <Compass size={18} strokeWidth={1.5} />
                     </div>
                   ) : (
                     <CharacterAvatar
@@ -394,12 +394,12 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                   )}
 
                   <div style={{ minWidth: 0 }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: "0.4rem", flexWrap: "wrap" }}>
-                      <strong style={{ fontSize: "0.96rem" }}>
-                        {isAuto ? "Auto Crew" : `${friend.name} ${friend.emoji}`}
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      <strong style={{ fontSize: "0.96rem", fontWeight: 550 }}>
+                        {isAuto ? "Auto-Routed" : friend.name}
                       </strong>
                       <span className="muted-copy" style={{ fontSize: "0.75rem" }}>
-                        {isAuto ? "Picks the right friend for every task" : friend.role}
+                        {isAuto ? "Matches prompts to the right companion" : friend.role}
                       </span>
                     </div>
 
@@ -587,25 +587,23 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                   {onTogglePaneAutonomy && (
                     <button
                       type="button"
-                      className={pane.autonomousHandoffs !== false ? "btn-primary" : "pill"}
+                      className={`toggle-chip ${pane.autonomousHandoffs !== false ? "active" : ""}`}
                       title="Allow friends to hand off sub-tasks to other specialists & write vault drafts"
                       aria-label={`Autonomous team handoffs for ${isAuto ? "Auto" : friend.name}`}
-                      style={{ cursor: "pointer", padding: "0.22rem 0.55rem", fontSize: "0.72rem" }}
                       onClick={() => onTogglePaneAutonomy(pane.paneId)}
                     >
-                      <Users size={12} /> Auto Team
+                      <Users size={13} strokeWidth={1.5} /> Auto Team
                     </button>
                   )}
                   {onTogglePaneVerify && (
                     <button
                       type="button"
-                      className={pane.verifyPass ? "btn-primary" : "pill"}
+                      className={`toggle-chip ${pane.verifyPass ? "active" : ""}`}
                       title="Run 1-pass Critique & Revise self-check before final answer (great for small local LLMs)"
                       aria-label={`Verify pass for ${isAuto ? "Auto" : friend.name}`}
-                      style={{ cursor: "pointer", padding: "0.22rem 0.55rem", fontSize: "0.72rem" }}
                       onClick={() => onTogglePaneVerify(pane.paneId)}
                     >
-                      <ShieldCheck size={12} /> Verify
+                      <ShieldCheck size={13} strokeWidth={1.5} /> Verify
                     </button>
                   )}
                   {!isAuto && (
@@ -670,7 +668,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                       <div style={{ display: "grid", gap: "0.35rem", maxHeight: 150, overflowY: "auto", marginBottom: "0.55rem" }}>
                         {growth.memories.length === 0 ? (
                           <p className="muted-copy" style={{ margin: 0, fontSize: "0.76rem" }}>
-                            No learned habits yet — say "Remember that..." or teach one below!
+                            No learned habits yet — teach a preference below
                           </p>
                         ) : (
                           growth.memories.map((m) => (
@@ -711,10 +709,10 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                         </button>
                       </div>
                       <div className="playbook-section" style={{ marginTop: "0.65rem", paddingTop: "0.55rem", borderTop: "1px solid var(--border-subtle)" }}>
-                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "0.35rem" }}>
-                          <strong style={{ fontSize: "0.78rem" }}>ACE Playbook Rules</strong>
-                          <span className="pill" style={{ fontSize: "0.7rem", padding: "0.1rem 0.45rem" }}>
-                            {learningStates?.[friend.id]?.exemplar_count ?? 0} 👍 exemplars
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+                          <strong style={{ fontSize: "0.78rem", fontWeight: 550 }}>ACE Playbook Rules</strong>
+                          <span className="meta-stat">
+                            {learningStates?.[friend.id]?.exemplar_count ?? 0} exemplars
                           </span>
                         </div>
                         <div style={{ display: "grid", gap: "0.3rem", maxHeight: 120, overflowY: "auto", marginBottom: "0.45rem" }}>
@@ -850,7 +848,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
               >
                 {autoPreview && (
                   <div className="auto-preview-pill">
-                    <Sparkles size={12} /> Will route to <strong>{getFriendProfile(autoPreview.avatarId).name}</strong> · {autoPreview.reason}
+                    <Compass size={12} strokeWidth={1.5} /> Will route to <strong>{getFriendProfile(autoPreview.avatarId).name}</strong> · {autoPreview.reason}
                   </div>
                 )}
                 <div className="composer-pill">
@@ -983,8 +981,8 @@ const CollabThreadView: React.FC<{ turns: CollaborationTurn[]; defaultOpen?: boo
             const to = getFriendProfile(normalizeAvatarId(turn.to_avatar));
             return (
               <div key={idx} className="collab-turn-row">
-                <div style={{ fontSize: "0.74rem", fontWeight: 650, marginBottom: "0.2rem" }}>
-                  {from.emoji} {from.name} → {to.emoji} {to.name}
+                <div style={{ fontSize: "0.74rem", fontWeight: 550, marginBottom: "0.2rem" }}>
+                  {from.name} → {to.name}
                 </div>
                 <div style={{ fontSize: "0.78rem" }}>
                   <MarkdownMessage text={turn.response} citations={[]} />
@@ -1035,8 +1033,8 @@ const PaneStream: React.FC<PaneStreamProps> = ({
     <div className="chat-stream">
       {pane.messages.length === 0 && !pane.streamingText && (
         <div className="chat-empty">
-          <h2 className="section-title" style={{ fontSize: "1.22rem" }}>
-            {isAuto ? "✨ Just ask — we'll route it!" : `Hang out with ${friend.name} ${friend.emoji}`}
+          <h2 className="section-title" style={{ fontSize: "1.15rem" }}>
+            {isAuto ? "Auto-routed workspace" : friend.name}
           </h2>
           <p className="muted-copy" style={{ margin: 0, fontSize: "0.86rem" }}>
             {isAuto
@@ -1071,8 +1069,8 @@ const PaneStream: React.FC<PaneStreamProps> = ({
         return (
           <div key={m.id} className={`bubble-row ${m.role}`}>
             {m.role === "assistant" && m.agent_id && isAuto && (
-              <span className="pill" style={{ fontSize: "0.72rem", padding: "0.15rem 0.5rem" }}>
-                Auto-picked {msgFriend.name} {msgFriend.emoji}
+              <span className="pill">
+                Auto-picked {msgFriend.name}
               </span>
             )}
             {m.role === "assistant" && m.collab_turns && m.collab_turns.length > 0 && (
@@ -1222,7 +1220,7 @@ const PaneStream: React.FC<PaneStreamProps> = ({
                     <span>
                       {pane.assignedAgentId ? (
                         <>
-                          Assigned to <strong>{candidate.name} {candidate.emoji}</strong>
+                          Assigned to <strong>{candidate.name}</strong>
                           {pane.assignedReason ? ` — ${pane.assignedReason}` : ""}
                         </>
                       ) : (
