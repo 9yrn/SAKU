@@ -1058,7 +1058,7 @@ pub fn extract_vault_save_blocks(reply: &str) -> (String, Vec<(String, String, S
 
 pub fn detect_local_markdown_vaults() -> Vec<DetectedAppSource> {
     let mut found = Vec::new();
-    let Ok(home) = std::env::var("HOME") else {
+    let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) else {
         return found;
     };
     let home_path = PathBuf::from(&home);

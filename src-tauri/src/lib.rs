@@ -2097,11 +2097,21 @@ pub fn run() {
                 .text("quit", "Quit SAKU")
                 .build()
             {
+                #[cfg(target_os = "macos")]
                 let builder = TrayIconBuilder::with_id("saku-tray")
                     .menu(&tray_menu)
                     .tooltip("SAKU — Quick Access")
                     .icon(build_minimal_tray_template_icon())
-                    .icon_as_template(true)
+                    .icon_as_template(true);
+                #[cfg(not(target_os = "macos"))]
+                let builder = TrayIconBuilder::with_id("saku-tray")
+                    .menu(&tray_menu)
+                    .tooltip("SAKU — Quick Access")
+                    .icon(
+                        tauri::image::Image::from_bytes(include_bytes!("../icons/32x32.png"))
+                            .expect("embedded 32x32 tray icon must decode cleanly"),
+                    );
+                let builder = builder
                     .on_menu_event(|app, event| match event.id.as_ref() {
                         "quick" => {
                             let _ = do_toggle_quick_window(app);

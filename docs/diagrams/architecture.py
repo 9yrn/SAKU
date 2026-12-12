@@ -1,8 +1,12 @@
+import os
 import sys
 from pathlib import Path
 
 SKILL_SCRIPTS = Path(
-    "/Users/earanhunukumbura/.gemini/config/skills/excalidraw-as-code/scripts"
+    os.environ.get(
+        "EXCALIDRAW_SCRIPTS",
+        Path.home() / ".gemini/config/skills/excalidraw-as-code/scripts",
+    )
 )
 sys.path.insert(0, str(SKILL_SCRIPTS))
 from excalidraw import Scene  # noqa: E402

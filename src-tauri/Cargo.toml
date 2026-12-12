@@ -1,6 +1,6 @@
 [package]
 name = "saku"
-version = "0.1.0"
+version = "1.0.0"
 description = "SAKU — Smart Adaptive Knowledge Unit"
 edition = "2021"
 
@@ -28,3 +28,6 @@ tokio-rustls = "0.26"
 rustls = { version = "0.23", default-features = false, features = ["ring", "tls12"] }
 webpki-roots = "1"
 rustls-pki-types = "1"
+
+[profile.release]
+strip = "symbols"
