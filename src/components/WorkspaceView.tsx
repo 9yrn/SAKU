@@ -191,6 +191,32 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   const [consolidateNote, setConsolidateNote] = useState<string | null>(null);
   const [copiedMsgId, setCopiedMsgId] = useState<number | null>(null);
 
+  useEffect(() => {
+    if (!openFriendMenuPane && !openHistoryPane && !openGrowthPane) return;
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as Element | null;
+      if (target?.closest("[data-popover-root]")) return;
+      setOpenFriendMenuPane(null);
+      setTuneOpenPane(null);
+      setOpenHistoryPane(null);
+      setOpenGrowthPane(null);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setOpenFriendMenuPane(null);
+        setTuneOpenPane(null);
+        setOpenHistoryPane(null);
+        setOpenGrowthPane(null);
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [openFriendMenuPane, openHistoryPane, openGrowthPane]);
+
   const modelOptions = useMemo(() => {
     const list: Array<{ provider: ProviderId; model: string; label: string }> = [];
     for (const provider of routing.enabled_providers) {
@@ -379,7 +405,10 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
               aria-label={isAuto ? "Auto agent pane" : `${friend.name} agent pane`}
             >
               <header className="pane-header">
-                <div style={{ display: "flex", alignItems: "center", gap: "0.65rem", minWidth: 0, position: "relative" }}>
+                <div
+                  data-popover-root
+                  style={{ display: "flex", alignItems: "center", gap: "0.65rem", minWidth: 0, position: "relative" }}
+                >
                   {isAuto ? (
                     <div className="auto-badge-avatar">
                       <Compass size={18} strokeWidth={1.5} />
@@ -393,9 +422,11 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                       size={42}
                       interactive
                       ariaLabel={`${friend.name} avatar controls`}
-                      onClick={() =>
-                        setOpenFriendMenuPane((cur) => (cur === pane.paneId ? null : pane.paneId))
-                      }
+                      onClick={() => {
+                        setOpenHistoryPane(null);
+                        setOpenGrowthPane(null);
+                        setOpenFriendMenuPane((cur) => (cur === pane.paneId ? null : pane.paneId));
+                      }}
                     />
                   )}
 
@@ -450,6 +481,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                   <AnimatePresence>
                     {!isAuto && openFriendMenuPane === pane.paneId && (
                       <motion.div
+                        key={`friend-menu-${pane.paneId}`}
                         initial={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.96, y: -4 }}
                         animate={reducedMotion ? { opacity: 1 } : { opacity: 1, scale: 1, y: 0 }}
                         exit={
@@ -490,6 +522,8 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                                   pane.paneId,
                                   applyFriendToBehavior(pane.behavior, f.id),
                                 );
+                                setOpenFriendMenuPane(null);
+                                setTuneOpenPane(null);
                               }}
                             >
                               <CharacterAvatar
@@ -589,7 +623,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                   </AnimatePresence>
                 </div>
 
-                <div style={{ display: "flex", alignItems: "center", gap: "0.3rem", position: "relative" }}>
+                <div data-popover-root style={{ display: "flex", alignItems: "center", gap: "0.3rem", position: "relative" }}>
                   {onTogglePaneAutonomy && (
                     <button
                       type="button"

@@ -114,7 +114,12 @@ export const CharacterAvatar: React.FC<CharacterAvatarProps> = ({
           justifyContent: "center",
         }}
       >
-        <PixelSprite avatarId={avatarId} size={spriteSize} />
+        <PixelSprite
+          avatarId={avatarId}
+          size={spriteSize}
+          expression={cfg.expression}
+          eyewear={cfg.eyewear}
+        />
       </span>
     </span>
   );

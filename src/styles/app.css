@@ -307,7 +307,7 @@ select:disabled {
   justify-content: space-between;
   background: var(--bg-rail);
   color: var(--text-on-rail);
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border-subtle);
   border-radius: 16px;
   padding: 16px 12px;
   box-shadow: none;
@@ -357,7 +357,7 @@ select:disabled {
   padding: 0 12px;
   gap: 10px;
   border-radius: var(--radius-control);
-  color: rgba(237, 237, 237, 0.72);
+  color: color-mix(in srgb, var(--text-on-rail) 72%, transparent);
   font-size: 14px;
   font-weight: 450;
 }
@@ -370,7 +370,7 @@ select:disabled {
 }
 
 .rail-item:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.08);
+  background: color-mix(in srgb, var(--text-on-rail) 7%, transparent);
   color: var(--text-on-rail);
 }
 
@@ -384,14 +384,20 @@ select:disabled {
   position: absolute;
   inset: 0;
   border-radius: var(--radius-control);
-  background: rgba(255, 255, 255, 0.11);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  background: color-mix(in srgb, var(--text-on-rail) 10%, transparent);
+  box-shadow: inset 0 1px 0 var(--border-subtle);
   z-index: -1;
 }
 
+:root[data-appearance="light"] .rail-active-pill {
+  background: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+  box-shadow: 0 1px 2px rgba(24, 24, 27, 0.06);
+}
+
 .rail-status-card {
-  background: rgba(255, 255, 255, 0.05);
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: color-mix(in srgb, var(--text-on-rail) 5%, transparent);
+  border: 1px solid var(--border-subtle);
   border-radius: 10px;
   padding: 12px;
   font-size: 12px;
@@ -2357,6 +2363,38 @@ select:disabled {
 
 @media (max-width: 980px) {
   .vault-layout-with-rail {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+
+.onboarding-profile-section {
+  width: 100%;
+  max-width: 480px;
+  margin: 0 auto;
+  padding: 0.75rem 0.85rem;
+  border-radius: var(--radius-inner);
+  background: var(--bg-card-muted);
+  border: 1px solid var(--border-subtle);
+  display: grid;
+  gap: 0.55rem;
+}
+
+.onboarding-profile-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.5rem;
+}
+
+.onboarding-profile-grid label {
+  display: grid;
+  gap: 0.2rem;
+  font-size: 0.76rem;
+  color: var(--text-muted);
+}
+
+@media (max-width: 600px) {
+  .onboarding-profile-grid {
     grid-template-columns: minmax(0, 1fr);
   }
 }

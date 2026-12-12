@@ -4,7 +4,16 @@ import { BUILTIN_THEMES, applyThemeCssVars, contrastRatio } from "../themes/pres
 import { FRIENDS_CATALOG, normalizeAvatarId } from "../avatars/friends";
 import { CharacterAvatar } from "../components/CharacterAvatar";
 import { AvatarStudio } from "../components/AvatarStudio";
+import { OnboardingModal } from "../components/OnboardingModal";
 import { MarkdownMessage } from "../components/MarkdownMessage";
+import { DEFAULT_UI_PREFS } from "../types";
+
+function hexLuminance(hex: string): number {
+  const clean = hex.replace("#", "");
+  const [r, g, b] = [0, 2, 4].map((i) => parseInt(clean.slice(i, i + 2), 16) / 255);
+  const f = (c: number) => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+  return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+}
 
 describe("Apple HIG Themes & Mode-Reactive Contrast", () => {
   it("satisfies WCAG AA contrast on muted text and dynamic mode accents", () => {
@@ -25,6 +34,114 @@ describe("Apple HIG Themes & Mode-Reactive Contrast", () => {
         expect(contrastRatio(onAccent, accent)).toBeGreaterThanOrEqual(4.5);
       }
     }
+  });
+
+  it("adapts sidebar rail surface and text to light vs dark appearance with WCAG AA contrast", async () => {
+    for (const theme of BUILTIN_THEMES) {
+      expect(contrastRatio(theme.colors.textOnRail, theme.colors.bgRail)).toBeGreaterThanOrEqual(4.5);
+      if (theme.appearance === "light") {
+        expect(hexLuminance(theme.colors.bgRail)).toBeGreaterThan(0.7);
+      } else {
+        expect(hexLuminance(theme.colors.bgRail)).toBeLessThan(0.1);
+      }
+    }
+    // @ts-expect-error node:fs is available in Vitest runner without @types/node
+    const fs = await import("node:fs");
+    const css = fs.readFileSync("src/styles/app.css", "utf8") as string;
+    expect(css).not.toContain("color: rgba(237, 237, 237, 0.72)");
+  });
+
+  it("supports optional initial context fields during onboarding and skips cleanly", async () => {
+    const onSaveProfileContext = vi.fn().mockResolvedValue(undefined);
+    const onComplete = vi.fn().mockResolvedValue(undefined);
+    const routing = {
+      default_provider: "gemini" as const,
+      default_model: "gemini-2.5-flash",
+      ollama_url: "http://127.0.0.1:11434",
+      openai_base_url: "https://api.openai.com/v1",
+      fast_model: "gemini-2.5-flash",
+      reasoning_model: "gemini-2.5-flash",
+      heavy_model: "gemini-2.5-pro",
+      enabled_providers: [],
+      provider_models: {},
+      selected_models: {},
+    };
+
+    const { unmount } = render(
+      <OnboardingModal
+        uiPrefs={DEFAULT_UI_PREFS}
+        routing={routing}
+        onVerifyProvider={vi.fn()}
+        onSelectProviderModel={vi.fn().mockResolvedValue(undefined)}
+        onPickFolder={vi.fn().mockResolvedValue(undefined)}
+        onAddStarterNote={vi.fn().mockResolvedValue(undefined)}
+        onSaveProfileContext={onSaveProfileContext}
+        onComplete={onComplete}
+      />,
+    );
+
+    // Inline Skip details button advances cleanly without saving empty profile
+    fireEvent.change(screen.getByPlaceholderText(/e\.g\. Designer/i), {
+      target: { value: "Temporary" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Skip details/i }));
+    expect(screen.getByText(/Pick a companion/i)).toBeTruthy();
+    expect(onSaveProfileContext).not.toHaveBeenCalled();
+    unmount();
+
+    // Entering details saves initial context on Finish Setup
+    render(
+      <OnboardingModal
+        uiPrefs={DEFAULT_UI_PREFS}
+        routing={routing}
+        onVerifyProvider={vi.fn()}
+        onSelectProviderModel={vi.fn().mockResolvedValue(undefined)}
+        onPickFolder={vi.fn().mockResolvedValue(undefined)}
+        onAddStarterNote={vi.fn().mockResolvedValue(undefined)}
+        onSaveProfileContext={onSaveProfileContext}
+        onComplete={onComplete}
+      />,
+    );
+
+    fireEvent.change(screen.getByPlaceholderText(/Your first name/i), { target: { value: "Aria" } });
+    fireEvent.change(screen.getByPlaceholderText(/e\.g\. Designer/i), {
+      target: { value: "Product Designer" },
+    });
+    fireEvent.change(screen.getByPlaceholderText(/e\.g\. Tokyo/i), {
+      target: { value: "Colombo" },
+    });
+    fireEvent.change(screen.getByLabelText(/Age \(optional\)/i), { target: { value: "27" } });
+    fireEvent.change(screen.getByPlaceholderText(/e\.g\. AI, music/i), {
+      target: { value: "Synth pop, architecture" },
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /^Continue$/i }));
+    fireEvent.click(screen.getByRole("button", { name: /^Continue$/i }));
+    fireEvent.click(screen.getByRole("button", { name: /^Continue$/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Finish Setup/i }));
+
+    await vi.waitFor(() => {
+      expect(onSaveProfileContext).toHaveBeenCalledWith(
+        {
+          profession: "Product Designer",
+          location: "Colombo",
+          age: "27",
+          interests: "Synth pop, architecture",
+        },
+        "Aria",
+      );
+      expect(onComplete).toHaveBeenCalledWith(
+        expect.objectContaining({
+          user_name: "Aria",
+          user_profile: {
+            profession: "Product Designer",
+            location: "Colombo",
+            age: "27",
+            interests: "Synth pop, architecture",
+          },
+        }),
+      );
+    });
   });
 });
 
@@ -111,6 +228,60 @@ describe("Saku & Friends SVG Catalog & Avatar Studio", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /Shuffle look/i }));
     expect(onChangeCustomization).toHaveBeenCalledTimes(3);
+  });
+
+  it("applies distinct visual pixel overlays when changing Expression (Calm/Happy/Wink/Focused) and Eyewear (Signature/None/Round/Square)", () => {
+    const base = FRIENDS_CATALOG[0].defaultCustomization;
+
+    const { container, rerender } = render(
+      <CharacterAvatar
+        avatarId="saku"
+        customization={{ ...base, expression: "default", eyewear: "auto" }}
+        size={64}
+      />,
+    );
+
+    const svgCalm = container.querySelector("svg");
+    expect(svgCalm?.getAttribute("data-expression")).toBe("default");
+    expect(svgCalm?.getAttribute("data-eyewear")).toBe("auto");
+
+    // Happy + Square eyewear renders pixel face overlay
+    rerender(
+      <CharacterAvatar
+        avatarId="saku"
+        customization={{ ...base, expression: "happy", eyewear: "square" }}
+        size={64}
+      />,
+    );
+    const happyHtml = container.querySelector("svg")?.innerHTML ?? "";
+    expect(container.querySelector("svg")?.getAttribute("data-expression")).toBe("happy");
+    expect(container.querySelector("svg")?.getAttribute("data-eyewear")).toBe("square");
+    expect(container.querySelector('[data-pixel-overlay="face"]')).toBeTruthy();
+
+    // Wink + None eyewear differs visually from Happy + Square
+    rerender(
+      <CharacterAvatar
+        avatarId="saku"
+        customization={{ ...base, expression: "wink", eyewear: "none" }}
+        size={64}
+      />,
+    );
+    const winkNoneHtml = container.querySelector("svg")?.innerHTML ?? "";
+    expect(winkNoneHtml).not.toBe(happyHtml);
+    expect(container.querySelector('[data-pixel-eyewear="none"]')).toBeTruthy();
+
+    // Focused + Round differs visually from Wink + None
+    rerender(
+      <CharacterAvatar
+        avatarId="saku"
+        customization={{ ...base, expression: "focused", eyewear: "round" }}
+        size={64}
+      />,
+    );
+    const focusedRoundHtml = container.querySelector("svg")?.innerHTML ?? "";
+    expect(focusedRoundHtml).not.toBe(winkNoneHtml);
+    expect(container.querySelector('[data-pixel-expression="focused"]')).toBeTruthy();
+    expect(container.querySelector('[data-pixel-eyewear="round"]')).toBeTruthy();
   });
 });
 

@@ -1362,6 +1362,16 @@ export const App: React.FC = () => {
               setStats(res.stats);
               setDocuments(res.documents);
             }}
+            onSaveProfileContext={async (profile, name) => {
+              const lines = [`# About ${name}`, ""];
+              if (profile.profession) lines.push(`- **Profession:** ${profile.profession}`);
+              if (profile.location) lines.push(`- **Location:** ${profile.location}`);
+              if (profile.age) lines.push(`- **Age:** ${profile.age}`);
+              if (profile.interests) lines.push(`- **Interests:** ${profile.interests}`);
+              const res = await api.captureDailyNote("About Me", lines.join("\n"), "knowledge");
+              setStats(res.stats);
+              setDocuments(res.documents);
+            }}
             onComplete={async (nextPrefs) => {
               await saveUiPrefs(nextPrefs);
               setPanes((prev) =>

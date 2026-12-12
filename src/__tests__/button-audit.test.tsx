@@ -300,4 +300,35 @@ describe("App-Wide Button Audit & Dead-Button Verification", () => {
     fireEvent.click(screen.getByRole("button", { name: /Open Full SAKU/i }));
     expect(mockApi.openMainWindow).toHaveBeenCalled();
   });
+
+  it("closes Switch Friend menu on friend selection, Done click, outside click, and Escape", async () => {
+    render(<App />);
+    await waitFor(() => expect(screen.getByText(/Tester's Desk/i)).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: /^Workspace$/i }));
+
+    // Open Switch Friend menu
+    fireEvent.click(screen.getByRole("button", { name: /Saku avatar controls/i }));
+    expect(screen.getByText(/Switch Friend/i)).toBeTruthy();
+
+    // 1. Selecting a friend switches and closes the menu
+    fireEvent.click(screen.getByRole("button", { name: /Assign Mika/i }));
+    await waitFor(() => expect(screen.queryByText(/Switch Friend/i)).toBeNull());
+
+    // Re-open (now Mika) -> 2. Clicking outside closes it
+    fireEvent.click(screen.getByRole("button", { name: /Mika avatar controls/i }));
+    expect(screen.getByText(/Switch Friend/i)).toBeTruthy();
+    fireEvent.mouseDown(document.body);
+    await waitFor(() => expect(screen.queryByText(/Switch Friend/i)).toBeNull());
+
+    // Re-open -> 3. Pressing Escape closes it
+    fireEvent.click(screen.getByRole("button", { name: /Mika avatar controls/i }));
+    expect(screen.getByText(/Switch Friend/i)).toBeTruthy();
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByText(/Switch Friend/i)).toBeNull());
+
+    // Re-open -> 4. Clicking Done closes it
+    fireEvent.click(screen.getByRole("button", { name: /Mika avatar controls/i }));
+    fireEvent.click(screen.getByRole("button", { name: /^Done$/i }));
+    await waitFor(() => expect(screen.queryByText(/Switch Friend/i)).toBeNull());
+  });
 });

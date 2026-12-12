@@ -7,6 +7,7 @@ import type {
   ProviderId,
   RoutingConfig,
   UiPrefs,
+  UserProfileContext,
   VerifyProviderResult,
 } from "../types";
 import { AvatarStudio } from "./AvatarStudio";
@@ -22,6 +23,7 @@ interface OnboardingModalProps {
   onSelectProviderModel: (provider: ProviderId, model: string) => Promise<void>;
   onPickFolder: () => Promise<void>;
   onAddStarterNote: () => Promise<void>;
+  onSaveProfileContext?: (profile: UserProfileContext, userName: string) => Promise<void>;
   onComplete: (nextPrefs: UiPrefs) => Promise<void>;
 }
 
@@ -44,12 +46,17 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
   onSelectProviderModel,
   onPickFolder,
   onAddStarterNote,
+  onSaveProfileContext,
   onComplete,
 }) => {
   const [step, setStep] = useState(0);
   const [direction, setDirection] = useState<1 | -1>(1);
   const [activeProvider, setActiveProvider] = useState<ProviderId>("gemini");
   const [userName, setUserName] = useState(uiPrefs.user_name || "");
+  const [profession, setProfession] = useState(uiPrefs.user_profile?.profession || "");
+  const [location, setLocation] = useState(uiPrefs.user_profile?.location || "");
+  const [age, setAge] = useState(uiPrefs.user_profile?.age || "");
+  const [interests, setInterests] = useState(uiPrefs.user_profile?.interests || "");
   const [starterFriend, setStarterFriend] = useState<AvatarId>(uiPrefs.default_avatar || "saku");
   const [customizations, setCustomizations] = useState<Record<AvatarId, AvatarCustomization>>(
     uiPrefs.avatar_customizations,
@@ -93,10 +100,26 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
     }
   };
 
+  const buildCleanProfile = (): UserProfileContext => {
+    const out: UserProfileContext = {};
+    if (profession.trim()) out.profession = profession.trim();
+    if (location.trim()) out.location = location.trim();
+    if (age.trim()) out.age = age.trim();
+    if (interests.trim()) out.interests = interests.trim();
+    return out;
+  };
+
   const finish = async () => {
+    const cleanName = userName.trim() || "Friend";
+    const profile = buildCleanProfile();
+    const hasProfile = Object.keys(profile).length > 0;
+    if (hasProfile && onSaveProfileContext) {
+      await onSaveProfileContext(profile, cleanName);
+    }
     await onComplete({
       ...uiPrefs,
-      user_name: userName.trim() || "Friend",
+      user_name: cleanName,
+      user_profile: hasProfile ? profile : uiPrefs.user_profile,
       default_avatar: starterFriend,
       avatar_customizations: customizations,
       menu_bar_enabled: menuBarEnabled,
@@ -173,6 +196,64 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                     onChange={(e) => setUserName(e.target.value)}
                   />
                 </label>
+
+                <div className="onboarding-profile-section">
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "0.5rem" }}>
+                    <strong style={{ fontSize: "0.82rem" }}>Initial Context (Optional)</strong>
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      style={{ padding: "0.18rem 0.5rem", fontSize: "0.75rem" }}
+                      onClick={() => {
+                        setProfession("");
+                        setLocation("");
+                        setAge("");
+                        setInterests("");
+                        goStep(1);
+                      }}
+                    >
+                      Skip details
+                    </button>
+                  </div>
+                  <div className="onboarding-profile-grid">
+                    <label>
+                      <span>Profession</span>
+                      <input
+                        className="field-input"
+                        placeholder="e.g. Designer, Engineer"
+                        value={profession}
+                        onChange={(e) => setProfession(e.target.value)}
+                      />
+                    </label>
+                    <label>
+                      <span>Location</span>
+                      <input
+                        className="field-input"
+                        placeholder="e.g. Tokyo, London"
+                        value={location}
+                        onChange={(e) => setLocation(e.target.value)}
+                      />
+                    </label>
+                    <label>
+                      <span>Age (optional)</span>
+                      <input
+                        className="field-input"
+                        placeholder="Optional"
+                        value={age}
+                        onChange={(e) => setAge(e.target.value)}
+                      />
+                    </label>
+                    <label>
+                      <span>Interests</span>
+                      <input
+                        className="field-input"
+                        placeholder="e.g. AI, music, hiking"
+                        value={interests}
+                        onChange={(e) => setInterests(e.target.value)}
+                      />
+                    </label>
+                  </div>
+                </div>
 
                 <div className="onboarding-highlights">
                   <span>Local Vault stays on disk</span>

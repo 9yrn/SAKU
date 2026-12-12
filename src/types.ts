@@ -392,6 +392,13 @@ export interface ThemeTokens {
   };
 }
 
+export interface UserProfileContext {
+  profession?: string;
+  location?: string;
+  age?: string;
+  interests?: string;
+}
+
 export interface UiPrefs {
   active_theme: string;
   custom_themes: ThemeTokens[];
@@ -400,6 +407,7 @@ export interface UiPrefs {
   mode_reactive_accent: boolean;
   reduced_motion: boolean;
   user_name: string;
+  user_profile?: UserProfileContext;
   onboarding_completed: boolean;
   font_preset: FontPreset;
   default_avatar: AvatarId;

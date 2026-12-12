@@ -108,7 +108,7 @@ export const AvatarStudio: React.FC<AvatarStudioProps> = ({
       <div>
         <div className="studio-label">Eyewear & Flair</div>
         <div style={{ display: "flex", gap: "0.45rem", flexWrap: "wrap", alignItems: "center" }}>
-          <div className="segmented-row" style={{ flex: 1 }}>
+          <div className="segmented-row" style={{ flex: 1, whiteSpace: "nowrap" }}>
             {EYEWEAR_OPTIONS.map((opt) => (
               <button
                 key={opt.id}
