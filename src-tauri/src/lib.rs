@@ -1848,6 +1848,7 @@ async fn send_chat_message(
             &playbook_rules,
             &exemplars,
             budget.max_snippet_chars,
+            budget.max_memories,
         )
         .await;
         match draft {
@@ -1916,6 +1917,7 @@ async fn send_chat_message(
                     &playbook_rules,
                     &[],
                     budget.max_snippet_chars,
+                    budget.max_memories,
                 )
                 .await
             }
@@ -1940,6 +1942,7 @@ async fn send_chat_message(
             &playbook_rules,
             &exemplars,
             budget.max_snippet_chars,
+            budget.max_memories,
         )
         .await
     };

@@ -12,6 +12,7 @@ pub struct ContextBudget {
     pub max_exemplars: usize,
     pub max_playbook_rules: usize,
     pub max_snippet_chars: usize,
+    pub max_memories: usize,
     pub tier_label: &'static str,
 }
 
@@ -47,6 +48,7 @@ pub fn compute_context_budget(provider: &str, model: &str) -> ContextBudget {
             max_exemplars: 2,
             max_playbook_rules: 6,
             max_snippet_chars: 480,
+            max_memories: 3,
             tier_label: "compact-local",
         }
     } else {
@@ -56,6 +58,7 @@ pub fn compute_context_budget(provider: &str, model: &str) -> ContextBudget {
             max_exemplars: 3,
             max_playbook_rules: 10,
             max_snippet_chars: 1100,
+            max_memories: 6,
             tier_label: "full-cloud",
         }
     }
@@ -136,7 +139,7 @@ fn token_set(s: &str) -> HashSet<String> {
         .collect()
 }
 
-fn token_jaccard(a: &str, b: &str) -> f64 {
+pub fn token_jaccard(a: &str, b: &str) -> f64 {
     let sa = token_set(a);
     let sb = token_set(b);
     if sa.is_empty() || sb.is_empty() {
@@ -540,10 +543,12 @@ mod tests {
         assert_eq!(local_qwen.tier_label, "compact-local");
         assert_eq!(local_qwen.max_chunks, 4);
         assert_eq!(local_qwen.max_history_msgs, 6);
+        assert_eq!(local_qwen.max_memories, 3);
 
         let cloud_gemini = compute_context_budget("gemini", "gemini-3.8-flash");
         assert_eq!(cloud_gemini.tier_label, "full-cloud");
         assert_eq!(cloud_gemini.max_chunks, 8);
+        assert_eq!(cloud_gemini.max_memories, 6);
         assert!(cloud_gemini.max_snippet_chars > local_qwen.max_snippet_chars);
 
         let mini_cloud = compute_context_budget("openai", "gpt-4o-mini");

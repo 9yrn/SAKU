@@ -524,20 +524,37 @@ pub fn hybrid_search_scoped(
 
     combined.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
 
-    // Per-document diversity cap (<= 2 chunks per document before relaxing)
+    // Per-document diversity (<= 2 chunks/doc) and MMR deduplication (Jaccard <= 0.72) before relaxing
     let mut doc_counts: HashMap<i64, usize> = HashMap::new();
-    let mut picked = Vec::with_capacity(limit);
+    let mut picked: Vec<(f64, CandidateRow)> = Vec::with_capacity(limit);
     let mut overflow = Vec::new();
     for entry in combined {
-        let c = doc_counts.entry(entry.1.doc_id).or_insert(0);
-        if *c < 2 && picked.len() < limit {
-            *c += 1;
+        let c = doc_counts.get(&entry.1.doc_id).copied().unwrap_or(0);
+        let near_dup = picked
+            .iter()
+            .any(|p| crate::learning::token_jaccard(&p.1.content, &entry.1.content) > 0.72);
+        if c < 2 && !near_dup && picked.len() < limit {
+            doc_counts.insert(entry.1.doc_id, c + 1);
             picked.push(entry);
         } else {
             overflow.push(entry);
         }
     }
+    let mut dup_overflow = Vec::new();
     for entry in overflow {
+        if picked.len() >= limit {
+            break;
+        }
+        let near_dup = picked
+            .iter()
+            .any(|p| crate::learning::token_jaccard(&p.1.content, &entry.1.content) > 0.72);
+        if !near_dup {
+            picked.push(entry);
+        } else {
+            dup_overflow.push(entry);
+        }
+    }
+    for entry in dup_overflow {
         if picked.len() >= limit {
             break;
         }
@@ -584,15 +601,19 @@ pub fn reorder_lost_in_middle<T>(mut items: Vec<T>) -> Vec<T> {
     head
 }
 
-/// Compresses noisy retrieved chunks to the highest query-term-density lines under max_chars.
+/// Compresses noisy retrieved chunks using whole-word stopword-filtered IDF scoring under max_chars.
 pub fn compress_snippet_for_query(query: &str, snippet: &str, max_chars: usize) -> String {
     if snippet.chars().count() <= max_chars || max_chars == 0 {
         return snippet.to_string();
     }
-    let q_terms: Vec<String> = query
+    const STOPWORDS: &[&str] = &[
+        "the", "and", "for", "with", "this", "that", "from", "have", "what", "when", "where",
+        "your", "about", "into", "are", "was", "were", "will", "can", "how",
+    ];
+    let q_terms: HashSet<String> = query
         .split(|c: char| !c.is_alphanumeric())
-        .filter(|t| t.chars().count() >= 3)
         .map(|t| t.to_ascii_lowercase())
+        .filter(|t| t.len() >= 3 && !STOPWORDS.contains(&t.as_str()))
         .collect();
     if q_terms.is_empty() {
         return snippet.chars().take(max_chars).collect();
@@ -603,21 +624,47 @@ pub fn compress_snippet_for_query(query: &str, snippet: &str, max_chars: usize) 
         return snippet.chars().take(max_chars).collect();
     }
 
-    let mut scored: Vec<(usize, usize)> = lines
+    let line_words: Vec<HashSet<String>> = lines
         .iter()
-        .enumerate()
-        .map(|(idx, line)| {
-            let low = line.to_ascii_lowercase();
-            let hits = q_terms.iter().filter(|t| low.contains(t.as_str())).count();
-            (idx, hits)
+        .map(|line| {
+            line.split(|c: char| !c.is_alphanumeric())
+                .filter(|w| w.len() >= 3)
+                .map(|w| w.to_ascii_lowercase())
+                .collect()
         })
         .collect();
-    scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let total_lines = lines.len() as f64;
+    let idf_weights: HashMap<&str, f64> = q_terms
+        .iter()
+        .map(|term| {
+            let df = line_words.iter().filter(|ws| ws.contains(term.as_str())).count() as f64;
+            let idf = ((total_lines + 1.0) / (df + 1.0)).ln() + 1.0;
+            (term.as_str(), idf)
+        })
+        .collect();
+
+    let mut scored: Vec<(usize, f64)> = line_words
+        .iter()
+        .enumerate()
+        .map(|(idx, words)| {
+            let score: f64 = idf_weights
+                .iter()
+                .filter(|(t, _)| words.contains(**t))
+                .map(|(_, w)| *w)
+                .sum();
+            (idx, score)
+        })
+        .collect();
+    scored.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
 
     let mut chosen_idxs = Vec::new();
     let mut budget_used = 0usize;
-    for (idx, hits) in scored {
-        if hits == 0 && !chosen_idxs.is_empty() {
+    for (idx, score) in scored {
+        if score <= 0.0 && !chosen_idxs.is_empty() {
             continue;
         }
         let line_len = lines[idx].chars().count() + 1;
@@ -946,5 +993,56 @@ mod tests {
         assert!(hits[0].snippet.contains("42mV"));
         assert!(elapsed.as_millis() < 40, "two-stage scan too slow: {:?}", elapsed);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn deduplicate_mmr_drops_near_duplicate_chunks() {
+        let path = temp_db_path("mmr_dedup");
+        let _ = std::fs::remove_file(&path);
+        let conn = open_db(&path).unwrap();
+        let now = now_unix();
+        let dup_a = "Release checklist: verify Cargo build, run tests, check macOS signing key.";
+        let dup_b = "Release checklist: verify Cargo build, run tests, check macOS signing keys.";
+        let distinct = "Deploy web landing page to Cloudflare Pages with release notes and SHA256 hashes.";
+        let q = "release checklist macos web landing";
+        let qv = encode_f32_blob(&hash_embed(q));
+
+        for (idx, (title, txt)) in [("Doc A", dup_a), ("Doc B", dup_b), ("Doc C", distinct)].into_iter().enumerate() {
+            conn.execute(
+                "INSERT INTO documents(source_kind, path_or_ref, title, sha256, updated_at, byte_len)
+                 VALUES('note', ?1, ?2, ?3, ?4, 120)",
+                params![format!("/tmp/mmr_{idx}.md"), title, format!("h{idx}"), now - (idx as i64 * 10)],
+            ).unwrap();
+            let doc_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO chunks(doc_id, chunk_index, heading, content, start_line, end_line, embedding, embedding_backend)
+                 VALUES(?1, 0, 'Sec', ?2, 1, 2, ?3, 'local-hash')",
+                params![doc_id, txt, &qv],
+            ).unwrap();
+            let cid = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO chunks_fts(chunk_id, title, heading, content) VALUES(?1, ?2, 'Sec', ?3)",
+                params![cid, title, txt],
+            ).unwrap();
+        }
+
+        let hits = hybrid_search_scoped(&conn, q, &hash_embed(q), "local-hash", 50, 2, None).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert!(
+            hits.iter().any(|c| c.doc_title == "Doc C"),
+            "near-duplicate Doc B should be skipped so distinct Doc C fills slot 2"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn compress_snippet_uses_whole_word_and_idf_scoring() {
+        let doc = "Education category overview for the system\nSummary with category listings\nMy cat sleeps quietly on the desk\nNotes about project schedule";
+        let compact = compress_snippet_for_query("Where is the cat?", doc, 45);
+        assert!(
+            compact.contains("My cat sleeps"),
+            "expected whole-word 'cat' line over substring 'category', got: {compact}"
+        );
+        assert!(!compact.contains("category"));
     }
 }
