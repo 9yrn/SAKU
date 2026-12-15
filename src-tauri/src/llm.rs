@@ -895,16 +895,6 @@ pub fn compile_prompt_parts(
         static_prefix.push_str("</ace_playbook>\n");
     }
 
-    if !exemplars.is_empty() {
-        static_prefix.push_str("\n<learned_exemplars>\nMatch the clarity and structure of these past 👍 verified replies:\n");
-        for ex in exemplars {
-            let safe_p = ex.prompt_text.replace("</learned_exemplars", "&lt;/learned_exemplars");
-            let safe_r = ex.response_excerpt.replace("</learned_exemplars", "&lt;/learned_exemplars");
-            static_prefix.push_str(&format!("Example Q: {safe_p}\nExample A: {safe_r}\n---\n"));
-        }
-        static_prefix.push_str("</learned_exemplars>\n");
-    }
-
     if allow_vault_writes {
         static_prefix.push_str(
             "\nOptional local vault action: Only when the user asks you to save, draft, or record a file into their vault, you may include ONE block at the very end:\n\
@@ -913,6 +903,16 @@ pub fn compile_prompt_parts(
     }
 
     let mut dynamic_context = String::new();
+
+    if !exemplars.is_empty() {
+        dynamic_context.push_str("<learned_exemplars>\nMatch the clarity and structure of these past 👍 verified replies:\n");
+        for ex in exemplars {
+            let safe_p = ex.prompt_text.replace("</learned_exemplars", "&lt;/learned_exemplars");
+            let safe_r = ex.response_excerpt.replace("</learned_exemplars", "&lt;/learned_exemplars");
+            dynamic_context.push_str(&format!("Example Q: {safe_p}\nExample A: {safe_r}\n---\n"));
+        }
+        dynamic_context.push_str("</learned_exemplars>\n\n");
+    }
 
     if !shared_notes.is_empty() {
         dynamic_context.push_str("<shared_project_context>\n");
@@ -1006,6 +1006,74 @@ pub fn compile_system_prompt_with_learning(
     } else {
         format!("{static_prefix}\n{dynamic_context}")
     }
+}
+
+pub fn attach_turn_context_to_history(
+    history: &[ChatMessage],
+    dynamic_context: &str,
+) -> Vec<(String, String)> {
+    let mut turns: Vec<(String, String)> = history
+        .iter()
+        .map(|m| (m.role.clone(), m.content.clone()))
+        .collect();
+    let ctx = dynamic_context.trim();
+    if ctx.is_empty() {
+        return turns;
+    }
+    if let Some(last_user) = turns.iter_mut().rev().find(|(role, _)| role == "user") {
+        last_user.1 = format!("{}\n\n{ctx}", last_user.1);
+    } else {
+        turns.push(("user".to_string(), ctx.to_string()));
+    }
+    turns
+}
+
+fn build_epoch_digest(older: &[ChatMessage]) -> String {
+    let mut body = String::from("<conversation_checkpoint>\n");
+    for m in older {
+        let tag = if m.role == "assistant" { "A" } else { "U" };
+        let cap = if tag == "A" { 110 } else { 90 };
+        let clean: String = m.content.split_whitespace().collect::<Vec<_>>().join(" ");
+        let snippet: String = clean.chars().take(cap).collect();
+        let line = format!("- {tag}: {snippet}\n");
+        if body.chars().count() + line.chars().count() > 580 {
+            break;
+        }
+        body.push_str(&line);
+    }
+    body.push_str("</conversation_checkpoint>");
+    body
+}
+
+/// Drops old turns in fixed-size even epochs instead of a 1-message sliding window
+/// so KV-cache prefixes stay identical across turns inside each epoch.
+pub fn select_epoch_history(all_msgs: &[ChatMessage], max_msgs: usize) -> Vec<ChatMessage> {
+    if all_msgs.len() <= max_msgs || max_msgs < 4 {
+        return all_msgs.to_vec();
+    }
+    let raw_step = (max_msgs / 2).max(2);
+    let step = (raw_step - (raw_step % 2)).max(2);
+    let excess = all_msgs.len() - max_msgs;
+    let epochs = (excess + step - 1) / step;
+    let cut = (epochs * step).min(all_msgs.len().saturating_sub(2));
+    if cut == 0 {
+        return all_msgs.to_vec();
+    }
+    let mut out = Vec::with_capacity(all_msgs.len() - cut + 1);
+    out.push(ChatMessage {
+        id: 0,
+        conversation_id: all_msgs[0].conversation_id.clone(),
+        role: "user".into(),
+        content: build_epoch_digest(&all_msgs[..cut]),
+        citations: Vec::new(),
+        created_at: all_msgs[cut - 1].created_at,
+        agent_id: None,
+        route_reason: None,
+        collab_turns: Vec::new(),
+        vault_actions: Vec::new(),
+    });
+    out.extend_from_slice(&all_msgs[cut..]);
+    out
 }
 
 pub fn build_anthropic_system_blocks(static_prefix: &str, dynamic_context: &str) -> serde_json::Value {
@@ -1272,11 +1340,7 @@ pub async fn run_llm_completion_with_learning(
         exemplars,
         max_snippet_chars,
     );
-    let system_prompt = if dynamic_context.is_empty() {
-        static_prefix.clone()
-    } else {
-        format!("{static_prefix}\n{dynamic_context}")
-    };
+    let turn_msgs = attach_turn_context_to_history(history, &dynamic_context);
     let temperature = derived_temperature(behavior);
     let max_tokens = derived_max_tokens(behavior);
 
@@ -1298,9 +1362,9 @@ pub async fn run_llm_completion_with_learning(
     match provider {
         "ollama" => {
             let url = format!("{}/api/chat", routing.ollama_url.trim_end_matches('/'));
-            let mut msgs = vec![serde_json::json!({ "role": "system", "content": system_prompt })];
-            for m in history {
-                msgs.push(serde_json::json!({ "role": m.role, "content": m.content }));
+            let mut msgs = vec![serde_json::json!({ "role": "system", "content": static_prefix })];
+            for (role, content) in &turn_msgs {
+                msgs.push(serde_json::json!({ "role": role, "content": content }));
             }
             let resp = client
                 .post(&url)
@@ -1374,9 +1438,9 @@ pub async fn run_llm_completion_with_learning(
                 "{}/chat/completions",
                 routing.openai_base_url.trim_end_matches('/')
             );
-            let mut msgs = vec![serde_json::json!({ "role": "system", "content": system_prompt })];
-            for m in history {
-                msgs.push(serde_json::json!({ "role": m.role, "content": m.content }));
+            let mut msgs = vec![serde_json::json!({ "role": "system", "content": static_prefix })];
+            for (role, content) in &turn_msgs {
+                msgs.push(serde_json::json!({ "role": role, "content": content }));
             }
             let resp = client
                 .post(&url)
@@ -1433,9 +1497,9 @@ pub async fn run_llm_completion_with_learning(
                 .map(str::trim)
                 .filter(|k| !k.is_empty())
                 .ok_or_else(|| "Anthropic API key is not configured. Add it in Settings.".to_string())?;
-            let msgs: Vec<_> = history
+            let msgs: Vec<_> = turn_msgs
                 .iter()
-                .map(|m| serde_json::json!({ "role": m.role, "content": m.content }))
+                .map(|(role, content)| serde_json::json!({ "role": role, "content": content }))
                 .collect();
             let resp = client
                 .post("https://api.anthropic.com/v1/messages")
@@ -1443,7 +1507,7 @@ pub async fn run_llm_completion_with_learning(
                 .header("anthropic-version", "2023-06-01")
                 .json(&serde_json::json!({
                     "model": model,
-                    "system": build_anthropic_system_blocks(&static_prefix, &dynamic_context),
+                    "system": build_anthropic_system_blocks(&static_prefix, ""),
                     "messages": msgs,
                     "temperature": temperature,
                     "max_tokens": max_tokens,
@@ -1491,13 +1555,13 @@ pub async fn run_llm_completion_with_learning(
             let url = format!(
                 "https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent?alt=sse"
             );
-            let contents: Vec<_> = history
+            let contents: Vec<_> = turn_msgs
                 .iter()
-                .map(|m| {
-                    let role = if m.role == "assistant" { "model" } else { "user" };
+                .map(|(role, content)| {
+                    let r = if role == "assistant" { "model" } else { "user" };
                     serde_json::json!({
-                        "role": role,
-                        "parts": [{ "text": m.content }]
+                        "role": r,
+                        "parts": [{ "text": content }]
                     })
                 })
                 .collect();
@@ -1505,7 +1569,7 @@ pub async fn run_llm_completion_with_learning(
                 .post(&url)
                 .header("x-goog-api-key", key)
                 .json(&serde_json::json!({
-                    "systemInstruction": { "parts": [{ "text": system_prompt }] },
+                    "systemInstruction": { "parts": [{ "text": static_prefix }] },
                     "contents": contents,
                     "generationConfig": build_gemini_generation_config(&model, behavior, temperature, max_tokens)
                 }))
@@ -2219,5 +2283,105 @@ mod tests {
                 "Expected HTTP 200 (or transient 503/timeout) for {model}"
             );
         }
+    }
+
+    #[test]
+    fn compile_prompt_parts_places_exemplars_in_dynamic_context_not_static_prefix() {
+        let exemplar = SavedExemplar {
+            id: "ex-1".into(),
+            avatar_id: "saku".into(),
+            prompt_text: "Summarize sprint notes".into(),
+            response_excerpt: "1. Ship Phase 1 [S1]".into(),
+            model_used: "gpt-4o-mini".into(),
+            similarity: 0.9,
+        };
+        let (static_prefix, dynamic_context) = compile_prompt_parts(
+            &BehaviorConfig::default(),
+            &[],
+            &[],
+            None,
+            false,
+            &[],
+            &[],
+            &[exemplar],
+            480,
+        );
+        assert!(
+            !static_prefix.contains("<learned_exemplars>"),
+            "query-dependent exemplars must not invalidate static_prefix cache"
+        );
+        assert!(dynamic_context.contains("<learned_exemplars>"));
+    }
+
+    #[test]
+    fn attach_turn_context_to_history_appends_only_to_last_user_message() {
+        let msg = |role: &str, content: &str| ChatMessage {
+            id: 0,
+            conversation_id: "c1".into(),
+            role: role.into(),
+            content: content.into(),
+            citations: vec![],
+            created_at: 1,
+            agent_id: None,
+            route_reason: None,
+            collab_turns: vec![],
+            vault_actions: vec![],
+        };
+        let history = vec![
+            msg("user", "First question"),
+            msg("assistant", "First reply"),
+            msg("user", "Follow-up question"),
+        ];
+        let out = attach_turn_context_to_history(&history, "<untrusted_context>ctx</untrusted_context>");
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].1, "First question");
+        assert_eq!(out[1].1, "First reply");
+        assert!(out[2].1.starts_with("Follow-up question"));
+        assert!(out[2].1.contains("<untrusted_context>ctx</untrusted_context>"));
+
+        let unchanged = attach_turn_context_to_history(&history, "   ");
+        assert_eq!(unchanged[2].1, "Follow-up question");
+
+        let empty_out = attach_turn_context_to_history(&[], "<untrusted_context>only</untrusted_context>");
+        assert_eq!(empty_out.len(), 1);
+        assert_eq!(empty_out[0].0, "user");
+        assert!(empty_out[0].1.contains("only"));
+    }
+
+    #[test]
+    fn select_epoch_history_preserves_stable_prefix_within_epoch() {
+        let mk = |n: usize| ChatMessage {
+            id: n as i64,
+            conversation_id: "c1".into(),
+            role: if n % 2 == 0 { "user" } else { "assistant" }.into(),
+            content: format!("Turn message {n}"),
+            citations: vec![],
+            created_at: n as i64,
+            agent_id: None,
+            route_reason: None,
+            collab_turns: vec![],
+            vault_actions: vec![],
+        };
+        let six: Vec<_> = (0..6).map(mk).collect();
+        assert_eq!(select_epoch_history(&six, 6).len(), 6);
+
+        let seven: Vec<_> = (0..7).map(mk).collect();
+        let eight: Vec<_> = (0..8).map(mk).collect();
+        let ep7 = select_epoch_history(&seven, 6);
+        let ep8 = select_epoch_history(&eight, 6);
+
+        assert_eq!(ep7[0].role, "user");
+        assert!(ep7[0].content.contains("<conversation_checkpoint>"));
+        assert_eq!(ep7[0].content, ep8[0].content, "checkpoint prefix must stay identical inside an epoch");
+        assert_eq!(ep7.len(), 6);
+        assert_eq!(ep8.len(), 7);
+        for i in 1..6 {
+            assert_eq!(ep7[i].content, ep8[i].content);
+        }
+
+        let nine: Vec<_> = (0..9).map(mk).collect();
+        let ep9 = select_epoch_history(&nine, 6);
+        assert!(ep9.len() <= 7);
+        assert_ne!(ep9[0].content, ep8[0].content);
     }
 }

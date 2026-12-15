@@ -66,9 +66,20 @@ static DROP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub struct AppState {
     pub db_path: PathBuf,
+    pub db: Mutex<rusqlite::Connection>,
     pub vault_path: PathBuf,
     pub watcher: Mutex<Option<RecommendedWatcher>>,
     pub vault_auth: Mutex<VaultAuthSession>,
+}
+
+impl AppState {
+    pub fn with_db<T>(&self, f: impl FnOnce(&rusqlite::Connection) -> Result<T, String>) -> Result<T, String> {
+        let conn = self
+            .db
+            .lock()
+            .map_err(|_| "database lock poisoned".to_string())?;
+        f(&conn)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1584,9 +1595,8 @@ async fn send_chat_message(
         (norm, None)
     };
 
-    let (routing, effective_provider, active_model, api_key, growth) = {
-        let conn = open_db(&state.db_path)?;
-        let routing: RoutingConfig = get_json_or_default(&conn, "routing")?;
+    let (routing, effective_provider, active_model, api_key, growth) = state.with_db(|conn| {
+        let routing: RoutingConfig = get_json_or_default(conn, "routing")?;
         let eff_provider = provider_override
             .as_deref()
             .map(str::trim)
@@ -1594,18 +1604,18 @@ async fn send_chat_message(
             .unwrap_or(routing.default_provider.as_str())
             .to_string();
         let active_model = routing.resolve_active_model(&eff_provider, model_override.as_deref());
-        let key = get_setting(&conn, &format!("api_key:{eff_provider}"))?;
-        let growth = get_agent_growth(&conn, &routed_avatar)?;
+        let key = get_setting(conn, &format!("api_key:{eff_provider}"))?;
+        let growth = get_agent_growth(conn, &routed_avatar)?;
         append_message(
-            &conn,
+            conn,
             &conversation_id,
             "user",
             clean_prompt,
             &[],
             &effective_behavior.mode,
         )?;
-        (routing, eff_provider, active_model, key, growth)
-    };
+        Ok((routing, eff_provider, active_model, key, growth))
+    })?;
     let budget = compute_context_budget(&effective_provider, &active_model);
 
     if auto_route == Some(true) {
@@ -1653,8 +1663,7 @@ async fn send_chat_message(
     let has_ollama_chunks = if skip_retrieval {
         false
     } else {
-        let conn = open_db(&state.db_path)?;
-        search::db_has_ollama_embeddings(&conn)
+        state.with_db(|conn| Ok(search::db_has_ollama_embeddings(conn)))?
     };
 
     let (local_embed_res, web_citations) = if skip_retrieval {
@@ -1673,20 +1682,33 @@ async fn send_chat_message(
     };
     let (qvec, qbackend) = local_embed_res;
 
-    let (citations, history, playbook_rules, exemplars) = {
-        let conn = open_db(&state.db_path)?;
+    let handoff_plan = if skip_retrieval {
+        Vec::new()
+    } else {
+        plan_friend_delegations(
+            &routed_avatar,
+            clean_prompt,
+            autonomous_handoffs.unwrap_or(false),
+        )
+    };
+    let shield_vault = if skip_retrieval {
+        false
+    } else {
+        state.with_db(|conn| {
+            let mut session = state
+                .vault_auth
+                .lock()
+                .map_err(|_| "vault auth lock poisoned".to_string())?;
+            Ok(should_shield_ai_vault(conn, &mut session, now_unix()))
+        })?
+    };
+
+    let (citations, history, playbook_rules, exemplars, delegate_growths) = state.with_db(|conn| {
         let mut citations = if skip_retrieval {
             Vec::new()
         } else {
-            let shield_vault = {
-                let mut session = state
-                    .vault_auth
-                    .lock()
-                    .map_err(|_| "vault auth lock poisoned".to_string())?;
-                should_shield_ai_vault(&conn, &mut session, now_unix())
-            };
             let mut local_hits = search::hybrid_search_scoped(
-                &conn,
+                conn,
                 clean_prompt,
                 &qvec,
                 &qbackend,
@@ -1701,14 +1723,18 @@ async fn send_chat_message(
             local_hits
         };
         citations.extend(web_citations);
-        let all_msgs = get_messages(&conn, &conversation_id)?;
-        let start = all_msgs.len().saturating_sub(budget.max_history_msgs);
+        let all_msgs = get_messages(conn, &conversation_id)?;
+        let compact_history = llm::select_epoch_history(&all_msgs, budget.max_history_msgs);
         let playbook_rules =
-            get_top_playbook_rules(&conn, &routed_avatar, budget.max_playbook_rules)?;
+            get_top_playbook_rules(conn, &routed_avatar, budget.max_playbook_rules)?;
         let exemplars =
-            retrieve_similar_exemplars(&conn, &routed_avatar, clean_prompt, budget.max_exemplars)?;
-        (citations, all_msgs[start..].to_vec(), playbook_rules, exemplars)
-    };
+            retrieve_similar_exemplars(conn, &routed_avatar, clean_prompt, budget.max_exemplars)?;
+        let mut del_growths = Vec::with_capacity(handoff_plan.len());
+        for (delegate_id, _) in &handoff_plan {
+            del_growths.push(get_agent_growth(conn, delegate_id)?);
+        }
+        Ok((citations, compact_history, playbook_rules, exemplars, del_growths))
+    })?;
 
     // Keep full UI citation snippets, pass query-dense compressed snippets to the LLM for fast prefill.
     let prompt_citations =
@@ -1729,21 +1755,8 @@ async fn send_chat_message(
         .map(|s| s.shared_notes.as_slice())
         .unwrap_or(&[]);
 
-    let handoff_plan = if skip_retrieval {
-        Vec::new()
-    } else {
-        plan_friend_delegations(
-            &routed_avatar,
-            clean_prompt,
-            autonomous_handoffs.unwrap_or(false),
-        )
-    };
     let mut delegate_futs = Vec::with_capacity(handoff_plan.len());
-    for (delegate_id, subtask) in handoff_plan {
-        let delegate_growth = {
-            let conn = open_db(&state.db_path)?;
-            get_agent_growth(&conn, &delegate_id)?
-        };
+    for ((delegate_id, subtask), delegate_growth) in handoff_plan.into_iter().zip(delegate_growths) {
         let mut delegate_behavior = effective_behavior.clone();
         delegate_behavior.avatar_id = delegate_id.clone();
         delegate_behavior.mode = "brief".into();
@@ -1790,12 +1803,11 @@ async fn send_chat_message(
         });
     }
     let mut collab_turns: Vec<CollaborationTurn> = Vec::new();
-    for (delegate_id, subtask, delegate_res) in futures_util::future::join_all(delegate_futs).await {
+    let delegate_results = futures_util::future::join_all(delegate_futs).await;
+    for (delegate_id, subtask, delegate_res) in delegate_results {
         if let Ok(delegate_reply) = delegate_res {
-            if let Ok(conn) = open_db(&state.db_path) {
-                if let Ok(g) = record_agent_interaction(&conn, &delegate_id, &subtask) {
-                    let _ = sync_growth_markdown(&state.vault_path, &g);
-                }
+            if let Ok(g) = state.with_db(|conn| record_agent_interaction(conn, &delegate_id, &subtask)) {
+                let _ = sync_growth_markdown(&state.vault_path, &g);
             }
             let turn = CollaborationTurn {
                 from_avatar: routed_avatar.clone(),
@@ -1981,21 +1993,22 @@ async fn send_chat_message(
                 }
             }
 
-            let conn = open_db(&state.db_path)?;
-            let updated_growth = record_agent_interaction(&conn, &routed_avatar, clean_prompt)?;
-            let _ = sync_growth_markdown(&state.vault_path, &updated_growth);
-            let saved = append_message_full(
-                &conn,
-                &conversation_id,
-                "assistant",
-                &reply_text,
-                &citations,
-                &effective_behavior.mode,
-                Some(&routed_avatar),
-                route_reason.as_deref(),
-                &collab_turns,
-                &vault_actions,
-            )?;
+            let saved = state.with_db(|conn| {
+                let updated_growth = record_agent_interaction(conn, &routed_avatar, clean_prompt)?;
+                let _ = sync_growth_markdown(&state.vault_path, &updated_growth);
+                append_message_full(
+                    conn,
+                    &conversation_id,
+                    "assistant",
+                    &reply_text,
+                    &citations,
+                    &effective_behavior.mode,
+                    Some(&routed_avatar),
+                    route_reason.as_deref(),
+                    &collab_turns,
+                    &vault_actions,
+                )
+            })?;
             let _ = app.emit(
                 "saku://chat-stream",
                 StreamEventPayload {
@@ -2080,11 +2093,10 @@ pub fn run() {
                 .get("quick_shortcut_enabled")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
-            drop(conn);
-
             let watcher = spawn_folder_watcher(db_path.clone(), ollama_url);
             app.manage(AppState {
                 db_path,
+                db: Mutex::new(conn),
                 vault_path,
                 watcher: Mutex::new(watcher),
                 vault_auth: Mutex::new(VaultAuthSession::default()),

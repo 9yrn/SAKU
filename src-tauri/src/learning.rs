@@ -192,7 +192,6 @@ fn save_feedback_counts(conn: &Connection, avatar: &str, pos: usize, neg: usize)
 }
 
 pub fn get_learning_state(conn: &Connection, avatar_id: &str) -> Result<AgentLearningState, String> {
-    init_learning_tables(conn)?;
     let norm = normalize_avatar_id(avatar_id).to_string();
     let mut stmt = conn
         .prepare(
@@ -241,7 +240,6 @@ pub fn get_top_playbook_rules(
     avatar_id: &str,
     limit: usize,
 ) -> Result<Vec<PlaybookRule>, String> {
-    init_learning_tables(conn)?;
     let norm = normalize_avatar_id(avatar_id);
     let mut stmt = conn
         .prepare(
@@ -274,7 +272,6 @@ pub fn retrieve_similar_exemplars(
     prompt: &str,
     limit: usize,
 ) -> Result<Vec<SavedExemplar>, String> {
-    init_learning_tables(conn)?;
     if limit == 0 || prompt.trim().is_empty() {
         return Ok(Vec::new());
     }
