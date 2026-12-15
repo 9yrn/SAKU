@@ -551,11 +551,42 @@ fn save_stored_accounts(conn: &Connection, accounts: &[EmailAccountStored]) -> R
     set_setting(conn, EMAIL_ACCOUNTS_SETTING_KEY, &json)
 }
 
+fn imap_secret_key(account_id: &str) -> String {
+    format!("imap_password:{account_id}")
+}
+
+fn hydrate_account_password(conn: &Connection, acc: &mut EmailAccountStored) -> bool {
+    if !acc.password.trim().is_empty() {
+        let trimmed = acc.password.trim().to_string();
+        if crate::secrets::set_secret(conn, &imap_secret_key(&acc.id), &trimmed).is_ok() {
+            acc.password = trimmed;
+            return true;
+        }
+        return false;
+    }
+    acc.password = crate::secrets::get_secret(conn, &imap_secret_key(&acc.id))
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    false
+}
+
 pub fn list_stored_email_accounts(conn: &Connection) -> Result<Vec<EmailAccountSummary>, String> {
-    Ok(load_stored_accounts(conn)?
-        .iter()
-        .map(EmailAccountSummary::from)
-        .collect())
+    let mut accounts = load_stored_accounts(conn)?;
+    let mut scrubbed_any = false;
+    for acc in &mut accounts {
+        if hydrate_account_password(conn, acc) {
+            scrubbed_any = true;
+        }
+    }
+    let summaries = accounts.iter().map(EmailAccountSummary::from).collect();
+    if scrubbed_any {
+        for acc in &mut accounts {
+            acc.password.clear();
+        }
+        let _ = save_stored_accounts(conn, &accounts);
+    }
+    Ok(summaries)
 }
 
 pub fn save_email_account_to_db(
@@ -577,35 +608,55 @@ pub fn save_email_account_to_db(
         .unwrap_or_else(|| format!("imap-{}", now_unix()));
 
     let existing_idx = accounts.iter().position(|a| a.id == id);
-    let stored = EmailAccountStored {
+    let effective_password = if input.password.trim().is_empty() {
+        if let Some(idx) = existing_idx {
+            let mut copy = accounts[idx].clone();
+            let _ = hydrate_account_password(conn, &mut copy);
+            copy.password
+        } else {
+            String::new()
+        }
+    } else {
+        input.password.trim().to_string()
+    };
+    if effective_password.is_empty() {
+        return Err("App password is required for IMAP access.".into());
+    }
+
+    crate::secrets::set_secret(conn, &imap_secret_key(&id), &effective_password)?;
+
+    let summary = EmailAccountSummary {
         id: id.clone(),
         label: if input.label.trim().is_empty() {
             email.clone()
         } else {
             input.label.trim().to_string()
         },
-        email,
-        imap_host,
+        email: email.clone(),
+        imap_host: imap_host.clone(),
         imap_port: if input.imap_port == 0 { 993 } else { input.imap_port },
-        password: if input.password.trim().is_empty() {
-            existing_idx
-                .map(|idx| accounts[idx].password.clone())
-                .unwrap_or_default()
-        } else {
-            input.password.trim().to_string()
-        },
         folder: if input.folder.trim().is_empty() {
             "INBOX".into()
         } else {
             input.folder.trim().to_string()
         },
         max_messages: input.max_messages.clamp(1, 50),
+        configured: true,
+        password_hint: mask_secret(&effective_password),
         last_synced_at: existing_idx.and_then(|idx| accounts[idx].last_synced_at),
     };
-    if stored.password.is_empty() {
-        return Err("App password is required for IMAP access.".into());
-    }
-    let summary = EmailAccountSummary::from(&stored);
+
+    let stored = EmailAccountStored {
+        id,
+        label: summary.label.clone(),
+        email,
+        imap_host,
+        imap_port: summary.imap_port,
+        password: String::new(),
+        folder: summary.folder.clone(),
+        max_messages: summary.max_messages,
+        last_synced_at: summary.last_synced_at,
+    };
     if let Some(idx) = existing_idx {
         accounts[idx] = stored;
     } else {
@@ -619,10 +670,11 @@ pub fn delete_email_account_from_db(
     conn: &Connection,
     account_id: &str,
 ) -> Result<Vec<EmailAccountSummary>, String> {
+    let _ = crate::secrets::delete_secret(conn, &imap_secret_key(account_id));
     let mut accounts = load_stored_accounts(conn)?;
     accounts.retain(|a| a.id != account_id);
     save_stored_accounts(conn, &accounts)?;
-    Ok(accounts.iter().map(EmailAccountSummary::from).collect())
+    list_stored_email_accounts(conn)
 }
 
 pub async fn import_and_index_email_file(
@@ -692,11 +744,21 @@ pub async fn sync_imap_account_into_vault(
 ) -> Result<(usize, usize), String> {
     let (account, blocklist) = {
         let conn = open_db(db_path)?;
-        let list = load_stored_accounts(&conn)?;
-        let acc = list
-            .into_iter()
+        let mut list = load_stored_accounts(&conn)?;
+        let mut acc = list
+            .iter()
             .find(|a| a.id == account_id)
+            .cloned()
             .ok_or_else(|| "Email account not found.".to_string())?;
+        if hydrate_account_password(&conn, &mut acc) {
+            if let Some(row) = list.iter_mut().find(|a| a.id == account_id) {
+                row.password.clear();
+            }
+            let _ = save_stored_accounts(&conn, &list);
+        }
+        if acc.password.trim().is_empty() {
+            return Err("IMAP password missing from OS keychain. Re-save the email account in Sources.".into());
+        }
         let blk = get_blocklist(&conn)?;
         (acc, blk)
     };

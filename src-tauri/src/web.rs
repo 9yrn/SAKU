@@ -1,11 +1,24 @@
 use crate::db::{now_unix, Citation};
 use crate::vault::html_to_clean_markdown;
 use serde_json::Value;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::OnceLock;
 use std::time::Duration;
 
+const MAX_WEB_HTML_BYTES: usize = 2 * 1024 * 1024;
 static WEB_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn safe_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            attempt.error("Too many redirects")
+        } else if validate_public_web_url(attempt.url().as_str()).is_err() {
+            attempt.error("Redirect to private or invalid URL blocked")
+        } else {
+            attempt.follow()
+        }
+    })
+}
 
 fn shared_web_client() -> Option<&'static reqwest::Client> {
     if let Some(c) = WEB_HTTP_CLIENT.get() {
@@ -17,7 +30,7 @@ fn shared_web_client() -> Option<&'static reqwest::Client> {
         .pool_idle_timeout(Duration::from_secs(90))
         .pool_max_idle_per_host(6)
         .tcp_keepalive(Duration::from_secs(30))
-        .redirect(reqwest::redirect::Policy::limited(3))
+        .redirect(safe_redirect_policy())
         .build()
         .ok()?;
     let _ = WEB_HTTP_CLIENT.set(built);
@@ -72,6 +85,56 @@ pub fn validate_public_web_url(raw: &str) -> Result<reqwest::Url, String> {
         }
     }
     Ok(url)
+}
+
+pub fn ensure_all_ips_public(addrs: &[SocketAddr]) -> Result<(), String> {
+    if addrs.is_empty() {
+        return Err("Resolved host returned no IP addresses.".into());
+    }
+    for addr in addrs {
+        if is_disallowed_ip(addr.ip()) {
+            return Err("Resolved host points to a private or loopback IP address.".into());
+        }
+    }
+    Ok(())
+}
+
+pub async fn resolve_and_validate_public_url(
+    raw: &str,
+) -> Result<(reqwest::Url, Vec<SocketAddr>), String> {
+    let url = validate_public_web_url(raw)?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| "URL must contain a valid hostname.".to_string())?
+        .trim_matches(['[', ']'])
+        .to_string();
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| "URL has no known port.".to_string())?;
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+        .await
+        .map_err(|e| format!("DNS resolution failed for {host}: {e}"))?
+        .collect();
+    ensure_all_ips_public(&addrs)?;
+    Ok((url, addrs))
+}
+
+pub fn extract_readable_web_text(url: &str, html: &str) -> (String, String) {
+    if let Ok(mut reader) = dom_smoothie::Readability::new(html, Some(url), None) {
+        if let Ok(article) = reader.parse() {
+            let text = article
+                .text_content
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !text.is_empty() {
+                return (article.title.trim().to_string(), text);
+            }
+        }
+    }
+    html_to_clean_markdown(url, html)
 }
 
 fn extract_weather_location(prompt: &str) -> String {
@@ -522,11 +585,23 @@ async fn fetch_web_search_citations(client: &reqwest::Client, query: &str) -> Ve
     citations
 }
 
-async fn fetch_url_citation(client: &reqwest::Client, raw_url: &str) -> Vec<Citation> {
-    let Ok(url) = validate_public_web_url(raw_url) else {
+async fn fetch_url_citation(_client: &reqwest::Client, raw_url: &str) -> Vec<Citation> {
+    let Ok((url, addrs)) = resolve_and_validate_public_url(raw_url).await else {
         return Vec::new();
     };
-    let Ok(resp) = client
+    let Some(host) = url.host_str() else {
+        return Vec::new();
+    };
+    let Ok(pinned_client) = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(4))
+        .timeout(Duration::from_secs(8))
+        .redirect(safe_redirect_policy())
+        .resolve_to_addrs(host, &addrs)
+        .build()
+    else {
+        return Vec::new();
+    };
+    let Ok(mut resp) = pinned_client
         .get(url.clone())
         .header("User-Agent", "SAKU-Desktop/0.1")
         .send()
@@ -534,10 +609,20 @@ async fn fetch_url_citation(client: &reqwest::Client, raw_url: &str) -> Vec<Cita
     else {
         return Vec::new();
     };
-    let Ok(html) = resp.text().await else {
+    if resp.content_length().is_some_and(|len| len as usize > MAX_WEB_HTML_BYTES) {
         return Vec::new();
-    };
-    let (title, md) = html_to_clean_markdown(url.as_str(), &html);
+    }
+    let mut raw_bytes = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        if raw_bytes.len() + chunk.len() > MAX_WEB_HTML_BYTES {
+            let take = MAX_WEB_HTML_BYTES - raw_bytes.len();
+            raw_bytes.extend_from_slice(&chunk[..take]);
+            break;
+        }
+        raw_bytes.extend_from_slice(&chunk);
+    }
+    let html = String::from_utf8_lossy(&raw_bytes);
+    let (title, md) = extract_readable_web_text(url.as_str(), &html);
     let snippet: String = md.chars().take(700).collect();
     if snippet.trim().is_empty() {
         return Vec::new();
@@ -654,5 +739,40 @@ mod tests {
         assert_eq!(rows[0].1, "https://example.com/weather");
         assert!(rows[0].2.contains("Clear skies"));
         assert_eq!(rows[1].1, "https://rust-lang.org");
+    }
+
+    #[test]
+    fn ensure_all_ips_public_blocks_private_empty_and_mixed_rebinding_lists() {
+        use std::net::SocketAddr;
+        let pub_addr: SocketAddr = "93.184.216.34:443".parse().unwrap();
+        let loop_v4: SocketAddr = "127.0.0.1:80".parse().unwrap();
+        let cgnat: SocketAddr = "100.64.0.1:443".parse().unwrap();
+        let loop_v6: SocketAddr = "[::1]:443".parse().unwrap();
+        let ula_v6: SocketAddr = "[fc00::1]:443".parse().unwrap();
+
+        assert!(ensure_all_ips_public(&[pub_addr]).is_ok());
+        assert!(ensure_all_ips_public(&[]).is_err());
+        assert!(ensure_all_ips_public(&[loop_v4]).is_err());
+        assert!(ensure_all_ips_public(&[cgnat]).is_err());
+        assert!(ensure_all_ips_public(&[loop_v6]).is_err());
+        assert!(ensure_all_ips_public(&[ula_v6]).is_err());
+        assert!(ensure_all_ips_public(&[pub_addr, loop_v4]).is_err());
+    }
+
+    #[test]
+    fn extract_readable_web_text_strips_nav_and_keeps_article() {
+        let html = r#"<!doctype html><html><head><title>Ignored Header</title></head><body>
+          <nav><a href="/">HomeNavLink</a><a href="/pricing">PricingMenu</a></nav>
+          <script>window.__secret = "leak";</script>
+          <main><article>
+            <h1>SAKU Local Architecture</h1>
+            <p>Your notes stay strictly on device in SQLite WAL format with zero cloud telemetry.</p>
+            <p>Hybrid FTS5 and cosine ranking runs in milliseconds across thousands of local markdown chunks.</p>
+          </article></main>
+        </body></html>"#;
+        let (title, body) = extract_readable_web_text("https://example.com/guide", html);
+        assert!(!title.is_empty());
+        assert!(body.contains("SQLite WAL format"));
+        assert!(!body.contains("window.__secret"));
     }
 }

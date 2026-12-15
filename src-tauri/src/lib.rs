@@ -4,6 +4,7 @@ pub mod ingest;
 pub mod learning;
 pub mod llm;
 pub mod search;
+pub mod secrets;
 pub mod vault;
 pub mod vault_auth;
 pub mod web;
@@ -17,7 +18,7 @@ use db::{
     append_message, append_message_full, delete_agent_memory, delete_document_by_id,
     delete_document_by_path, get_agent_growth, get_all_agent_growth, get_api_key_statuses,
     get_bootstrap_state_with_vault, get_index_stats, get_json_or_default, get_messages,
-    get_setting, list_documents, list_watched_folders, normalize_avatar_id, now_unix, open_db,
+    list_documents, list_watched_folders, normalize_avatar_id, now_unix, open_db,
     record_agent_interaction, set_setting, teach_agent_memory, AgentGrowth, ApiKeyStatus,
     BehaviorConfig, BootstrapState, ChatMessage, Citation, CollaborationTurn, ContextScope,
     ConversationSummary, DocumentSummary, IndexStats, RoutingConfig, VaultActionRecord,
@@ -503,7 +504,7 @@ fn save_api_key(
         return Err(format!("Unknown provider: {provider}"));
     }
     let conn = open_db(&state.db_path)?;
-    set_setting(&conn, &format!("api_key:{clean_provider}"), api_key.trim())?;
+    crate::secrets::set_secret(&conn, &format!("api_key:{clean_provider}"), api_key.trim())?;
     get_api_key_statuses(&conn)
 }
 
@@ -528,7 +529,7 @@ async fn verify_provider(
         let stored_key = if clean_provider == "ollama" {
             None
         } else {
-            get_setting(&conn, &format!("api_key:{clean_provider}"))?
+            crate::secrets::get_secret(&conn, &format!("api_key:{clean_provider}"))?
         };
         (routing, stored_key)
     };
@@ -560,7 +561,7 @@ async fn verify_provider(
     let conn = open_db(&state.db_path)?;
     if clean_provider != "ollama" {
         if let Some(k) = supplied_key {
-            set_setting(&conn, &format!("api_key:{clean_provider}"), &k)?;
+            crate::secrets::set_secret(&conn, &format!("api_key:{clean_provider}"), &k)?;
         }
     }
 
@@ -616,7 +617,7 @@ fn disable_provider(
     routing.provider_models.remove(&clean_provider);
     routing.selected_models.remove(&clean_provider);
     if clear_key && clean_provider != "ollama" {
-        set_setting(&conn, &format!("api_key:{clean_provider}"), "")?;
+        crate::secrets::delete_secret(&conn, &format!("api_key:{clean_provider}"))?;
     }
     if routing.default_provider == clean_provider {
         if let Some(next_p) = routing.enabled_providers.first().cloned() {
@@ -1609,7 +1610,11 @@ async fn send_chat_message(
             .unwrap_or(routing.default_provider.as_str())
             .to_string();
         let active_model = routing.resolve_active_model(&eff_provider, model_override.as_deref());
-        let key = get_setting(conn, &format!("api_key:{eff_provider}"))?;
+        let key = if eff_provider == "ollama" {
+            None
+        } else {
+            crate::secrets::get_secret(conn, &format!("api_key:{eff_provider}"))?
+        };
         let growth = get_agent_growth(conn, &routed_avatar)?;
         append_message(
             conn,

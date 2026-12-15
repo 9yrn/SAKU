@@ -585,7 +585,7 @@ pub fn get_api_key_statuses(conn: &Connection) -> Result<Vec<ApiKeyStatus>, Stri
     let providers = ["openai", "anthropic", "gemini"];
     let mut out = Vec::with_capacity(providers.len());
     for p in providers {
-        let key = get_setting(conn, &format!("api_key:{p}"))?;
+        let key = crate::secrets::get_secret(conn, &format!("api_key:{p}"))?;
         let (configured, hint) = match key {
             Some(v) if !v.trim().is_empty() => (true, mask_secret(&v)),
             _ => (false, String::new()),
