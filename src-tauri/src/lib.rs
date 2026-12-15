@@ -32,8 +32,9 @@ use llm::{
 };
 use learning::{
     compute_context_budget, consolidate_playbook, delete_playbook_rule as remove_playbook_rule,
-    get_learning_state as fetch_agent_learning_state, get_top_playbook_rules, record_feedback,
-    retrieve_similar_exemplars, sync_playbook_markdown, AgentLearningState, ConsolidationReport,
+    get_learning_state as fetch_agent_learning_state, get_top_playbook_rules,
+    load_last_applied_rules, record_feedback_with_rules, retrieve_similar_exemplars,
+    save_last_applied_rules, sync_playbook_markdown, AgentLearningState, ConsolidationReport,
 };
 use notify::RecommendedWatcher;
 use rusqlite::params;
@@ -1467,17 +1468,21 @@ fn submit_message_feedback(
     rating: i32,
     correction_note: Option<String>,
     model_used: String,
+    applied_rule_ids: Option<Vec<String>>,
 ) -> Result<AgentLearningState, String> {
-    let conn = open_db(&state.db_path)?;
-    let updated = record_feedback(
-        &conn,
-        &avatar_id,
-        &prompt_text,
-        &response_text,
-        rating,
-        correction_note.as_deref(),
-        &model_used,
-    )?;
+    let updated = state.with_db(|conn| {
+        let rules = applied_rule_ids.unwrap_or_else(|| load_last_applied_rules(conn, &avatar_id));
+        record_feedback_with_rules(
+            conn,
+            &avatar_id,
+            &prompt_text,
+            &response_text,
+            rating,
+            correction_note.as_deref(),
+            &model_used,
+            &rules,
+        )
+    })?;
     let _ = sync_playbook_markdown(&state.vault_path, &updated);
     let _ = rebuild_vault_index(&state.vault_path);
     Ok(updated)
@@ -1997,6 +2002,8 @@ async fn send_chat_message(
             }
 
             let saved = state.with_db(|conn| {
+                let applied_ids: Vec<String> = playbook_rules.iter().map(|r| r.id.clone()).collect();
+                let _ = save_last_applied_rules(conn, &routed_avatar, &applied_ids);
                 let updated_growth = record_agent_interaction(conn, &routed_avatar, clean_prompt)?;
                 let _ = sync_growth_markdown(&state.vault_path, &updated_growth);
                 append_message_full(

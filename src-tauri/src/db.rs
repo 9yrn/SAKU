@@ -910,28 +910,31 @@ pub fn get_all_agent_growth(conn: &Connection) -> Result<Vec<AgentGrowth>, Strin
 
 fn extract_memory_signal(prompt: &str) -> Option<(String, String)> {
     let trimmed = prompt.trim();
-    if trimmed.len() < 8 {
+    if trimmed.len() < 8 || trimmed.ends_with('?') {
         return None;
     }
     let low = trimmed.to_ascii_lowercase();
-    let kind = if low.contains("i prefer")
-        || low.contains("always ")
-        || low.contains("never ")
-        || low.contains("format as")
-        || low.contains("keep it")
-    {
-        "preference"
-    } else if low.contains("remember that")
-        || low.contains("remember:")
-        || low.contains("my project")
-        || low.contains("we are building")
-        || low.contains("note that")
-    {
-        "fact"
+    let body = if let Some(rest) = low.strip_prefix("remember that ") {
+        &trimmed["remember that ".len()..("remember that ".len() + rest.len())]
+    } else if let Some(rest) = low.strip_prefix("remember:") {
+        &trimmed["remember:".len()..("remember:".len() + rest.len())]
+    } else if let Some(rest) = low.strip_prefix("/remember ") {
+        &trimmed["/remember ".len()..("/remember ".len() + rest.len())]
+    } else if let Some(rest) = low.strip_prefix("note that i ") {
+        &trimmed[..("note that i ".len() + rest.len())]
     } else {
         return None;
     };
-    let clean: String = trimmed.chars().take(180).collect();
+    let clean: String = body.trim().chars().take(180).collect();
+    if clean.len() < 4 {
+        return None;
+    }
+    let body_low = clean.to_ascii_lowercase();
+    let kind = if body_low.contains("prefer") || body_low.contains("format") || body_low.contains("always") {
+        "preference"
+    } else {
+        "fact"
+    };
     Some((clean, kind.to_string()))
 }
 
@@ -1162,5 +1165,22 @@ mod tests {
             Some("gemini-4-hydrogen")
         );
         assert_eq!(routing.default_model, "gemini-4-hydrogen");
+    }
+
+    #[test]
+    fn extract_memory_signal_ignores_casual_questions_and_keeps_explicit_remember() {
+        assert_eq!(
+            extract_memory_signal("Why does my project always fail to build?"),
+            None
+        );
+        assert_eq!(extract_memory_signal("Do you never sleep?"), None);
+        assert_eq!(
+            extract_memory_signal("We are building a dashboard for the hackathon"),
+            None
+        );
+        let explicit = extract_memory_signal("Remember that I prefer concise bullet points");
+        assert!(explicit.is_some());
+        let slash = extract_memory_signal("/remember Use TypeScript strict mode");
+        assert!(slash.is_some());
     }
 }

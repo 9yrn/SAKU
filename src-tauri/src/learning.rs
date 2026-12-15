@@ -315,37 +315,50 @@ pub fn retrieve_similar_exemplars(
     Ok(scored)
 }
 
-fn distill_rule_from_correction(prompt_text: &str, correction_note: Option<&str>) -> (String, String) {
+fn distill_rule_from_correction(correction_note: Option<&str>) -> Option<(String, String)> {
     let raw_note = correction_note.unwrap_or("").trim();
-    if !raw_note.is_empty() {
-        let cleaned: String = raw_note.split_whitespace().collect::<Vec<_>>().join(" ");
-        let truncated: String = cleaned.chars().take(180).collect();
-        let cat = if truncated.to_ascii_lowercase().contains("short")
-            || truncated.to_ascii_lowercase().contains("concise")
-            || truncated.to_ascii_lowercase().contains("format")
-            || truncated.to_ascii_lowercase().contains("bullet")
-        {
-            "format"
-        } else if truncated.to_ascii_lowercase().contains("cite")
-            || truncated.to_ascii_lowercase().contains("source")
-            || truncated.to_ascii_lowercase().contains("verify")
-        {
-            "accuracy"
-        } else {
-            "preference"
-        };
-        return (truncated, cat.into());
+    if raw_note.is_empty() {
+        return None;
     }
+    let cleaned: String = raw_note.split_whitespace().collect::<Vec<_>>().join(" ");
+    let truncated: String = cleaned.chars().take(180).collect();
+    let low = truncated.to_ascii_lowercase();
+    let cat = if low.contains("short")
+        || low.contains("concise")
+        || low.contains("format")
+        || low.contains("bullet")
+    {
+        "format"
+    } else if low.contains("cite") || low.contains("source") || low.contains("verify") {
+        "accuracy"
+    } else {
+        "preference"
+    };
+    Some((truncated, cat.into()))
+}
 
-    let topic: String = prompt_text
-        .split_whitespace()
-        .take(7)
-        .collect::<Vec<_>>()
-        .join(" ");
-    (
-        format!("Be more accurate, concrete, and concise on tasks like: \"{topic}\""),
-        "accuracy".into(),
-    )
+pub fn save_last_applied_rules(
+    conn: &Connection,
+    avatar_id: &str,
+    rule_ids: &[String],
+) -> Result<(), String> {
+    let norm = normalize_avatar_id(avatar_id);
+    set_setting(conn, &format!("last_applied_rules:{norm}"), &rule_ids.join(","))
+}
+
+pub fn load_last_applied_rules(conn: &Connection, avatar_id: &str) -> Vec<String> {
+    let norm = normalize_avatar_id(avatar_id);
+    crate::db::get_setting(conn, &format!("last_applied_rules:{norm}"))
+        .ok()
+        .flatten()
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 pub fn record_feedback(
@@ -356,6 +369,28 @@ pub fn record_feedback(
     rating: i32,
     correction_note: Option<&str>,
     model_used: &str,
+) -> Result<AgentLearningState, String> {
+    record_feedback_with_rules(
+        conn,
+        avatar_id,
+        prompt_text,
+        response_text,
+        rating,
+        correction_note,
+        model_used,
+        &[],
+    )
+}
+
+pub fn record_feedback_with_rules(
+    conn: &Connection,
+    avatar_id: &str,
+    prompt_text: &str,
+    response_text: &str,
+    rating: i32,
+    correction_note: Option<&str>,
+    model_used: &str,
+    applied_rule_ids: &[String],
 ) -> Result<AgentLearningState, String> {
     init_learning_tables(conn)?;
     let norm = normalize_avatar_id(avatar_id).to_string();
@@ -386,42 +421,83 @@ pub fn record_feedback(
             )
             .map_err(|e| format!("trim exemplars: {e}"))?;
         }
-        // Reinforce top active rules when an answer succeeds
-        conn.execute(
-            "UPDATE llm_playbook_rules SET helpful_count = helpful_count + 1, score = score + 1
-             WHERE id IN (
-                SELECT id FROM llm_playbook_rules WHERE avatar_id = ?1 AND score >= 0
-                ORDER BY score DESC, updated_at DESC LIMIT 3
-             )",
-            params![norm],
-        )
-        .map_err(|e| format!("reinforce rules: {e}"))?;
+        if !applied_rule_ids.is_empty() {
+            for rid in applied_rule_ids {
+                conn.execute(
+                    "UPDATE llm_playbook_rules SET helpful_count = helpful_count + 1, score = score + 1
+                     WHERE avatar_id = ?1 AND id = ?2",
+                    params![norm, rid],
+                )
+                .map_err(|e| format!("reinforce applied rule: {e}"))?;
+            }
+        } else {
+            conn.execute(
+                "UPDATE llm_playbook_rules SET helpful_count = helpful_count + 1, score = score + 1
+                 WHERE id IN (
+                    SELECT id FROM llm_playbook_rules WHERE avatar_id = ?1 AND score >= 0
+                    ORDER BY score DESC, updated_at DESC LIMIT 3
+                 )",
+                params![norm],
+            )
+            .map_err(|e| format!("reinforce rules: {e}"))?;
+        }
     } else {
         neg += 1;
-        let (rule_text, category) = distill_rule_from_correction(prompt_text, correction_note);
-        let current = get_learning_state(conn, &norm)?;
-        if let Some(dup) = current
-            .rules
-            .iter()
-            .find(|r| token_jaccard(&r.rule_text, &rule_text) >= 0.72)
-        {
+        let mut reinforced_dup_id: Option<String> = None;
+        if let Some((rule_text, category)) = distill_rule_from_correction(correction_note) {
+            let current = get_learning_state(conn, &norm)?;
+            if let Some(dup) = current
+                .rules
+                .iter()
+                .find(|r| token_jaccard(&r.rule_text, &rule_text) >= 0.72)
+            {
+                conn.execute(
+                    "UPDATE llm_playbook_rules SET score = score + 1, updated_at = ?1 WHERE id = ?2",
+                    params![now, dup.id],
+                )
+                .map_err(|e| format!("bump dup rule: {e}"))?;
+                reinforced_dup_id = Some(dup.id.clone());
+            } else {
+                let id = next_id("rule", now, current.rules.len() + 1);
+                conn.execute(
+                    "INSERT INTO llm_playbook_rules(id, avatar_id, rule_text, category, score, helpful_count, harmful_count, updated_at)
+                     VALUES(?1, ?2, ?3, ?4, 1, 0, 0, ?5)",
+                    params![id, norm, rule_text, category, now],
+                )
+                .map_err(|e| format!("insert rule: {e}"))?;
+            }
+        }
+
+        if !applied_rule_ids.is_empty() {
+            for rid in applied_rule_ids {
+                if reinforced_dup_id.as_deref() == Some(rid.as_str()) {
+                    continue;
+                }
+                conn.execute(
+                    "UPDATE llm_playbook_rules SET harmful_count = harmful_count + 1, score = score - 1
+                     WHERE avatar_id = ?1 AND id = ?2",
+                    params![norm, rid],
+                )
+                .map_err(|e| format!("penalize applied rule: {e}"))?;
+            }
+        } else if reinforced_dup_id.is_none() && correction_note.unwrap_or("").trim().is_empty() {
             conn.execute(
-                "UPDATE llm_playbook_rules SET score = score + 1, updated_at = ?1 WHERE id = ?2",
-                params![now, dup.id],
+                "UPDATE llm_playbook_rules SET harmful_count = harmful_count + 1, score = score - 1
+                 WHERE id IN (
+                    SELECT id FROM llm_playbook_rules WHERE avatar_id = ?1 AND score >= 0
+                    ORDER BY score DESC, updated_at DESC LIMIT 3
+                 )",
+                params![norm],
             )
-            .map_err(|e| format!("bump dup rule: {e}"))?;
-        } else {
-            let id = next_id("rule", now, current.rules.len() + 1);
-            conn.execute(
-                "INSERT INTO llm_playbook_rules(id, avatar_id, rule_text, category, score, helpful_count, harmful_count, updated_at)
-                 VALUES(?1, ?2, ?3, ?4, 1, 0, 0, ?5)",
-                params![id, norm, rule_text, category, now],
-            )
-            .map_err(|e| format!("insert rule: {e}"))?;
+            .map_err(|e| format!("penalize top rules: {e}"))?;
         }
     }
 
     save_feedback_counts(conn, &norm, pos, neg)?;
+    if (pos + neg) > 0 && (pos + neg) % 10 == 0 {
+        let (_, consolidated) = consolidate_playbook(conn, &norm)?;
+        return Ok(consolidated);
+    }
     get_learning_state(conn, &norm)
 }
 
@@ -482,9 +558,9 @@ pub fn consolidate_playbook(
         }
     }
 
-    // 3. Enforce crisp 20-rule cap to avoid prompt bloat
-    if kept.len() > 20 {
-        for drop_rule in &kept[20..] {
+    // 3. Enforce crisp 12-rule cap to avoid prompt bloat
+    if kept.len() > 12 {
+        for drop_rule in &kept[12..] {
             let _ = conn.execute(
                 "DELETE FROM llm_playbook_rules WHERE id = ?1",
                 params![drop_rule.id],
@@ -749,6 +825,78 @@ mod tests {
             "chunking throughput too low: {}",
             bench.chunks_per_sec
         );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn negative_feedback_penalizes_applied_rules_skips_tautology_and_auto_prunes() {
+        let tmp_dir = std::env::temp_dir().join(format!("saku_m3_prune_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let conn = open_db(&tmp_dir.join("learn.db")).unwrap();
+
+        conn.execute(
+            "INSERT INTO llm_playbook_rules(id, avatar_id, rule_text, category, score, helpful_count, harmful_count, updated_at)
+             VALUES('r-bad', 'saku', 'Always open with three metaphors', 'format', 0, 0, 0, 10)",
+            [],
+        )
+        .unwrap();
+
+        let applied = vec!["r-bad".to_string()];
+        let st1 = record_feedback_with_rules(
+            &conn,
+            "saku",
+            "What is my launch checklist?",
+            "Here is a metaphor...",
+            -1,
+            None,
+            "gpt-4o-mini",
+            &applied,
+        )
+        .unwrap();
+        assert_eq!(st1.rules.len(), 1, "must NOT insert generic fallback tautology");
+        assert_eq!(st1.rules[0].score, -1);
+        assert_eq!(st1.rules[0].harmful_count, 1);
+
+        let st2 = record_feedback_with_rules(
+            &conn,
+            "saku",
+            "Check checklist again",
+            "Another metaphor...",
+            -1,
+            None,
+            "gpt-4o-mini",
+            &applied,
+        )
+        .unwrap();
+        assert_eq!(st2.rules[0].score, -2);
+        assert_eq!(st2.rules[0].harmful_count, 2);
+
+        // Seed 14 extra rules and trigger event #10 to verify auto-consolidation (<= 12 cap & prune <= -2)
+        for i in 0..14 {
+            conn.execute(
+                "INSERT INTO llm_playbook_rules(id, avatar_id, rule_text, category, score, helpful_count, harmful_count, updated_at)
+                 VALUES(?1, 'saku', ?2, 'preference', ?3, 0, 0, ?4)",
+                params![format!("extra-{i}"), format!("Unique rule number {i} for clarity"), i as i64 + 1, 20 + i as i64],
+            )
+            .unwrap();
+        }
+        let mut st_final = st2;
+        for j in 0..8 {
+            st_final = record_feedback_with_rules(
+                &conn,
+                "saku",
+                &format!("Prompt {j}"),
+                "Clean response",
+                1,
+                None,
+                "gpt-4o-mini",
+                &[],
+            )
+            .unwrap();
+        }
+        assert!(!st_final.rules.iter().any(|r| r.id == "r-bad"), "score <= -2 rule must be auto-pruned at 10th event");
+        assert!(st_final.rules.len() <= 12, "playbook rules should stay capped <= 12, got {}", st_final.rules.len());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
