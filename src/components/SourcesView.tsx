@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import {
   Bookmark,
   Calendar,
+  ClipboardCopy,
   Code2,
   Eye,
   EyeOff,
@@ -15,6 +16,7 @@ import {
   ShieldBan,
   Trash2,
 } from "lucide-react";
+import { api } from "../bridge";
 import type {
   DetectedAppSource,
   DocumentSummary,
@@ -100,6 +102,7 @@ export const SourcesView: React.FC<SourcesViewProps> = ({
   const [noteBucket, setNoteBucket] = useState<"inbox" | "daily">("inbox");
   const [webUrl, setWebUrl] = useState("");
   const [rssUrl, setRssUrl] = useState("");
+  const [clipLink, setClipLink] = useState("");
   const [newPattern, setNewPattern] = useState("");
   const [categoryFilter, setCategoryFilter] = useState("all");
   const [status, setStatus] = useState<string | null>(null);
@@ -269,6 +272,67 @@ export const SourcesView: React.FC<SourcesViewProps> = ({
               <div className="muted-copy" style={{ fontSize: "0.75rem" }}>Pull README, SPEC & docs/</div>
             </div>
           </button>
+
+          <div className="connector-tile">
+            <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 650, fontSize: "0.86rem" }}>
+              <Calendar size={15} style={{ color: "var(--accent)" }} /> Mac Calendar &amp; Clips
+            </div>
+            <div style={{ display: "flex", gap: "0.4rem", flexWrap: "wrap" }}>
+              <button
+                type="button"
+                className="btn-secondary"
+                style={{ padding: "0.35rem 0.65rem", fontSize: "0.78rem" }}
+                onClick={() =>
+                  runAction(async () => {
+                    const summary = await api.syncMacosCalendarReminders();
+                    await onResync();
+                    setStatus(
+                      `Synced ${summary.events_count} events and ${summary.reminders_count} reminders to Vault.`,
+                    );
+                  })
+                }
+              >
+                <Calendar size={13} /> Sync Mac Calendar &amp; Reminders
+              </button>
+              <button
+                type="button"
+                className="btn-ghost"
+                style={{ padding: "0.35rem 0.65rem", fontSize: "0.78rem" }}
+                onClick={() =>
+                  runAction(async () => {
+                    const bm = await api.getClipBookmarklet();
+                    await navigator.clipboard?.writeText(bm);
+                  }, "Copied browser bookmarklet (or use saku://clip?source=apple-notes&title=...&text=...).")
+                }
+              >
+                <ClipboardCopy size={13} /> Copy Browser Bookmarklet
+              </button>
+            </div>
+            <div style={{ display: "flex", gap: "0.4rem" }}>
+              <input
+                className="field-input"
+                style={{ fontSize: "0.8rem", padding: "0.4rem 0.65rem" }}
+                placeholder="saku://clip?title=...&text=..."
+                value={clipLink}
+                onChange={(e) => setClipLink(e.target.value)}
+              />
+              <button
+                type="button"
+                className="btn-secondary"
+                style={{ padding: "0.4rem 0.75rem", fontSize: "0.8rem" }}
+                disabled={!clipLink.trim()}
+                onClick={() =>
+                  runAction(async () => {
+                    await api.ingestSakuClipUrl(clipLink.trim());
+                    setClipLink("");
+                    await onResync();
+                  }, "Clipped saku:// link into Vault.")
+                }
+              >
+                Clip Link
+              </button>
+            </div>
+          </div>
         </div>
 
         {/* Email & Direct IMAP Sync */}

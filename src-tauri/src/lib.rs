@@ -6,6 +6,7 @@ pub mod learning;
 pub mod llm;
 pub mod local_runtime;
 pub mod mcp;
+pub mod os_adapters;
 pub mod search;
 pub mod secrets;
 pub mod tools;
@@ -809,6 +810,111 @@ async fn repin_mcp_server_schema(
     server_id: String,
 ) -> Result<Vec<mcp::McpServerConfig>, String> {
     refresh_mcp_server_tools_inner(&state, server_id.trim(), true).await
+}
+
+#[tauri::command]
+async fn sync_macos_calendar_reminders(
+    state: State<'_, AppState>,
+) -> Result<os_adapters::OsSyncSummary, String> {
+    let (events, reminders) =
+        tokio::task::spawn_blocking(os_adapters::read_macos_calendar_and_reminders)
+            .await
+            .map_err(|e| format!("os sync task error: {e}"))??;
+
+    let cal_md = os_adapters::format_os_calendar_markdown(&events);
+    let rem_md = os_adapters::format_os_reminders_markdown(&reminders);
+    let cal_dir = state.vault_path.join(vault_bucket_rel("apps/calendar"));
+    std::fs::create_dir_all(&cal_dir).map_err(|e| format!("create calendar vault dir: {e}"))?;
+
+    let cal_path = cal_dir.join("macos-calendar.md");
+    let rem_path = cal_dir.join("macos-reminders.md");
+    std::fs::write(&cal_path, &cal_md).map_err(|e| format!("write calendar md: {e}"))?;
+    std::fs::write(&rem_path, &rem_md).map_err(|e| format!("write reminders md: {e}"))?;
+    let _ = rebuild_vault_index(&state.vault_path);
+
+    let ollama_url = state
+        .with_db(|conn| Ok(get_json_or_default::<RoutingConfig>(conn, "routing")?.ollama_url))
+        .unwrap_or_default();
+    let cal_str = cal_path.to_string_lossy().to_string();
+    let rem_str = rem_path.to_string_lossy().to_string();
+    let _ = upsert_document(
+        &state.db_path,
+        "note",
+        &cal_str,
+        "macOS Calendar",
+        &cal_md,
+        Some(&ollama_url),
+    )
+    .await?;
+    let _ = upsert_document(
+        &state.db_path,
+        "note",
+        &rem_str,
+        "macOS Reminders",
+        &rem_md,
+        Some(&ollama_url),
+    )
+    .await?;
+
+    Ok(os_adapters::OsSyncSummary {
+        events_count: events.len(),
+        reminders_count: reminders.len(),
+        calendar_path: cal_str,
+        reminders_path: rem_str,
+    })
+}
+
+#[tauri::command]
+async fn ingest_saku_clip_url(
+    state: State<'_, AppState>,
+    clip_url: String,
+) -> Result<SyncResult, String> {
+    let blocklist = state.with_db(db::get_blocklist)?;
+    let payload = os_adapters::parse_saku_clip_url(&clip_url, &blocklist)?;
+    let bucket = if payload.source.contains("notes") {
+        vault_bucket_rel("inbox")
+    } else {
+        vault_bucket_rel("apps/web-clips")
+    };
+    let dest_dir = state.vault_path.join(bucket);
+    std::fs::create_dir_all(&dest_dir).map_err(|e| format!("create clip dir: {e}"))?;
+    let seq = DROP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dest = dest_dir.join(format!("{}-{seq}.md", sanitize_filename(&payload.title)));
+    let url_line = payload
+        .url
+        .as_deref()
+        .map(|u| format!("Source URL: {u}\n\n"))
+        .unwrap_or_default();
+    let md = format!("# {}\n{url_line}{}\n", payload.title, payload.text);
+    std::fs::write(&dest, &md).map_err(|e| format!("write clip note: {e}"))?;
+    let _ = rebuild_vault_index(&state.vault_path);
+
+    let ollama_url = state
+        .with_db(|conn| Ok(get_json_or_default::<RoutingConfig>(conn, "routing")?.ollama_url))
+        .unwrap_or_default();
+    let indexed = upsert_document(
+        &state.db_path,
+        "note",
+        &dest.to_string_lossy(),
+        &payload.title,
+        &md,
+        Some(&ollama_url),
+    )
+    .await?;
+
+    state.with_db(|conn| {
+        Ok(SyncResult {
+            indexed: if indexed { 1 } else { 0 },
+            skipped: if indexed { 0 } else { 1 },
+            stats: get_index_stats(conn)?,
+            documents: list_documents(conn)?,
+        })
+    })
+}
+
+#[tauri::command]
+fn get_clip_bookmarklet() -> String {
+    os_adapters::build_clip_bookmarklet_js()
 }
 
 #[tauri::command]
@@ -2772,6 +2878,9 @@ pub fn run() {
             delete_mcp_server,
             refresh_mcp_server_tools,
             repin_mcp_server_schema,
+            sync_macos_calendar_reminders,
+            ingest_saku_clip_url,
+            get_clip_bookmarklet,
             toggle_quick_window,
             open_main_window,
             configure_quick_access,

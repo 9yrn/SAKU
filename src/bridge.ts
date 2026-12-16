@@ -22,6 +22,7 @@ import type {
   LocalSetupResult,
   McpServerConfig,
   McpServerInput,
+  OsSyncSummary,
   PendingToolApproval,
   PersonaDoc,
   QuickAccessStatus,
@@ -223,6 +224,11 @@ export const api = {
     invoke<McpServerConfig[]>("refresh_mcp_server_tools", { serverId }),
   repinMcpServerSchema: (serverId: string) =>
     invoke<McpServerConfig[]>("repin_mcp_server_schema", { serverId }),
+  syncMacosCalendarReminders: () =>
+    invoke<OsSyncSummary>("sync_macos_calendar_reminders"),
+  ingestSakuClipUrl: (clipUrl: string) =>
+    invoke<SyncResult>("ingest_saku_clip_url", { clipUrl }),
+  getClipBookmarklet: () => invoke<string>("get_clip_bookmarklet"),
   onChatStream: (handler: (payload: StreamEventPayload) => void): Promise<UnlistenFn> =>
     listen<StreamEventPayload>("saku://chat-stream", (e) => handler(e.payload)),
 };

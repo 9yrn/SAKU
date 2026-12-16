@@ -106,6 +106,14 @@ const { mockApi } = vi.hoisted(() => ({
     deleteMcpServer: vi.fn().mockResolvedValue([]),
     refreshMcpServerTools: vi.fn().mockResolvedValue([]),
     repinMcpServerSchema: vi.fn().mockResolvedValue([]),
+    syncMacosCalendarReminders: vi.fn().mockResolvedValue({
+      events_count: 0,
+      reminders_count: 0,
+      calendar_path: "",
+      reminders_path: "",
+    }),
+    ingestSakuClipUrl: vi.fn(),
+    getClipBookmarklet: vi.fn().mockResolvedValue("javascript:void(0)"),
     onChatStream: vi.fn().mockResolvedValue(() => {}),
   },
 }));

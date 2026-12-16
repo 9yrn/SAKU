@@ -201,6 +201,13 @@ export interface McpServerInput {
   enabled: boolean;
 }
 
+export interface OsSyncSummary {
+  events_count: number;
+  reminders_count: number;
+  calendar_path: string;
+  reminders_path: string;
+}
+
 export interface ClipboardSanitizeResult {
   text: string;
   blocked: boolean;
