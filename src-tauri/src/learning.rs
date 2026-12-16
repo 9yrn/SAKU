@@ -41,7 +41,7 @@ pub fn compute_context_budget(provider: &str, model: &str) -> ContextBudget {
         || low.contains("flash-lite")
         || low.contains("haiku");
 
-    if (prov == "ollama" && !large_local) || small_tag {
+    if ((prov == "ollama" || prov == "local") && !large_local) || small_tag {
         ContextBudget {
             max_chunks: 4,
             max_history_msgs: 6,

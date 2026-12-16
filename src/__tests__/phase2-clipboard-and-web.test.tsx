@@ -44,11 +44,10 @@ function makeRouting(): RoutingConfig {
 
 function makeBootstrap(): BootstrapState {
   return {
-    watched_folders: [],
     documents: [],
     conversations: [],
     blocklist: [".env", "otp", "*.pem"],
-    stats: { doc_count: 0, chunk_count: 0, fts_count: 0 },
+    stats: { doc_count: 0, chunk_count: 0, watched_folders: [], embedding_backend: "local-hash" },
     behavior: {
       mode: "think",
       directness: 55,
@@ -66,20 +65,6 @@ function makeBootstrap(): BootstrapState {
     ui_prefs: { ...DEFAULT_UI_PREFS, onboarding_completed: true },
     api_keys: [{ provider: "brave", configured: false, hint: "" }],
     agent_growth: [],
-    persona_docs: [],
-    vault_auth: {
-      configured: false,
-      unlocked: true,
-      auto_lock_minutes: 15,
-      shield_ai_when_locked: false,
-      last_activity_at: 0,
-    },
-    vault_overview: {
-      total_files: 0,
-      trash_count: 0,
-      total_bytes: 0,
-      folder_counts: {},
-    },
   };
 }
 

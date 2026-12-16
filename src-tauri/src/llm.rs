@@ -68,6 +68,7 @@ pub fn curated_models_for_provider(provider: &str) -> Vec<String> {
             "gemini-3-flash-preview".into(),
             "gemini-4-hydrogen".into(),
         ],
+        "local" => vec!["qwen3-4b-q4".into(), "qwen3-8b-q4".into(), "qwen3-14b-q4".into()],
         _ => vec!["llama3.2:latest".into()],
     }
 }
@@ -1466,63 +1467,44 @@ pub async fn run_llm_completion_with_learning(
                 .map(str::trim)
                 .filter(|k| !k.is_empty())
                 .ok_or_else(|| "OpenAI API key is not configured. Add it in Settings.".to_string())?;
-            let url = format!(
-                "{}/chat/completions",
-                routing.openai_base_url.trim_end_matches('/')
-            );
-            let mut msgs = vec![serde_json::json!({ "role": "system", "content": static_prefix })];
-            for (role, content) in &turn_msgs {
-                msgs.push(serde_json::json!({ "role": role, "content": content }));
-            }
-            let resp = client
-                .post(&url)
-                .bearer_auth(key)
-                .json(&serde_json::json!({
-                    "model": model,
-                    "messages": msgs,
-                    "temperature": temperature,
-                    "max_tokens": max_tokens,
-                    "stream": true
-                }))
-                .send()
-                .await
-                .map_err(|e| format!("OpenAI request failed: {e}"))?;
-
-            if !resp.status().is_success() {
-                let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                return Err(format_provider_error("OpenAI", status, &body));
-            }
-
-            stream_sse_lines(resp, |data| {
-                if data == "[DONE]" {
-                    return;
-                }
-                if let Ok(parsed) = serde_json::from_str::<OpenAiChunk>(data) {
-                    if let Some(delta) = parsed
-                        .choices
-                        .and_then(|mut c| c.pop())
-                        .and_then(|c| c.delta)
-                        .and_then(|d| d.content)
-                    {
-                        if !delta.is_empty() {
-                            full_text.push_str(&delta);
-                            if emit_deltas {
-                                emit_stream(
-                                    app,
-                                    StreamEventPayload {
-                                        conversation_id: conversation_id.to_string(),
-                                        state: "delta".into(),
-                                        delta: Some(delta),
-                                        ..Default::default()
-                                    },
-                                );
-                            }
-                        }
-                    }
-                }
-            })
+            let chunk = stream_openai_compatible(
+                client,
+                &routing.openai_base_url,
+                Some(key),
+                "OpenAI",
+                &model,
+                &static_prefix,
+                &turn_msgs,
+                temperature,
+                max_tokens,
+                conversation_id,
+                app,
+                emit_deltas,
+            )
             .await?;
+            full_text.push_str(&chunk);
+        }
+        "local" => {
+            let base = routing.local_url.trim();
+            if base.is_empty() {
+                return Err("Built-in local AI runtime is not started yet.".into());
+            }
+            let chunk = stream_openai_compatible(
+                client,
+                base,
+                None,
+                "Built-in Local AI",
+                &model,
+                &static_prefix,
+                &turn_msgs,
+                temperature,
+                max_tokens,
+                conversation_id,
+                app,
+                emit_deltas,
+            )
+            .await?;
+            full_text.push_str(&chunk);
         }
         "anthropic" => {
             let key = api_key
@@ -1653,6 +1635,81 @@ pub async fn run_llm_completion_with_learning(
     }
 
     Ok(full_text)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_openai_compatible(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: Option<&str>,
+    provider_label: &str,
+    model: &str,
+    static_prefix: &str,
+    turn_msgs: &[(String, String)],
+    temperature: f32,
+    max_tokens: u32,
+    conversation_id: &str,
+    app: &AppHandle,
+    emit_deltas: bool,
+) -> Result<String, String> {
+    let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+    let mut msgs = vec![serde_json::json!({ "role": "system", "content": static_prefix })];
+    for (role, content) in turn_msgs {
+        msgs.push(serde_json::json!({ "role": role, "content": content }));
+    }
+    let mut req = client.post(&url);
+    if let Some(key) = api_key {
+        req = req.bearer_auth(key);
+    }
+    let resp = req
+        .json(&serde_json::json!({
+            "model": model,
+            "messages": msgs,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "stream": true
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("{provider_label} request failed: {e}"))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format_provider_error(provider_label, status, &body));
+    }
+
+    let mut out = String::new();
+    stream_sse_lines(resp, |data| {
+        if data == "[DONE]" {
+            return;
+        }
+        if let Ok(parsed) = serde_json::from_str::<OpenAiChunk>(data) {
+            if let Some(delta) = parsed
+                .choices
+                .and_then(|mut c| c.pop())
+                .and_then(|c| c.delta)
+                .and_then(|d| d.content)
+            {
+                if !delta.is_empty() {
+                    out.push_str(&delta);
+                    if emit_deltas {
+                        emit_stream(
+                            app,
+                            StreamEventPayload {
+                                conversation_id: conversation_id.to_string(),
+                                state: "delta".into(),
+                                delta: Some(delta),
+                                ..Default::default()
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    })
+    .await?;
+    Ok(out)
 }
 
 async fn stream_sse_lines<F>(resp: reqwest::Response, mut on_data: F) -> Result<(), String>

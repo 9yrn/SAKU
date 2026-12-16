@@ -1,6 +1,6 @@
 export type SlashMode = "brief" | "think" | "deep" | "ghost";
 export type ModelTier = "fast" | "reasoning" | "heavy";
-export type ProviderId = "ollama" | "openai" | "anthropic" | "gemini";
+export type ProviderId = "local" | "ollama" | "openai" | "anthropic" | "gemini";
 
 export type AvatarId = "saku" | "mika" | "ren" | "nori" | "kumo";
 export type AvatarExpression = "default" | "wink" | "happy" | "focused";
@@ -101,6 +101,7 @@ export interface RoutingConfig {
   default_model: string;
   ollama_url: string;
   openai_base_url: string;
+  local_url?: string;
   fast_model: string;
   reasoning_model: string;
   heavy_model: string;
@@ -113,6 +114,48 @@ export interface ApiKeyStatus {
   provider: ProviderId | "brave";
   configured: boolean;
   hint: string;
+}
+
+export interface LocalModelSpec {
+  id: string;
+  label: string;
+  filename?: string;
+  url?: string;
+  size_label: string;
+  min_ram_gb: number;
+  installed: boolean;
+}
+
+export interface LocalRuntimeStatus {
+  total_ram_gb: number;
+  recommended_model_id: string;
+  binary_installed: boolean;
+  running: boolean;
+  running_model_id: string | null;
+  endpoint_url: string | null;
+  catalog: LocalModelSpec[];
+}
+
+export interface LocalRuntimeProgress {
+  stage: string;
+  message: string;
+  downloaded_bytes: number;
+  total_bytes: number;
+  percent: number;
+}
+
+export interface LocalSetupResult {
+  routing: RoutingConfig;
+  status: LocalRuntimeStatus;
+}
+
+export interface SemanticEmbeddingStatus {
+  installed: boolean;
+  loaded: boolean;
+  model_name: string;
+  dim: number;
+  semantic_chunks: number;
+  total_chunks: number;
 }
 
 export interface ClipboardSanitizeResult {

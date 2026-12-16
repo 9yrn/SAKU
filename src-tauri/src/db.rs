@@ -62,6 +62,8 @@ pub struct RoutingConfig {
     pub default_model: String,
     pub ollama_url: String,
     pub openai_base_url: String,
+    #[serde(default)]
+    pub local_url: String,
     pub fast_model: String,
     pub reasoning_model: String,
     pub heavy_model: String,
@@ -77,6 +79,7 @@ impl Default for RoutingConfig {
             default_model: "llama3.2:latest".into(),
             ollama_url: "http://127.0.0.1:11434".into(),
             openai_base_url: "https://api.openai.com/v1".into(),
+            local_url: String::new(),
             fast_model: "llama3.2:latest".into(),
             reasoning_model: "llama3.2:latest".into(),
             heavy_model: "llama3.2:latest".into(),
@@ -93,6 +96,7 @@ impl RoutingConfig {
             "openai" => "gpt-4o-mini",
             "anthropic" => "claude-3-5-sonnet-latest",
             "gemini" => "gemini-2.5-flash",
+            "local" => "qwen3-4b-q4",
             _ => "llama3.2:latest",
         }
     }
@@ -1182,5 +1186,38 @@ mod tests {
         assert!(explicit.is_some());
         let slash = extract_memory_signal("/remember Use TypeScript strict mode");
         assert!(slash.is_some());
+    }
+
+    #[test]
+    fn routing_supports_local_provider_without_breaking_legacy_configs() {
+        assert_eq!(RoutingConfig::default_model_for_provider("local"), "qwen3-4b-q4");
+
+        let legacy_json = r#"{
+            "default_provider": "openai",
+            "default_model": "gpt-4o",
+            "ollama_url": "http://127.0.0.1:11434",
+            "openai_base_url": "https://api.openai.com/v1",
+            "fast_model": "gpt-4o-mini",
+            "reasoning_model": "gpt-4o",
+            "heavy_model": "gpt-4o",
+            "enabled_providers": ["openai"],
+            "provider_models": { "openai": ["gpt-4o"] },
+            "selected_models": { "openai": "gpt-4o" }
+        }"#;
+        let parsed: RoutingConfig = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.local_url, "");
+
+        let mut local_routing = RoutingConfig::default();
+        local_routing.default_provider = "local".into();
+        local_routing.default_model = "qwen3-4b-q4".into();
+        local_routing.enabled_providers.push("local".into());
+        local_routing
+            .provider_models
+            .insert("local".into(), vec!["qwen3-4b-q4".into()]);
+        local_routing.sanitize_viable_models();
+        assert_eq!(
+            local_routing.selected_models.get("local").map(String::as_str),
+            Some("qwen3-4b-q4")
+        );
     }
 }

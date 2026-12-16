@@ -8,10 +8,12 @@ import {
   EyeOff,
   Gauge,
   Globe,
+  HardDriveDownload,
   KeyRound,
   Palette,
   RefreshCw,
   RotateCcw,
+  Sparkles,
   Sprout,
   Trash2,
   Type,
@@ -29,9 +31,12 @@ import type {
   AgentGrowth,
   ApiKeyStatus,
   BenchmarkReport,
+  LocalRuntimeProgress,
+  LocalRuntimeStatus,
   PersonaDoc,
   ProviderId,
   RoutingConfig,
+  SemanticEmbeddingStatus,
   ThemeTokens,
   UiPrefs,
   VerifyProviderResult,
@@ -123,7 +128,30 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [braveStatusHint, setBraveStatusHint] = useState<string | null>(null);
   const [braveConfigured, setBraveConfigured] = useState(false);
   const [showBraveKey, setShowBraveKey] = useState(false);
+  const [localStatus, setLocalStatus] = useState<LocalRuntimeStatus | null>(null);
+  const [selectedLocalModelId, setSelectedLocalModelId] = useState("qwen3-4b-q4");
+  const [localProgress, setLocalProgress] = useState<LocalRuntimeProgress | null>(null);
+  const [localBusy, setLocalBusy] = useState(false);
+  const [semanticStatus, setSemanticStatus] = useState<SemanticEmbeddingStatus | null>(null);
+  const [semanticBusy, setSemanticBusy] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
+
+  useEffect(() => {
+    api.getLocalRuntimeStatus?.().then((st) => {
+      setLocalStatus(st);
+      setSelectedLocalModelId(st.recommended_model_id || "qwen3-4b-q4");
+    }).catch(() => {});
+    api.getSemanticEmbeddingStatus?.().then(setSemanticStatus).catch(() => {});
+    let unlisten: (() => void) | undefined;
+    api.onLocalRuntimeProgress?.((ev) => {
+      setLocalProgress(ev);
+    }).then((fn) => {
+      unlisten = fn;
+    }).catch(() => {});
+    return () => {
+      unlisten?.();
+    };
+  }, []);
 
   useEffect(() => {
     const b = apiKeys.find((k) => k.provider === "brave");
@@ -278,6 +306,131 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
       {tab === "ai" && (
         <>
+          <section className="bento-card span-12">
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: "0.5rem", flexWrap: "wrap" }}>
+              <div>
+                <h2 className="section-title" style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <HardDriveDownload size={15} /> Built-in Local AI (Zero API Key)
+                </h2>
+                <p className="muted-copy" style={{ margin: "0.2rem 0 0", fontSize: "0.8rem" }}>
+                  Run Qwen3 completely offline inside SAKU. {localStatus ? `${localStatus.total_ram_gb} GB RAM detected — recommended tier ready.` : "Auto-detects RAM and downloads the right model."}
+                </p>
+              </div>
+              <span className="pill">
+                {localStatus?.running
+                  ? `Running (${localStatus.running_model_id})`
+                  : localStatus?.binary_installed
+                    ? "Engine ready (unloaded when idle)"
+                    : "1-click offline setup"}
+              </span>
+            </div>
+
+            <div style={{ display: "flex", gap: "0.55rem", flexWrap: "wrap", alignItems: "center", marginTop: "0.65rem" }}>
+              <select
+                className="field-input"
+                aria-label="Built-in local AI model"
+                style={{ flex: 1, minWidth: 220 }}
+                value={selectedLocalModelId}
+                onChange={(e) => setSelectedLocalModelId(e.target.value)}
+              >
+                {(localStatus?.catalog ?? [
+                  { id: "qwen3-4b-q4", label: "Qwen3 4B (Fast, 8 GB RAM)", size_label: "~2.6 GB", installed: false },
+                ]).map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.label} · {m.size_label}
+                    {m.installed ? " ✓ Installed" : m.id === localStatus?.recommended_model_id ? " ★ Recommended" : ""}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={localBusy}
+                onClick={async () => {
+                  setLocalBusy(true);
+                  setStatus(null);
+                  try {
+                    const res = await api.setupLocalModel(selectedLocalModelId);
+                    setLocalStatus(res.status);
+                    setDraftRouting(res.routing);
+                    await onSaveRouting(res.routing);
+                    setLocalProgress(null);
+                    setStatus(`Built-in Local AI ready (${selectedLocalModelId}).`);
+                  } catch (err) {
+                    setStatus(err instanceof Error ? err.message : String(err));
+                  } finally {
+                    setLocalBusy(false);
+                  }
+                }}
+              >
+                <HardDriveDownload size={14} />
+                {localBusy ? "Installing..." : "Install & Enable Local AI"}
+              </button>
+              {localStatus?.running && (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={async () => {
+                    const next = await api.stopLocalRuntime();
+                    setLocalStatus(next);
+                    setStatus("Unloaded Built-in Local AI from memory.");
+                  }}
+                >
+                  Stop Engine
+                </button>
+              )}
+            </div>
+
+            {localBusy && localProgress && (
+              <div style={{ marginTop: "0.5rem", fontSize: "0.78rem" }} className="muted-copy">
+                {localProgress.message} {localProgress.percent > 0 ? `(${localProgress.percent}%)` : ""}
+              </div>
+            )}
+          </section>
+
+          <section className="bento-card span-12">
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "0.5rem", flexWrap: "wrap" }}>
+              <div>
+                <h2 className="section-title" style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <Sparkles size={15} /> Smart Semantic Search
+                </h2>
+                <p className="muted-copy" style={{ margin: "0.2rem 0 0", fontSize: "0.8rem" }}>
+                  Local pure-Rust semantic embeddings ({semanticStatus?.model_name ?? "minishlab/potion-base-8M"}) find synonyms and concepts across your vault offline.
+                </p>
+              </div>
+              <div style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
+                <span className="pill">
+                  {semanticStatus?.loaded
+                    ? `Active (${semanticStatus.semantic_chunks}/${semanticStatus.total_chunks} chunks)`
+                    : "Using fast hash fallback"}
+                </span>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={semanticBusy}
+                  onClick={async () => {
+                    setSemanticBusy(true);
+                    try {
+                      const next = await api.installSemanticEmbeddings();
+                      setSemanticStatus(next);
+                      setStatus(`Semantic Search ready (${next.semantic_chunks} chunks indexed).`);
+                    } catch (err) {
+                      setStatus(err instanceof Error ? err.message : String(err));
+                    } finally {
+                      setSemanticBusy(false);
+                    }
+                  }}
+                >
+                  {semanticBusy
+                    ? "Indexing..."
+                    : semanticStatus?.installed
+                      ? "Re-index Vault"
+                      : "Install Semantic Search"}
+                </button>
+              </div>
+            </div>
+          </section>
+
           {PROVIDER_META.map((meta) => {
             const st = apiKeys.find((k) => k.provider === meta.id);
             const enabled = draftRouting.enabled_providers.includes(meta.id);

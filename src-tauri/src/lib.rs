@@ -4,6 +4,7 @@ pub mod embeddings;
 pub mod ingest;
 pub mod learning;
 pub mod llm;
+pub mod local_runtime;
 pub mod search;
 pub mod secrets;
 pub mod vault;
@@ -44,7 +45,7 @@ use rusqlite::params;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::menu::MenuBuilder;
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -74,6 +75,7 @@ pub struct AppState {
     pub vault_path: PathBuf,
     pub watcher: Mutex<Option<RecommendedWatcher>>,
     pub vault_auth: Mutex<VaultAuthSession>,
+    pub local_runtime: Arc<local_runtime::LocalRuntimeManager>,
 }
 
 impl AppState {
@@ -524,6 +526,75 @@ async fn install_semantic_embeddings(
     .map_err(|e| format!("reembed task failed: {e}"))?
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct LocalSetupResult {
+    pub routing: RoutingConfig,
+    pub status: local_runtime::LocalRuntimeStatus,
+}
+
+#[tauri::command]
+fn get_local_runtime_status(state: State<AppState>) -> local_runtime::LocalRuntimeStatus {
+    state.local_runtime.status()
+}
+
+#[tauri::command]
+async fn setup_local_model(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    model_id: Option<String>,
+) -> Result<LocalSetupResult, String> {
+    let target_id = model_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            local_runtime::recommend_local_model_tier(local_runtime::detect_total_ram_gb())
+                .to_string()
+        });
+    let spec = local_runtime::find_model_spec(&target_id)
+        .ok_or_else(|| format!("Unknown local model '{target_id}'."))?;
+
+    local_runtime::install_llama_server_binary(&state.local_runtime.runtime_dir(), Some(&app))
+        .await?;
+    local_runtime::download_gguf_model(&spec, &state.local_runtime.models_dir(), Some(&app))
+        .await?;
+    let endpoint = state.local_runtime.ensure_running(&spec.id).await?;
+
+    let installed = state.local_runtime.list_installed_model_ids();
+    let models = if installed.is_empty() {
+        vec![spec.id.clone()]
+    } else {
+        installed
+    };
+
+    let routing = state.with_db(|conn| {
+        let mut routing: RoutingConfig = get_json_or_default(conn, "routing")?;
+        if !routing.enabled_providers.contains(&"local".to_string()) {
+            routing.enabled_providers.push("local".to_string());
+        }
+        routing.provider_models.insert("local".into(), models);
+        routing.selected_models.insert("local".into(), spec.id.clone());
+        routing.default_provider = "local".into();
+        routing.default_model = spec.id.clone();
+        routing.local_url = endpoint;
+        let json = serde_json::to_string(&routing).map_err(|e| format!("encode routing: {e}"))?;
+        set_setting(conn, "routing", &json)?;
+        Ok(routing)
+    })?;
+
+    Ok(LocalSetupResult {
+        routing,
+        status: state.local_runtime.status(),
+    })
+}
+
+#[tauri::command]
+fn stop_local_runtime(state: State<AppState>) -> local_runtime::LocalRuntimeStatus {
+    state.local_runtime.stop();
+    state.local_runtime.status()
+}
+
 #[tauri::command]
 fn sanitize_clipboard_context(
     state: State<AppState>,
@@ -549,9 +620,47 @@ async fn verify_provider(
     let clean_provider = provider.trim().to_ascii_lowercase();
     if !matches!(
         clean_provider.as_str(),
-        "ollama" | "openai" | "anthropic" | "gemini"
+        "local" | "ollama" | "openai" | "anthropic" | "gemini"
     ) {
         return Err(format!("Unknown provider: {provider}"));
+    }
+
+    if clean_provider == "local" {
+        let installed = state.local_runtime.list_installed_model_ids();
+        if installed.is_empty() || !state.local_runtime.status().binary_installed {
+            return Err(
+                "Built-in Local AI model is not installed yet. Click 'Install & Enable Local AI'."
+                    .into(),
+            );
+        }
+        let mut routing = state.with_db(|conn| get_json_or_default::<RoutingConfig>(conn, "routing"))?;
+        if !routing.enabled_providers.contains(&"local".to_string()) {
+            routing.enabled_providers.push("local".to_string());
+        }
+        routing.provider_models.insert("local".into(), installed.clone());
+        let sel = routing
+            .selected_models
+            .get("local")
+            .filter(|m| installed.contains(m))
+            .cloned()
+            .unwrap_or_else(|| installed[0].clone());
+        routing.selected_models.insert("local".into(), sel.clone());
+        if routing.enabled_providers.len() == 1 || routing.default_provider == "local" {
+            routing.default_provider = "local".into();
+            routing.default_model = sel.clone();
+        }
+        let routing_json = serde_json::to_string(&routing).map_err(|e| format!("encode routing: {e}"))?;
+        let api_keys = state.with_db(|conn| {
+            set_setting(conn, "routing", &routing_json)?;
+            get_api_key_statuses(conn)
+        })?;
+        return Ok(VerifyProviderResult {
+            provider: "local".into(),
+            models: installed,
+            selected_model: sel,
+            routing,
+            api_keys,
+        });
     }
 
     let (mut routing, stored_key) = {
@@ -647,8 +756,11 @@ fn disable_provider(
     routing.enabled_providers.retain(|p| p != &clean_provider);
     routing.provider_models.remove(&clean_provider);
     routing.selected_models.remove(&clean_provider);
-    if clear_key && clean_provider != "ollama" {
+    if clear_key && clean_provider != "ollama" && clean_provider != "local" {
         crate::secrets::delete_secret(&conn, &format!("api_key:{clean_provider}"))?;
+    }
+    if clean_provider == "local" {
+        state.local_runtime.stop();
     }
     if routing.default_provider == clean_provider {
         if let Some(next_p) = routing.enabled_providers.first().cloned() {
@@ -1624,7 +1736,7 @@ async fn send_chat_message(
         (norm, None)
     };
 
-    let (routing, effective_provider, active_model, api_key, growth) = state.with_db(|conn| {
+    let (mut routing, effective_provider, active_model, api_key, growth) = state.with_db(|conn| {
         let routing: RoutingConfig = get_json_or_default(conn, "routing")?;
         let eff_provider = provider_override
             .as_deref()
@@ -1633,7 +1745,7 @@ async fn send_chat_message(
             .unwrap_or(routing.default_provider.as_str())
             .to_string();
         let active_model = routing.resolve_active_model(&eff_provider, model_override.as_deref());
-        let key = if eff_provider == "ollama" {
+        let key = if eff_provider == "ollama" || eff_provider == "local" {
             None
         } else {
             crate::secrets::get_secret(conn, &format!("api_key:{eff_provider}"))?
@@ -1649,6 +1761,9 @@ async fn send_chat_message(
         )?;
         Ok((routing, eff_provider, active_model, key, growth))
     })?;
+    if effective_provider == "local" {
+        routing.local_url = state.local_runtime.ensure_running(&active_model).await?;
+    }
     let budget = compute_context_budget(&effective_provider, &active_model);
 
     if auto_route == Some(true) {
@@ -1995,6 +2110,9 @@ async fn send_chat_message(
 
     match completion_res {
         Ok(raw_reply_text) => {
+            if effective_provider == "local" {
+                state.local_runtime.touch();
+            }
             let (reply_text, pending_saves) = if allow_writes {
                 extract_vault_save_blocks(&raw_reply_text)
             } else {
@@ -2144,6 +2262,8 @@ pub fn run() {
                 .get("quick_shortcut_enabled")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
+            let local_runtime = Arc::new(local_runtime::LocalRuntimeManager::new(data_dir.clone()));
+            local_runtime.spawn_idle_reaper(600);
             let watcher = spawn_folder_watcher(db_path.clone(), ollama_url);
             if embeddings::is_semantic_model_installed(&data_dir) {
                 let emb_dir = embeddings::semantic_model_dir(&data_dir);
@@ -2157,6 +2277,7 @@ pub fn run() {
                 vault_path,
                 watcher: Mutex::new(watcher),
                 vault_auth: Mutex::new(VaultAuthSession::default()),
+                local_runtime,
             });
 
             if let Ok(tray_menu) = MenuBuilder::new(app)
@@ -2237,6 +2358,9 @@ pub fn run() {
             run_benchmarks,
             get_semantic_embedding_status,
             install_semantic_embeddings,
+            get_local_runtime_status,
+            setup_local_model,
+            stop_local_runtime,
             toggle_quick_window,
             open_main_window,
             configure_quick_access,
@@ -2269,8 +2393,16 @@ pub fn run() {
             delete_playbook_rule,
             consolidate_agent_playbook,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running SAKU");
+        .build(tauri::generate_context!())
+        .expect("error while building SAKU")
+        .run(|app, event| {
+            if matches!(
+                event,
+                tauri::RunEvent::Exit | tauri::RunEvent::ExitRequested { .. }
+            ) {
+                app.state::<AppState>().local_runtime.stop();
+            }
+        });
 }
 
 #[cfg(test)]

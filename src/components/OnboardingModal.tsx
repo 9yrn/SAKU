@@ -1,9 +1,11 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { motion } from "motion/react";
 import { AlertCircle, CheckCircle2, Eye, EyeOff, FolderPlus, StickyNote } from "lucide-react";
+import { api } from "../bridge";
 import type {
   AvatarCustomization,
   AvatarId,
+  LocalRuntimeStatus,
   ProviderId,
   RoutingConfig,
   UiPrefs,
@@ -33,6 +35,7 @@ const PROVIDERS: Array<{
   subtitle: string;
   hint?: string;
 }> = [
+  { id: "local", label: "Built-in Local AI", subtitle: "Offline Qwen3 model with zero API key" },
   { id: "gemini", label: "Gemini", subtitle: "Google AI Studio or Vertex Gemini API key", hint: "AIza..." },
   { id: "ollama", label: "Ollama", subtitle: "Private local models running on your Mac" },
   { id: "openai", label: "OpenAI", subtitle: "GPT models using your OpenAI API key", hint: "sk-..." },
@@ -73,6 +76,12 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
   const [shortcutEnabled, setShortcutEnabled] = useState(uiPrefs.quick_shortcut_enabled ?? true);
   const [autonomousHandoffs, setAutonomousHandoffs] = useState(uiPrefs.autonomous_handoffs ?? true);
   const [allowVaultWrites, setAllowVaultWrites] = useState(uiPrefs.allow_vault_writes ?? true);
+  const [localStatus, setLocalStatus] = useState<LocalRuntimeStatus | null>(null);
+  const [localSetupBusy, setLocalSetupBusy] = useState(false);
+
+  useEffect(() => {
+    api.getLocalRuntimeStatus?.().then(setLocalStatus).catch(() => {});
+  }, []);
 
   const reducedMotion = uiPrefs.reduced_motion;
 
@@ -343,7 +352,43 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                     </span>
                   </div>
 
-                  {activeProvider === "ollama" ? (
+                  {activeProvider === "local" ? (
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "0.6rem", flexWrap: "wrap" }}>
+                      <span className="muted-copy" style={{ fontSize: "0.78rem" }}>
+                        {localStatus
+                          ? `${localStatus.total_ram_gb} GB RAM detected · Recommended: ${localStatus.recommended_model_id}`
+                          : "Downloads once and runs privately offline."}
+                      </span>
+                      <button
+                        type="button"
+                        className="btn-primary"
+                        disabled={localSetupBusy}
+                        onClick={async () => {
+                          setLocalSetupBusy(true);
+                          setProviderFeedback(null);
+                          const rec = localStatus?.recommended_model_id || "qwen3-4b-q4";
+                          try {
+                            const res = await api.setupLocalModel(rec);
+                            setLocalStatus(res.status);
+                            await onSelectProviderModel("local", rec);
+                            setProviderFeedback({
+                              kind: "success",
+                              text: `Built-in Local AI ready (${rec}).`,
+                            });
+                          } catch (err) {
+                            setProviderFeedback({
+                              kind: "error",
+                              text: err instanceof Error ? err.message : String(err),
+                            });
+                          } finally {
+                            setLocalSetupBusy(false);
+                          }
+                        }}
+                      >
+                        {localSetupBusy ? "Setting up..." : "Install & Enable Built-in AI"}
+                      </button>
+                    </div>
+                  ) : activeProvider === "ollama" ? (
                     <div style={{ display: "flex", justifyContent: "flex-end" }}>
                       <button
                         type="button"

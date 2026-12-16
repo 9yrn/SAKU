@@ -17,9 +17,13 @@ import type {
   EmailAccountInput,
   EmailAccountSummary,
   EmailSyncResponse,
+  LocalRuntimeProgress,
+  LocalRuntimeStatus,
+  LocalSetupResult,
   PersonaDoc,
   QuickAccessStatus,
   RoutingConfig,
+  SemanticEmbeddingStatus,
   StreamEventPayload,
   SyncResult,
   UiPrefs,
@@ -189,6 +193,18 @@ export const api = {
     invoke<[ConsolidationReport, AgentLearningState]>("consolidate_agent_playbook", {
       avatarId,
     }),
+  getSemanticEmbeddingStatus: () =>
+    invoke<SemanticEmbeddingStatus>("get_semantic_embedding_status"),
+  installSemanticEmbeddings: () =>
+    invoke<SemanticEmbeddingStatus>("install_semantic_embeddings"),
+  getLocalRuntimeStatus: () => invoke<LocalRuntimeStatus>("get_local_runtime_status"),
+  setupLocalModel: (modelId?: string) =>
+    invoke<LocalSetupResult>("setup_local_model", { modelId: modelId ?? null }),
+  stopLocalRuntime: () => invoke<LocalRuntimeStatus>("stop_local_runtime"),
+  onLocalRuntimeProgress: (
+    handler: (payload: LocalRuntimeProgress) => void,
+  ): Promise<UnlistenFn> =>
+    listen<LocalRuntimeProgress>("saku://local-runtime-progress", (e) => handler(e.payload)),
   onChatStream: (handler: (payload: StreamEventPayload) => void): Promise<UnlistenFn> =>
     listen<StreamEventPayload>("saku://chat-stream", (e) => handler(e.payload)),
 };
