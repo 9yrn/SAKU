@@ -16,28 +16,28 @@ HERE = Path(__file__).resolve().parent
 s = Scene()
 top = s.title(
     "SAKU  ·  Local-First Architecture",
-    "React UI  ->  Tauri IPC  ->  Rust RAG, Vault & Connector Engine  ->  Local Storage & BYOK LLMs",
+    "Responsive Studio UI  ->  Tauri IPC & Tool Gate  ->  Rust Local AI, RAG, Vault & MCP Engine  ->  On-Device Storage & APIs",
 )
 s.legend(40, top + 20, ["built", "external"])
 
 # Layer 0: Desktop UI
-s.box("ui_main", 0, 0, 260, 72, "Main Window\nTabs, Split, Vault, Sources", "entry")
-s.box("ui_quick", 0, 0, 260, 72, "Quick SAKU\nMenu Bar & Option+Space", "entry")
+s.box("ui_main", 0, 0, 280, 72, "Responsive Studio UI\nHome, Split Chat, Vault, Sources", "entry")
+s.box("ui_quick", 0, 0, 280, 72, "Quick SAKU\nMenu Bar & Option+Space", "entry")
 
 # Layer 1: Tauri IPC Bridge
-s.box("ipc", 0, 0, 260, 96, "Tauri v2 Orchestrator\nIPC, Parallel RAG + Web", "gate")
+s.box("ipc", 0, 0, 280, 96, "Tauri v2 Orchestrator\nIPC, Parallel RAG+Web, Tool Gate", "gate")
 
 # Layer 2: Rust Engine (top -> bottom aligned with planar targets)
-s.box("llm", 0, 0, 280, 72, "LLM & Learning\nPrompt Cache + ACE Playbook", "service")
-s.box("rag", 0, 0, 280, 72, "Hybrid RAG Engine\nFTS5 + Vector + Query Cache", "focus")
-s.box("vault", 0, 0, 280, 72, "Vault & Lock\nPBKDF2 + 30d Trash + Watcher", "service")
-s.box("ingest", 0, 0, 280, 72, "Connectors & Web\nIMAPS, RSS, ICS, Open-Meteo", "service")
+s.box("llm", 0, 0, 320, 72, "LLM, Local AI & Personas\nQwen3 (llama-server) · Voices · ACE", "service")
+s.box("rag", 0, 0, 320, 72, "Hybrid RAG & Embeddings\nFTS5 + potion-base-8M + Cache", "focus")
+s.box("vault", 0, 0, 320, 72, "Vault, Lock & Keychain\nPBKDF2 + 30d Trash + Secrets", "service")
+s.box("ingest", 0, 0, 320, 72, "Connectors, OS & MCP\nIMAPS, Calendar, saku://clip, Web", "service")
 
 # Layer 3: Local Storage & External Providers
-s.box("providers", 0, 0, 280, 72, "AI Providers (BYOK)\nOllama, Gemini, OpenAI, Claude", "outside", "external")
-s.box("sqlite", 0, 0, 280, 72, "SQLite WAL (0600)\nFTS5, Vectors, Keys, Traces", "store")
-s.box("fs_vault", 0, 0, 280, 72, "Context Vault\n00-inbox .. 05-agents + .trash", "store")
-s.box("web_ext", 0, 0, 280, 72, "Web & Mail\nIMAP TLS, DDG, Wiki, Weather", "outside", "external")
+s.box("providers", 0, 0, 320, 72, "Cloud & Local APIs\nOllama · Gemini · OpenAI · Claude", "outside", "external")
+s.box("sqlite", 0, 0, 320, 72, "SQLite WAL (0600) + Keychain\nFTS5, Vectors, Sessions, Traces", "store")
+s.box("fs_vault", 0, 0, 320, 72, "Context Vault\n00-inbox .. 05-agents + .trash", "store")
+s.box("web_ext", 0, 0, 320, 72, "Web, Mail & MCP Tools\nIMAPS, DDG, Wiki, Weather, MCP", "outside", "external")
 
 # Wires
 s.connect("w_main_ipc", "ui_main", "ipc", "invoke")
@@ -46,15 +46,15 @@ s.connect("w_quick_ipc", "ui_quick", "ipc", "quick chat")
 s.connect("w_ipc_llm", "ipc", "llm", "stream", sides=("right", "left"))
 s.connect("w_ipc_rag", "ipc", "rag", "retrieve", sides=("right", "left"))
 s.connect("w_ipc_vault", "ipc", "vault", "files / lock", sides=("right", "left"))
-s.connect("w_ipc_ingest", "ipc", "ingest", "sync / web", sides=("right", "left"))
+s.connect("w_ipc_ingest", "ipc", "ingest", "sync / tools", sides=("right", "left"))
 
-s.connect("w_llm_prov", "llm", "providers", "stream")
-s.connect("w_llm_sql", "llm", "sqlite", "playbook", style="dashed")
-s.connect("w_rag_sql", "rag", "sqlite", "FTS5 + cos")
-s.connect("w_vault_sql", "vault", "sqlite", "index", style="dashed")
+s.connect("w_llm_prov", "llm", "providers", "HTTPS / local")
+s.connect("w_llm_sql", "llm", "sqlite", "playbook / cache", style="dashed")
+s.connect("w_rag_sql", "rag", "sqlite", "FTS5 + vectors")
+s.connect("w_vault_sql", "vault", "sqlite", "index / keys", style="dashed")
 s.connect("w_vault_fs", "vault", "fs_vault", "read / write")
 s.connect("w_ingest_fs", "ingest", "fs_vault", "sync md", style="dashed")
-s.connect("w_ingest_web", "ingest", "web_ext", "TLS / HTTP")
+s.connect("w_ingest_web", "ingest", "web_ext", "TLS / MCP / HTTP")
 
 s.arrange(
     [
@@ -66,20 +66,20 @@ s.arrange(
     40,
     top + 130,
     direction="right",
-    gap=250,
+    gap=280,
     spread=120,
 )
 
 # Vertically center Desktop UI and Orchestrator against the 4-box core stack
 s.move("ui_main", 40, 478)
 s.move("ui_quick", 40, 670)
-s.move("ipc", 550, 562)
+s.move("ipc", 600, 562)
 
 s.zone_around(
     "z_ui",
     ["ui_main", "ui_quick"],
     "Desktop UI",
-    "React 18 + Vite + 5 Companions",
+    "React 18 + Vite + Motion + 5 Companions",
     pad=24,
     kind="entry",
 )

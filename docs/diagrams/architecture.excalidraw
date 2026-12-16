@@ -43,7 +43,7 @@
    "type": "text",
    "x": 40,
    "y": 42.8,
-   "width": 654.8699999999997,
+   "width": 835.7699999999994,
    "height": 17.25,
    "angle": 0,
    "strokeColor": "#495057",
@@ -63,8 +63,8 @@
    "updated": 1,
    "link": null,
    "locked": false,
-   "text": "React UI  ->  Tauri IPC  ->  Rust RAG, Vault & Connector Engine  ->  Local Storage & BYOK LLMs",
-   "originalText": "React UI  ->  Tauri IPC  ->  Rust RAG, Vault & Connector Engine  ->  Local Storage & BYOK LLMs",
+   "text": "Responsive Studio UI  ->  Tauri IPC & Tool Gate  ->  Rust Local AI, RAG, Vault & MCP Engine  ->  On-Device Storage & APIs",
+   "originalText": "Responsive Studio UI  ->  Tauri IPC & Tool Gate  ->  Rust Local AI, RAG, Vault & MCP Engine  ->  On-Device Storage & APIs",
    "fontSize": 15,
    "fontFamily": 2,
    "textAlign": "left",
@@ -204,7 +204,7 @@
    "type": "rectangle",
    "x": 16.0,
    "y": 399.45,
-   "width": 308.0,
+   "width": 328.0,
    "height": 366.55,
    "angle": 0,
    "strokeColor": "#74c0fc",
@@ -267,7 +267,7 @@
    "type": "text",
    "x": 40.0,
    "y": 444.75,
-   "width": 216.78000000000003,
+   "width": 278.89500000000015,
    "height": 17.25,
    "angle": 0,
    "strokeColor": "#495057",
@@ -287,8 +287,8 @@
    "updated": 1,
    "link": null,
    "locked": false,
-   "text": "React 18 + Vite + 5 Companions",
-   "originalText": "React 18 + Vite + 5 Companions",
+   "text": "React 18 + Vite + Motion + 5 Companions",
+   "originalText": "React 18 + Vite + Motion + 5 Companions",
    "fontSize": 15,
    "fontFamily": 2,
    "textAlign": "left",
@@ -302,7 +302,7 @@
    "type": "rectangle",
    "x": 40.0,
    "y": 478.0,
-   "width": 260,
+   "width": 280,
    "height": 72,
    "angle": 0,
    "strokeColor": "#1864ab",
@@ -337,9 +337,9 @@
   {
    "id": "ui_main__label",
    "type": "text",
-   "x": 69.84449999999998,
+   "x": 55.755499999999955,
    "y": 494.45,
-   "width": 200.31100000000004,
+   "width": 248.4890000000001,
    "height": 39.099999999999994,
    "angle": 0,
    "strokeColor": "#1e1e1e",
@@ -359,8 +359,8 @@
    "updated": 1,
    "link": null,
    "locked": false,
-   "text": "Main Window\nTabs, Split, Vault, Sources",
-   "originalText": "Main Window\nTabs, Split, Vault, Sources",
+   "text": "Responsive Studio UI\nHome, Split Chat, Vault, Sources",
+   "originalText": "Responsive Studio UI\nHome, Split Chat, Vault, Sources",
    "fontSize": 17,
    "fontFamily": 2,
    "textAlign": "center",
@@ -374,7 +374,7 @@
    "type": "rectangle",
    "x": 40.0,
    "y": 670.0,
-   "width": 260,
+   "width": 280,
    "height": 72,
    "angle": 0,
    "strokeColor": "#1864ab",
@@ -409,7 +409,7 @@
   {
    "id": "ui_quick__label",
    "type": "text",
-   "x": 68.65449999999998,
+   "x": 78.65449999999998,
    "y": 686.45,
    "width": 202.69100000000003,
    "height": 39.099999999999994,
@@ -444,9 +444,9 @@
   {
    "id": "ipc",
    "type": "rectangle",
-   "x": 550.0,
+   "x": 600.0,
    "y": 562.0,
-   "width": 260,
+   "width": 280,
    "height": 96,
    "angle": 0,
    "strokeColor": "#8a6d00",
@@ -501,9 +501,9 @@
   {
    "id": "ipc__label",
    "type": "text",
-   "x": 584.817,
+   "x": 607.4934999999999,
    "y": 590.45,
-   "width": 190.36600000000007,
+   "width": 265.0130000000001,
    "height": 39.099999999999994,
    "angle": 0,
    "strokeColor": "#1e1e1e",
@@ -523,8 +523,8 @@
    "updated": 1,
    "link": null,
    "locked": false,
-   "text": "Tauri v2 Orchestrator\nIPC, Parallel RAG + Web",
-   "originalText": "Tauri v2 Orchestrator\nIPC, Parallel RAG + Web",
+   "text": "Tauri v2 Orchestrator\nIPC, Parallel RAG+Web, Tool Gate",
+   "originalText": "Tauri v2 Orchestrator\nIPC, Parallel RAG+Web, Tool Gate",
    "fontSize": 17,
    "fontFamily": 2,
    "textAlign": "center",
@@ -536,9 +536,9 @@
   {
    "id": "z_core",
    "type": "rectangle",
-   "x": 1036.0,
+   "x": 1136.0,
    "y": 207.5,
-   "width": 328.0,
+   "width": 368.0,
    "height": 750.55,
    "angle": 0,
    "strokeColor": "#63e6be",
@@ -564,7 +564,7 @@
   {
    "id": "z_core__title",
    "type": "text",
-   "x": 1060.0,
+   "x": 1160.0,
    "y": 223.5,
    "width": 220.0440000000001,
    "height": 25.299999999999997,
@@ -599,7 +599,7 @@
   {
    "id": "z_core__note",
    "type": "text",
-   "x": 1060.0,
+   "x": 1160.0,
    "y": 252.8,
    "width": 265.1250000000001,
    "height": 17.25,
@@ -634,9 +634,9 @@
   {
    "id": "llm",
    "type": "rectangle",
-   "x": 1060.0,
+   "x": 1160.0,
    "y": 286.05,
-   "width": 280,
+   "width": 320,
    "height": 72,
    "angle": 0,
    "strokeColor": "#087f5b",
@@ -679,9 +679,9 @@
   {
    "id": "llm__label",
    "type": "text",
-   "x": 1081.187,
+   "x": 1175.3215,
    "y": 302.5,
-   "width": 237.62600000000003,
+   "width": 289.3570000000001,
    "height": 39.099999999999994,
    "angle": 0,
    "strokeColor": "#1e1e1e",
@@ -701,8 +701,8 @@
    "updated": 1,
    "link": null,
    "locked": false,
-   "text": "LLM & Learning\nPrompt Cache + ACE Playbook",
-   "originalText": "LLM & Learning\nPrompt Cache + ACE Playbook",
+   "text": "LLM, Local AI & Personas\nQwen3 (llama-server) \u00b7 Voices \u00b7 ACE",
+   "originalText": "LLM, Local AI & Personas\nQwen3 (llama-server) \u00b7 Voices \u00b7 ACE",
    "fontSize": 17,
    "fontFamily": 2,
    "textAlign": "center",
@@ -714,9 +714,9 @@
   {
    "id": "rag",
    "type": "rectangle",
-   "x": 1060.0,
+   "x": 1160.0,
    "y": 478.04999999999995,
-   "width": 280,
+   "width": 320,
    "height": 72,
    "angle": 0,
    "strokeColor": "#a61e4d",
@@ -755,9 +755,9 @@
   {
    "id": "rag__label",
    "type": "text",
-   "x": 1085.199,
+   "x": 1196.223,
    "y": 494.49999999999994,
-   "width": 229.60200000000006,
+   "width": 247.5540000000001,
    "height": 39.099999999999994,
    "angle": 0,
    "strokeColor": "#1e1e1e",
@@ -777,8 +777,8 @@
    "updated": 1,
    "link": null,
    "locked": false,
-   "text": "Hybrid RAG Engine\nFTS5 + Vector + Query Cache",
-   "originalText": "Hybrid RAG Engine\nFTS5 + Vector + Query Cache",
+   "text": "Hybrid RAG & Embeddings\nFTS5 + potion-base-8M + Cache",
+   "originalText": "Hybrid RAG & Embeddings\nFTS5 + potion-base-8M + Cache",
    "fontSize": 17,
    "fontFamily": 2,
    "textAlign": "center",
@@ -790,9 +790,9 @@
   {
    "id": "vault",
    "type": "rectangle",
-   "x": 1060.0,
+   "x": 1160.0,
    "y": 670.05,
-   "width": 280,
+   "width": 320,
    "height": 72,
    "angle": 0,
    "strokeColor": "#087f5b",
@@ -835,9 +835,9 @@
   {
    "id": "vault__label",
    "type": "text",
-   "x": 1077.6425,
+   "x": 1200.473,
    "y": 686.5,
-   "width": 244.71500000000003,
+   "width": 239.054,
    "height": 39.099999999999994,
    "angle": 0,
    "strokeColor": "#1e1e1e",
@@ -857,8 +857,8 @@
    "updated": 1,
    "link": null,
    "locked": false,
-   "text": "Vault & Lock\nPBKDF2 + 30d Trash + Watcher",
-   "originalText": "Vault & Lock\nPBKDF2 + 30d Trash + Watcher",
+   "text": "Vault, Lock & Keychain\nPBKDF2 + 30d Trash + Secrets",
+   "originalText": "Vault, Lock & Keychain\nPBKDF2 + 30d Trash + Secrets",
    "fontSize": 17,
    "fontFamily": 2,
    "textAlign": "center",
@@ -870,9 +870,9 @@
   {
    "id": "ingest",
    "type": "rectangle",
-   "x": 1060.0,
+   "x": 1160.0,
    "y": 862.05,
-   "width": 280,
+   "width": 320,
    "height": 72,
    "angle": 0,
    "strokeColor": "#087f5b",
@@ -915,9 +915,9 @@
   {
    "id": "ingest__label",
    "type": "text",
-   "x": 1080.4814999999999,
+   "x": 1189.6185,
    "y": 878.5,
-   "width": 239.03700000000012,
+   "width": 260.7630000000001,
    "height": 39.099999999999994,
    "angle": 0,
    "strokeColor": "#1e1e1e",
@@ -937,8 +937,8 @@
    "updated": 1,
    "link": null,
    "locked": false,
-   "text": "Connectors & Web\nIMAPS, RSS, ICS, Open-Meteo",
-   "originalText": "Connectors & Web\nIMAPS, RSS, ICS, Open-Meteo",
+   "text": "Connectors, OS & MCP\nIMAPS, Calendar, saku://clip, Web",
+   "originalText": "Connectors, OS & MCP\nIMAPS, Calendar, saku://clip, Web",
    "fontSize": 17,
    "fontFamily": 2,
    "textAlign": "center",
@@ -950,9 +950,9 @@
   {
    "id": "providers",
    "type": "rectangle",
-   "x": 1590.0,
+   "x": 1760.0,
    "y": 286.04999999999995,
-   "width": 280,
+   "width": 320,
    "height": 72,
    "angle": 0,
    "strokeColor": "#862e9c",
@@ -987,9 +987,9 @@
   {
    "id": "providers__label",
    "type": "text",
-   "x": 1606.2314999999999,
+   "x": 1780.4215,
    "y": 302.49999999999994,
-   "width": 247.53700000000012,
+   "width": 279.1570000000001,
    "height": 39.099999999999994,
    "angle": 0,
    "strokeColor": "#1e1e1e",
@@ -1009,8 +1009,8 @@
    "updated": 1,
    "link": null,
    "locked": false,
-   "text": "AI Providers (BYOK)\nOllama, Gemini, OpenAI, Claude",
-   "originalText": "AI Providers (BYOK)\nOllama, Gemini, OpenAI, Claude",
+   "text": "Cloud & Local APIs\nOllama \u00b7 Gemini \u00b7 OpenAI \u00b7 Claude",
+   "originalText": "Cloud & Local APIs\nOllama \u00b7 Gemini \u00b7 OpenAI \u00b7 Claude",
    "fontSize": 17,
    "fontFamily": 2,
    "textAlign": "center",
@@ -1022,9 +1022,9 @@
   {
    "id": "z_store",
    "type": "rectangle",
-   "x": 1566.0,
+   "x": 1736.0,
    "y": 399.49999999999994,
-   "width": 328.0,
+   "width": 368.0,
    "height": 462.55,
    "angle": 0,
    "strokeColor": "#ffc078",
@@ -1050,7 +1050,7 @@
   {
    "id": "z_store__title",
    "type": "text",
-   "x": 1590.0,
+   "x": 1760.0,
    "y": 415.49999999999994,
    "width": 135.74,
    "height": 25.299999999999997,
@@ -1085,7 +1085,7 @@
   {
    "id": "z_store__note",
    "type": "text",
-   "x": 1590.0,
+   "x": 1760.0,
    "y": 444.79999999999995,
    "width": 107.55000000000001,
    "height": 17.25,
@@ -1120,9 +1120,9 @@
   {
    "id": "sqlite",
    "type": "rectangle",
-   "x": 1590.0,
+   "x": 1760.0,
    "y": 478.04999999999995,
-   "width": 280,
+   "width": 320,
    "height": 72,
    "angle": 0,
    "strokeColor": "#d9480f",
@@ -1165,9 +1165,9 @@
   {
    "id": "sqlite__label",
    "type": "text",
-   "x": 1621.353,
+   "x": 1795.764,
    "y": 494.49999999999994,
-   "width": 217.29400000000007,
+   "width": 248.47200000000007,
    "height": 39.099999999999994,
    "angle": 0,
    "strokeColor": "#1e1e1e",
@@ -1187,8 +1187,8 @@
    "updated": 1,
    "link": null,
    "locked": false,
-   "text": "SQLite WAL (0600)\nFTS5, Vectors, Keys, Traces",
-   "originalText": "SQLite WAL (0600)\nFTS5, Vectors, Keys, Traces",
+   "text": "SQLite WAL (0600) + Keychain\nFTS5, Vectors, Sessions, Traces",
+   "originalText": "SQLite WAL (0600) + Keychain\nFTS5, Vectors, Sessions, Traces",
    "fontSize": 17,
    "fontFamily": 2,
    "textAlign": "center",
@@ -1200,9 +1200,9 @@
   {
    "id": "fs_vault",
    "type": "rectangle",
-   "x": 1590.0,
+   "x": 1760.0,
    "y": 766.05,
-   "width": 280,
+   "width": 320,
    "height": 72,
    "angle": 0,
    "strokeColor": "#d9480f",
@@ -1241,7 +1241,7 @@
   {
    "id": "fs_vault__label",
    "type": "text",
-   "x": 1619.2024999999999,
+   "x": 1809.2024999999999,
    "y": 782.5,
    "width": 221.5950000000001,
    "height": 39.099999999999994,
@@ -1276,9 +1276,9 @@
   {
    "id": "web_ext",
    "type": "rectangle",
-   "x": 1590.0,
+   "x": 1760.0,
    "y": 958.05,
-   "width": 280,
+   "width": 320,
    "height": 72,
    "angle": 0,
    "strokeColor": "#862e9c",
@@ -1313,9 +1313,9 @@
   {
    "id": "web_ext__label",
    "type": "text",
-   "x": 1610.031,
+   "x": 1788.7005,
    "y": 974.5,
-   "width": 239.93800000000005,
+   "width": 262.5990000000001,
    "height": 39.099999999999994,
    "angle": 0,
    "strokeColor": "#1e1e1e",
@@ -1335,8 +1335,8 @@
    "updated": 1,
    "link": null,
    "locked": false,
-   "text": "Web & Mail\nIMAP TLS, DDG, Wiki, Weather",
-   "originalText": "Web & Mail\nIMAP TLS, DDG, Wiki, Weather",
+   "text": "Web, Mail & MCP Tools\nIMAPS, DDG, Wiki, Weather, MCP",
+   "originalText": "Web, Mail & MCP Tools\nIMAPS, DDG, Wiki, Weather, MCP",
    "fontSize": 17,
    "fontFamily": 2,
    "textAlign": "center",
@@ -1348,9 +1348,9 @@
   {
    "id": "w_main_ipc",
    "type": "arrow",
-   "x": 300.0,
+   "x": 320.0,
    "y": 514.0,
-   "width": 250.0,
+   "width": 280.0,
    "height": 80.0,
    "angle": 0,
    "strokeColor": "#495057",
@@ -1381,27 +1381,27 @@
      0.0
     ],
     [
-     76.21,
+     91.21,
      0.0
     ],
     [
-     78.21,
+     93.21,
      0.0
     ],
     [
-     105.0,
+     120.0,
      0.0
     ],
     [
-     210.0,
+     240.0,
      0.0
     ],
     [
-     210.0,
+     240.0,
      80.0
     ],
     [
-     250.0,
+     280.0,
      80.0
     ]
    ],
@@ -1423,7 +1423,7 @@
   {
    "id": "w_main_ipc__label",
    "type": "text",
-   "x": 386.215,
+   "x": 421.215,
    "y": 506.525,
    "width": 37.57,
    "height": 14.95,
@@ -1454,14 +1454,14 @@
    "containerId": "w_main_ipc",
    "lineHeight": 1.15,
    "autoResize": true,
-   "labelPosition": 0.3182
+   "labelPosition": 0.3333
   },
   {
    "id": "w_quick_ipc",
    "type": "arrow",
-   "x": 300.0,
+   "x": 320.0,
    "y": 706.0,
-   "width": 250.0,
+   "width": 280.0,
    "height": 80.0,
    "angle": 0,
    "strokeColor": "#495057",
@@ -1492,27 +1492,27 @@
      0.0
     ],
     [
-     65.74,
+     80.74,
      0.0
     ],
     [
-     67.74,
+     82.74,
      0.0
     ],
     [
-     105.0,
+     120.0,
      0.0
     ],
     [
-     210.0,
+     240.0,
      0.0
     ],
     [
-     210.0,
+     240.0,
      -80.0
     ],
     [
-     250.0,
+     280.0,
      -80.0
     ]
    ],
@@ -1534,7 +1534,7 @@
   {
    "id": "w_quick_ipc__label",
    "type": "text",
-   "x": 375.73699999999997,
+   "x": 410.73699999999997,
    "y": 698.525,
    "width": 58.52600000000001,
    "height": 14.95,
@@ -1565,14 +1565,14 @@
    "containerId": "w_quick_ipc",
    "lineHeight": 1.15,
    "autoResize": true,
-   "labelPosition": 0.3182
+   "labelPosition": 0.3333
   },
   {
    "id": "w_ipc_llm",
    "type": "arrow",
-   "x": 810.0,
+   "x": 880.0,
    "y": 581.2,
-   "width": 250.0,
+   "width": 280.0,
    "height": 259.15,
    "angle": 0,
    "strokeColor": "#495057",
@@ -1608,14 +1608,22 @@
     ],
     [
      20.0,
-     -129.57
-    ],
-    [
-     20.0,
      -259.15
     ],
     [
-     250.0,
+     140.0,
+     -259.15
+    ],
+    [
+     167.86,
+     -259.15
+    ],
+    [
+     169.86,
+     -259.15
+    ],
+    [
+     280.0,
      -259.15
     ]
    ],
@@ -1637,8 +1645,8 @@
   {
    "id": "w_ipc_llm__label",
    "type": "text",
-   "x": 810.136,
-   "y": 444.15000000000003,
+   "x": 1000.136,
+   "y": 314.57500000000005,
    "width": 39.728,
    "height": 14.95,
    "angle": 0,
@@ -1668,14 +1676,14 @@
    "containerId": "w_ipc_llm",
    "lineHeight": 1.15,
    "autoResize": true,
-   "labelPosition": 0.2938
+   "labelPosition": 0.7403
   },
   {
    "id": "w_ipc_rag",
    "type": "arrow",
-   "x": 810.0,
+   "x": 880.0,
    "y": 600.4,
-   "width": 250.0,
+   "width": 280.0,
    "height": 86.35,
    "angle": 0,
    "strokeColor": "#495057",
@@ -1706,27 +1714,27 @@
      0.0
     ],
     [
-     119.0,
+     137.88,
      0.0
     ],
     [
-     119.0,
+     137.88,
      -86.35
     ],
     [
-     174.5,
+     198.94,
      -86.35
     ],
     [
-     204.17,
+     228.61,
      -86.35
     ],
     [
-     206.17,
+     230.61,
      -86.35
     ],
     [
-     250.0,
+     280.0,
      -86.35
     ]
    ],
@@ -1748,7 +1756,7 @@
   {
    "id": "w_ipc_rag__label",
    "type": "text",
-   "x": 962.829,
+   "x": 1057.269,
    "y": 506.57499999999993,
    "width": 43.342,
    "height": 14.95,
@@ -1779,14 +1787,14 @@
    "containerId": "w_ipc_rag",
    "lineHeight": 1.15,
    "autoResize": true,
-   "labelPosition": 0.7755
+   "labelPosition": 0.7787
   },
   {
    "id": "w_ipc_vault",
    "type": "arrow",
-   "x": 810.0,
+   "x": 880.0,
    "y": 619.6,
-   "width": 250.0,
+   "width": 280.0,
    "height": 86.45,
    "angle": 0,
    "strokeColor": "#495057",
@@ -1817,27 +1825,27 @@
      0.0
     ],
     [
-     66.47,
+     81.47,
      0.0
     ],
     [
-     68.47,
+     83.47,
      0.0
     ],
     [
-     105.0,
+     120.0,
      0.0
     ],
     [
-     210.0,
+     240.0,
      0.0
     ],
     [
-     210.0,
+     240.0,
      86.45
     ],
     [
-     250.0,
+     280.0,
      86.45
     ]
    ],
@@ -1859,7 +1867,7 @@
   {
    "id": "w_ipc_vault__label",
    "type": "text",
-   "x": 886.465,
+   "x": 971.465,
    "y": 612.125,
    "width": 57.07000000000001,
    "height": 14.95,
@@ -1890,14 +1898,14 @@
    "containerId": "w_ipc_vault",
    "lineHeight": 1.15,
    "autoResize": true,
-   "labelPosition": 0.3121
+   "labelPosition": 0.3275
   },
   {
    "id": "w_ipc_ingest",
    "type": "arrow",
-   "x": 810.0,
+   "x": 880.0,
    "y": 638.8,
-   "width": 250.0,
+   "width": 280.0,
    "height": 259.25,
    "angle": 0,
    "strokeColor": "#495057",
@@ -1928,19 +1936,19 @@
      0.0
     ],
     [
-     119.0,
+     137.88,
      0.0
     ],
     [
-     119.0,
+     137.88,
      129.62
     ],
     [
-     119.0,
+     137.88,
      259.25
     ],
     [
-     250.0,
+     280.0,
      259.25
     ]
    ],
@@ -1962,9 +1970,9 @@
   {
    "id": "w_ipc_ingest__label",
    "type": "text",
-   "x": 898.294,
+   "x": 985.367,
    "y": 760.9499999999999,
-   "width": 61.412000000000006,
+   "width": 65.02600000000001,
    "height": 14.95,
    "angle": 0,
    "strokeColor": "#343a40",
@@ -1984,8 +1992,8 @@
    "updated": 1,
    "link": null,
    "locked": false,
-   "text": "sync / web",
-   "originalText": "sync / web",
+   "text": "sync / tools",
+   "originalText": "sync / tools",
    "fontSize": 13,
    "fontFamily": 2,
    "textAlign": "center",
@@ -1993,14 +2001,14 @@
    "containerId": "w_ipc_ingest",
    "lineHeight": 1.15,
    "autoResize": true,
-   "labelPosition": 0.4882
+   "labelPosition": 0.4961
   },
   {
    "id": "w_llm_prov",
    "type": "arrow",
-   "x": 1340.0,
+   "x": 1480.0,
    "y": 310.05,
-   "width": 250.0,
+   "width": 280.0,
    "height": 12.0,
    "angle": 0,
    "strokeColor": "#495057",
@@ -2031,27 +2039,27 @@
      0.0
     ],
     [
-     75.14,
+     69.91,
      0.0
     ],
     [
-     77.14,
+     71.91,
      0.0
     ],
     [
-     105.0,
+     120.0,
      0.0
     ],
     [
-     210.0,
+     240.0,
      0.0
     ],
     [
-     210.0,
+     240.0,
      12.0
     ],
     [
-     250.0,
+     280.0,
      12.0
     ]
    ],
@@ -2073,9 +2081,9 @@
   {
    "id": "w_llm_prov__label",
    "type": "text",
-   "x": 1425.136,
+   "x": 1559.908,
    "y": 302.575,
-   "width": 39.728,
+   "width": 80.18400000000001,
    "height": 14.95,
    "angle": 0,
    "strokeColor": "#343a40",
@@ -2095,8 +2103,8 @@
    "updated": 1,
    "link": null,
    "locked": false,
-   "text": "stream",
-   "originalText": "stream",
+   "text": "HTTPS / local",
+   "originalText": "HTTPS / local",
    "fontSize": 13,
    "fontFamily": 2,
    "textAlign": "center",
@@ -2104,14 +2112,14 @@
    "containerId": "w_llm_prov",
    "lineHeight": 1.15,
    "autoResize": true,
-   "labelPosition": 0.4008
+   "labelPosition": 0.411
   },
   {
    "id": "w_llm_sql",
    "type": "arrow",
-   "x": 1340.0,
+   "x": 1480.0,
    "y": 334.05,
-   "width": 250.0,
+   "width": 280.0,
    "height": 162.0,
    "angle": 0,
    "strokeColor": "#495057",
@@ -2142,27 +2150,27 @@
      0.0
     ],
     [
-     68.99,
+     61.22,
      0.0
     ],
     [
-     70.99,
+     63.22,
      0.0
     ],
     [
-     105.0,
+     120.0,
      0.0
     ],
     [
-     210.0,
+     240.0,
      0.0
     ],
     [
-     210.0,
+     240.0,
      162.0
     ],
     [
-     250.0,
+     280.0,
      162.0
     ]
    ],
@@ -2184,9 +2192,9 @@
   {
    "id": "w_llm_sql__label",
    "type": "text",
-   "x": 1418.987,
+   "x": 1551.224,
    "y": 326.575,
-   "width": 52.02600000000001,
+   "width": 97.55200000000004,
    "height": 14.95,
    "angle": 0,
    "strokeColor": "#343a40",
@@ -2206,8 +2214,8 @@
    "updated": 1,
    "link": null,
    "locked": false,
-   "text": "playbook",
-   "originalText": "playbook",
+   "text": "playbook / cache",
+   "originalText": "playbook / cache",
    "fontSize": 13,
    "fontFamily": 2,
    "textAlign": "center",
@@ -2215,14 +2223,14 @@
    "containerId": "w_llm_sql",
    "lineHeight": 1.15,
    "autoResize": true,
-   "labelPosition": 0.2549
+   "labelPosition": 0.2715
   },
   {
    "id": "w_rag_sql",
    "type": "arrow",
-   "x": 1340.0,
+   "x": 1480.0,
    "y": 514.05,
-   "width": 250.0,
+   "width": 280.0,
    "height": 0.0,
    "angle": 0,
    "strokeColor": "#495057",
@@ -2253,11 +2261,11 @@
      0.0
     ],
     [
-     115.0,
+     130.0,
      0.0
     ],
     [
-     250.0,
+     280.0,
      0.0
     ]
    ],
@@ -2279,9 +2287,9 @@
   {
    "id": "w_rag_sql__label",
    "type": "text",
-   "x": 1421.5835,
+   "x": 1565.748,
    "y": 506.57499999999993,
-   "width": 66.83300000000001,
+   "width": 88.504,
    "height": 14.95,
    "angle": 0,
    "strokeColor": "#343a40",
@@ -2301,8 +2309,8 @@
    "updated": 1,
    "link": null,
    "locked": false,
-   "text": "FTS5 + cos",
-   "originalText": "FTS5 + cos",
+   "text": "FTS5 + vectors",
+   "originalText": "FTS5 + vectors",
    "fontSize": 13,
    "fontFamily": 2,
    "textAlign": "center",
@@ -2310,14 +2318,14 @@
    "containerId": "w_rag_sql",
    "lineHeight": 1.15,
    "autoResize": true,
-   "labelPosition": 0.46
+   "labelPosition": 0.4643
   },
   {
    "id": "w_vault_sql",
    "type": "arrow",
-   "x": 1340.0,
+   "x": 1480.0,
    "y": 694.05,
-   "width": 250.0,
+   "width": 280.0,
    "height": 162.0,
    "angle": 0,
    "strokeColor": "#495057",
@@ -2348,27 +2356,27 @@
      0.0
     ],
     [
-     79.46,
+     75.68,
      0.0
     ],
     [
-     81.46,
+     77.68,
      0.0
     ],
     [
-     105.0,
+     120.0,
      0.0
     ],
     [
-     210.0,
+     240.0,
      0.0
     ],
     [
-     210.0,
+     240.0,
      -162.0
     ],
     [
-     250.0,
+     280.0,
      -162.0
     ]
    ],
@@ -2390,9 +2398,9 @@
   {
    "id": "w_vault_sql__label",
    "type": "text",
-   "x": 1429.465,
+   "x": 1565.68,
    "y": 686.5749999999999,
-   "width": 31.07,
+   "width": 68.64,
    "height": 14.95,
    "angle": 0,
    "strokeColor": "#343a40",
@@ -2412,8 +2420,8 @@
    "updated": 1,
    "link": null,
    "locked": false,
-   "text": "index",
-   "originalText": "index",
+   "text": "index / keys",
+   "originalText": "index / keys",
    "fontSize": 13,
    "fontFamily": 2,
    "textAlign": "center",
@@ -2421,14 +2429,14 @@
    "containerId": "w_vault_sql",
    "lineHeight": 1.15,
    "autoResize": true,
-   "labelPosition": 0.2549
+   "labelPosition": 0.2715
   },
   {
    "id": "w_vault_fs",
    "type": "arrow",
-   "x": 1340.0,
+   "x": 1480.0,
    "y": 718.05,
-   "width": 250.0,
+   "width": 280.0,
    "height": 72.0,
    "angle": 0,
    "strokeColor": "#495057",
@@ -2459,27 +2467,27 @@
      0.0
     ],
     [
-     62.85,
+     77.85,
      0.0
     ],
     [
-     64.85,
+     79.85,
      0.0
     ],
     [
-     105.0,
+     120.0,
      0.0
     ],
     [
-     210.0,
+     240.0,
      0.0
     ],
     [
-     210.0,
+     240.0,
      72.0
     ],
     [
-     250.0,
+     280.0,
      72.0
     ]
    ],
@@ -2501,7 +2509,7 @@
   {
    "id": "w_vault_fs__label",
    "type": "text",
-   "x": 1412.851,
+   "x": 1567.851,
    "y": 710.5749999999999,
    "width": 64.298,
    "height": 14.95,
@@ -2532,14 +2540,14 @@
    "containerId": "w_vault_fs",
    "lineHeight": 1.15,
    "autoResize": true,
-   "labelPosition": 0.3261
+   "labelPosition": 0.3409
   },
   {
    "id": "w_ingest_fs",
    "type": "arrow",
-   "x": 1340.0,
+   "x": 1480.0,
    "y": 886.05,
-   "width": 250.0,
+   "width": 280.0,
    "height": 72.0,
    "angle": 0,
    "strokeColor": "#495057",
@@ -2570,27 +2578,27 @@
      0.0
     ],
     [
-     70.8,
+     85.8,
      0.0
     ],
     [
-     72.8,
+     87.8,
      0.0
     ],
     [
-     105.0,
+     120.0,
      0.0
     ],
     [
-     210.0,
+     240.0,
      0.0
     ],
     [
-     210.0,
+     240.0,
      -72.0
     ],
     [
-     250.0,
+     280.0,
      -72.0
     ]
    ],
@@ -2612,7 +2620,7 @@
   {
    "id": "w_ingest_fs__label",
    "type": "text",
-   "x": 1420.8005,
+   "x": 1575.8005,
    "y": 878.5749999999999,
    "width": 48.399,
    "height": 14.95,
@@ -2643,14 +2651,14 @@
    "containerId": "w_ingest_fs",
    "lineHeight": 1.15,
    "autoResize": true,
-   "labelPosition": 0.3261
+   "labelPosition": 0.3409
   },
   {
    "id": "w_ingest_web",
    "type": "arrow",
-   "x": 1340.0,
+   "x": 1480.0,
    "y": 910.05,
-   "width": 250.0,
+   "width": 280.0,
    "height": 84.0,
    "angle": 0,
    "strokeColor": "#495057",
@@ -2681,27 +2689,27 @@
      0.0
     ],
     [
-     60.69,
+     55.82,
      0.0
     ],
     [
-     62.69,
+     57.82,
      0.0
     ],
     [
-     105.0,
+     120.0,
      0.0
     ],
     [
-     210.0,
+     240.0,
      0.0
     ],
     [
-     210.0,
+     240.0,
      84.0
     ],
     [
-     250.0,
+     280.0,
      84.0
     ]
    ],
@@ -2723,9 +2731,9 @@
   {
    "id": "w_ingest_web__label",
    "type": "text",
-   "x": 1410.6865,
+   "x": 1545.8225,
    "y": 902.5749999999999,
-   "width": 68.627,
+   "width": 108.35500000000002,
    "height": 14.95,
    "angle": 0,
    "strokeColor": "#343a40",
@@ -2745,8 +2753,8 @@
    "updated": 1,
    "link": null,
    "locked": false,
-   "text": "TLS / HTTP",
-   "originalText": "TLS / HTTP",
+   "text": "TLS / MCP / HTTP",
+   "originalText": "TLS / MCP / HTTP",
    "fontSize": 13,
    "fontFamily": 2,
    "textAlign": "center",
@@ -2754,7 +2762,7 @@
    "containerId": "w_ingest_web",
    "lineHeight": 1.15,
    "autoResize": true,
-   "labelPosition": 0.3144
+   "labelPosition": 0.3297
   }
  ],
  "appState": {
