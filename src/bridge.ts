@@ -20,6 +20,8 @@ import type {
   LocalRuntimeProgress,
   LocalRuntimeStatus,
   LocalSetupResult,
+  McpServerConfig,
+  McpServerInput,
   PendingToolApproval,
   PersonaDoc,
   QuickAccessStatus,
@@ -212,6 +214,15 @@ export const api = {
     invoke<string>("resolve_tool_approval", { approvalId, approved }),
   onToolApproval: (handler: (payload: PendingToolApproval) => void): Promise<UnlistenFn> =>
     listen<PendingToolApproval>("saku://tool-approval", (e) => handler(e.payload)),
+  listMcpServers: () => invoke<McpServerConfig[]>("list_mcp_servers"),
+  saveMcpServer: (input: McpServerInput) =>
+    invoke<McpServerConfig[]>("save_mcp_server", { input }),
+  deleteMcpServer: (serverId: string) =>
+    invoke<McpServerConfig[]>("delete_mcp_server", { serverId }),
+  refreshMcpServerTools: (serverId: string) =>
+    invoke<McpServerConfig[]>("refresh_mcp_server_tools", { serverId }),
+  repinMcpServerSchema: (serverId: string) =>
+    invoke<McpServerConfig[]>("repin_mcp_server_schema", { serverId }),
   onChatStream: (handler: (payload: StreamEventPayload) => void): Promise<UnlistenFn> =>
     listen<StreamEventPayload>("saku://chat-stream", (e) => handler(e.payload)),
 };

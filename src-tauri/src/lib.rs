@@ -5,6 +5,7 @@ pub mod ingest;
 pub mod learning;
 pub mod llm;
 pub mod local_runtime;
+pub mod mcp;
 pub mod search;
 pub mod secrets;
 pub mod tools;
@@ -704,10 +705,110 @@ async fn resolve_tool_approval(
         return Ok(format!("Saved '{}' to {}.", rec.title, rec.bucket));
     }
 
+    if let Some(srv_id) = item.server_id.as_deref() {
+        let (server, token) = state.with_db(|conn| {
+            let servers = mcp::list_mcp_servers_from_db(conn)?;
+            let srv = servers
+                .into_iter()
+                .find(|s| s.id == srv_id)
+                .ok_or_else(|| format!("MCP server '{srv_id}' no longer exists."))?;
+            let tok = secrets::get_secret(conn, &format!("mcp_token:{srv_id}"))?;
+            Ok((srv, tok))
+        })?;
+        let raw_tool = tools::parse_mcp_namespaced_tool(&item.tool_name)
+            .map(|(_, t)| t)
+            .unwrap_or(item.tool_name.as_str());
+        return mcp::call_server_tool(&server, token.as_deref(), raw_tool, args).await;
+    }
+
     Err(format!(
         "No executor registered for approved tool '{}'.",
         item.tool_name
     ))
+}
+
+#[tauri::command]
+fn list_mcp_servers(state: State<AppState>) -> Result<Vec<mcp::McpServerConfig>, String> {
+    state.with_db(mcp::list_mcp_servers_from_db)
+}
+
+#[tauri::command]
+async fn save_mcp_server(
+    state: State<'_, AppState>,
+    input: mcp::McpServerInput,
+) -> Result<Vec<mcp::McpServerConfig>, String> {
+    let saved = state.with_db(|conn| mcp::save_mcp_server_to_db(conn, input))?;
+    refresh_mcp_server_tools_inner(&state, &saved.id, false).await
+}
+
+#[tauri::command]
+fn delete_mcp_server(
+    state: State<AppState>,
+    server_id: String,
+) -> Result<Vec<mcp::McpServerConfig>, String> {
+    state.with_db(|conn| mcp::delete_mcp_server_from_db(conn, server_id.trim()))
+}
+
+async fn refresh_mcp_server_tools_inner(
+    state: &AppState,
+    server_id: &str,
+    force_repin: bool,
+) -> Result<Vec<mcp::McpServerConfig>, String> {
+    let (server, token) = state.with_db(|conn| {
+        let servers = mcp::list_mcp_servers_from_db(conn)?;
+        let srv = servers
+            .into_iter()
+            .find(|s| s.id == server_id)
+            .ok_or_else(|| format!("MCP server '{server_id}' not found."))?;
+        let tok = secrets::get_secret(conn, &format!("mcp_token:{server_id}"))?;
+        Ok((srv, tok))
+    })?;
+
+    let live_tools = mcp::fetch_server_tools(&server, token.as_deref()).await;
+    state.with_db(|conn| {
+        let mut servers = mcp::list_mcp_servers_from_db(conn)?;
+        if let Some(entry) = servers.iter_mut().find(|s| s.id == server_id) {
+            match &live_tools {
+                Ok(list) => {
+                    let hash = mcp::compute_tools_schema_hash(list);
+                    if entry.pinned_schema_hash.is_none() || force_repin {
+                        entry.pinned_schema_hash = Some(hash);
+                        entry.schema_drifted = false;
+                        entry.tools = list.clone();
+                    } else if entry.pinned_schema_hash.as_deref() != Some(hash.as_str()) {
+                        entry.schema_drifted = true;
+                    } else {
+                        entry.schema_drifted = false;
+                        entry.tools = list.clone();
+                    }
+                    entry.last_checked_at = Some(now_unix());
+                }
+                Err(_) if !force_repin => {}
+                Err(e) => return Err(e.clone()),
+            }
+        }
+        mcp::save_mcp_server_list(conn, &servers)?;
+        if let Err(e) = live_tools {
+            return Err(e);
+        }
+        Ok(servers)
+    })
+}
+
+#[tauri::command]
+async fn refresh_mcp_server_tools(
+    state: State<'_, AppState>,
+    server_id: String,
+) -> Result<Vec<mcp::McpServerConfig>, String> {
+    refresh_mcp_server_tools_inner(&state, server_id.trim(), false).await
+}
+
+#[tauri::command]
+async fn repin_mcp_server_schema(
+    state: State<'_, AppState>,
+    server_id: String,
+) -> Result<Vec<mcp::McpServerConfig>, String> {
+    refresh_mcp_server_tools_inner(&state, server_id.trim(), true).await
 }
 
 #[tauri::command]
@@ -2205,7 +2306,11 @@ async fn send_chat_message(
         let available_tools = if skip_retrieval {
             Vec::new()
         } else {
-            tools::builtin_tool_specs(eff_web_mode != "off", allow_writes)
+            let mut list = tools::builtin_tool_specs(eff_web_mode != "off", allow_writes);
+            if let Ok(servers) = state.with_db(mcp::list_mcp_servers_from_db) {
+                list.extend(tools::mcp_tools_to_specs(&servers));
+            }
+            list
         };
         let mut extra_msgs: Vec<(String, String)> = Vec::new();
         let mut hop = 0usize;
@@ -2331,6 +2436,28 @@ async fn send_chat_message(
                                         &tc.name,
                                         None,
                                         if text.is_empty() { "Could not read that URL." } else { &text },
+                                    ));
+                                } else if let Some((srv_id, raw_tool)) = tools::parse_mcp_namespaced_tool(&tc.name) {
+                                    turn_tainted = true;
+                                    let loaded = state.with_db(|conn| {
+                                        let servers = mcp::list_mcp_servers_from_db(conn)?;
+                                        let srv = servers
+                                            .into_iter()
+                                            .find(|s| s.id == srv_id)
+                                            .ok_or_else(|| format!("MCP server '{srv_id}' not found."))?;
+                                        let tok = secrets::get_secret(conn, &format!("mcp_token:{srv_id}"))?;
+                                        Ok((srv, tok))
+                                    });
+                                    let out_text = match loaded {
+                                        Ok((srv, tok)) => mcp::call_server_tool(&srv, tok.as_deref(), raw_tool, tc.arguments.clone())
+                                            .await
+                                            .unwrap_or_else(|e| format!("MCP error: {e}")),
+                                        Err(e) => e,
+                                    };
+                                    tool_summary_lines.push(tools::wrap_untrusted_tool_output(
+                                        raw_tool,
+                                        Some(srv_id),
+                                        &out_text,
                                     ));
                                 }
                             }
@@ -2640,6 +2767,11 @@ pub fn run() {
             stop_local_runtime,
             list_pending_tool_approvals,
             resolve_tool_approval,
+            list_mcp_servers,
+            save_mcp_server,
+            delete_mcp_server,
+            refresh_mcp_server_tools,
+            repin_mcp_server_schema,
             toggle_quick_window,
             open_main_window,
             configure_quick_access,

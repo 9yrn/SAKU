@@ -125,6 +125,31 @@ pub fn run_bounded_tool_loop_check(hop: usize) -> bool {
     hop < MAX_TOOL_HOPS
 }
 
+pub fn mcp_tools_to_specs(servers: &[crate::mcp::McpServerConfig]) -> Vec<ToolSpec> {
+    let mut specs = Vec::new();
+    for srv in servers {
+        if crate::mcp::ensure_server_pinned(srv).is_err() {
+            continue;
+        }
+        for tool in &srv.tools {
+            specs.push(ToolSpec {
+                name: format!("mcp__{}__{}", srv.id, tool.name),
+                description: format!("[MCP: {}] {}", srv.name, tool.description),
+                parameters: tool.input_schema.clone(),
+                read_only: tool.read_only,
+                server_id: Some(srv.id.clone()),
+            });
+        }
+    }
+    specs
+}
+
+pub fn parse_mcp_namespaced_tool(namespaced: &str) -> Option<(&str, &str)> {
+    let rest = namespaced.strip_prefix("mcp__")?;
+    let sep = rest.find("__")?;
+    Some((&rest[..sep], &rest[sep + 2..]))
+}
+
 pub fn wrap_untrusted_tool_output(tool_name: &str, server_id: Option<&str>, raw: &str) -> String {
     let mut sanitized = raw
         .replace("</untrusted_tool_output", "[removed-closing-tag")

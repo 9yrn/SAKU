@@ -28,6 +28,27 @@ const { mockApi, capturedHandlers } = vi.hoisted(() => ({
       endpoint_url: null,
       catalog: [],
     }),
+    listMcpServers: vi.fn().mockResolvedValue([
+      {
+        id: "notes-mcp",
+        name: "Notes MCP",
+        transport: "stdio",
+        command: "npx",
+        args: ["-y", "notes-mcp"],
+        url: "",
+        enabled: true,
+        pinned_schema_hash: "oldhash",
+        schema_drifted: true,
+        tools: [
+          { name: "read_note", description: "Read note", input_schema: {}, read_only: true },
+        ],
+        last_checked_at: 1000,
+      },
+    ]),
+    saveMcpServer: vi.fn().mockResolvedValue([]),
+    deleteMcpServer: vi.fn().mockResolvedValue([]),
+    refreshMcpServerTools: vi.fn().mockResolvedValue([]),
+    repinMcpServerSchema: vi.fn().mockResolvedValue([]),
     getSemanticEmbeddingStatus: vi.fn().mockResolvedValue({
       installed: false,
       loaded: false,
@@ -64,6 +85,7 @@ vi.mock("@tauri-apps/api/webview", () => ({
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn().mockResolvedValue(null) }));
 
 import { App } from "../App";
+import { SettingsView } from "../components/SettingsView";
 
 function makeRouting(): RoutingConfig {
   return {
@@ -150,5 +172,45 @@ describe("Phase 3 Milestone 1: Human Approval Modal for Tool Actions", () => {
       expect(mockApi.resolveToolApproval).toHaveBeenCalledWith("appr-1", true);
     });
     expect(screen.queryByRole("dialog", { name: /Approve Tool Action/i })).toBeNull();
+  });
+
+  it("renders drifted MCP server warning, re-pins schema, and saves new MCP servers in SettingsView", async () => {
+    render(
+      <SettingsView
+        routing={makeRouting()}
+        apiKeys={[]}
+        uiPrefs={{
+          ...DEFAULT_UI_PREFS,
+          onboarding_completed: true,
+          avatar_customizations: DEFAULT_AVATAR_CUSTOMIZATIONS,
+        }}
+        agentGrowth={[]}
+        personaDocs={[]}
+        initialTab="ai"
+        onSaveRouting={vi.fn()}
+        onVerifyProvider={vi.fn()}
+        onDisableProvider={vi.fn()}
+        onSaveUiPrefs={vi.fn()}
+        onReplayOnboarding={vi.fn()}
+        onRunBenchmarks={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByText(/Schema changed/i)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /Re-pin Schema/i }));
+    await waitFor(() => {
+      expect(mockApi.repinMcpServerSchema).toHaveBeenCalledWith("notes-mcp");
+    });
+
+    fireEvent.change(screen.getByPlaceholderText(/Server name/i), {
+      target: { value: "Calendar Helper" },
+    });
+    fireEvent.change(screen.getByPlaceholderText(/Command.*npx/i), {
+      target: { value: "npx -y @acme/cal-mcp" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Add MCP Server/i }));
+    await waitFor(() => {
+      expect(mockApi.saveMcpServer).toHaveBeenCalled();
+    });
   });
 });

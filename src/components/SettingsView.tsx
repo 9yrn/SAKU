@@ -11,6 +11,7 @@ import {
   HardDriveDownload,
   KeyRound,
   Palette,
+  Plug,
   RefreshCw,
   RotateCcw,
   Sparkles,
@@ -33,6 +34,7 @@ import type {
   BenchmarkReport,
   LocalRuntimeProgress,
   LocalRuntimeStatus,
+  McpServerConfig,
   PersonaDoc,
   ProviderId,
   RoutingConfig,
@@ -134,6 +136,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [localBusy, setLocalBusy] = useState(false);
   const [semanticStatus, setSemanticStatus] = useState<SemanticEmbeddingStatus | null>(null);
   const [semanticBusy, setSemanticBusy] = useState(false);
+  const [mcpServers, setMcpServers] = useState<McpServerConfig[]>([]);
+  const [mcpName, setMcpName] = useState("");
+  const [mcpTransport, setMcpTransport] = useState<"stdio" | "http">("stdio");
+  const [mcpCommandLine, setMcpCommandLine] = useState("");
+  const [mcpUrl, setMcpUrl] = useState("");
+  const [mcpBusy, setMcpBusy] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
 
   useEffect(() => {
@@ -142,6 +150,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       setSelectedLocalModelId(st.recommended_model_id || "qwen3-4b-q4");
     }).catch(() => {});
     api.getSemanticEmbeddingStatus?.().then(setSemanticStatus).catch(() => {});
+    api.listMcpServers?.().then(setMcpServers).catch(() => {});
     let unlisten: (() => void) | undefined;
     api.onLocalRuntimeProgress?.((ev) => {
       setLocalProgress(ev);
@@ -719,6 +728,162 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   Clear Key
                 </button>
               )}
+            </div>
+          </section>
+
+          <section className="bento-card span-12">
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: "0.5rem" }}>
+              <div>
+                <h2 className="section-title" style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <Plug size={15} /> MCP Tool Servers (Schema-Pinned)
+                </h2>
+                <p className="muted-copy" style={{ margin: "0.2rem 0 0", fontSize: "0.8rem" }}>
+                  Connect external MCP tools via local stdio or HTTPS. Tool schemas are SHA-256 pinned and mutating calls require your approval.
+                </p>
+              </div>
+              <span className="pill">{mcpServers.length} configured</span>
+            </div>
+
+            {mcpServers.length > 0 && (
+              <div style={{ display: "grid", gap: "0.45rem", marginTop: "0.6rem" }}>
+                {mcpServers.map((srv) => (
+                  <div
+                    key={srv.id}
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      gap: "0.5rem",
+                      flexWrap: "wrap",
+                      padding: "0.5rem 0.65rem",
+                      borderRadius: 10,
+                      background: "var(--bg-card-muted)",
+                    }}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <strong style={{ fontSize: "0.83rem" }}>{srv.name}</strong>{" "}
+                      <span className="pill" style={{ fontSize: "0.7rem" }}>
+                        {srv.transport} · {srv.tools.length} tools
+                      </span>
+                      {srv.schema_drifted && (
+                        <span className="pill" style={{ color: "var(--warning)", marginLeft: 6, fontSize: "0.72rem" }}>
+                          Schema changed
+                        </span>
+                      )}
+                    </div>
+                    <div style={{ display: "flex", gap: "0.35rem" }}>
+                      {srv.schema_drifted && (
+                        <button
+                          type="button"
+                          className="btn-primary"
+                          style={{ padding: "0.25rem 0.6rem", fontSize: "0.75rem" }}
+                          onClick={async () => {
+                            const updated = await api.repinMcpServerSchema(srv.id);
+                            setMcpServers(updated);
+                            setStatus(`Re-pinned tool schema for ${srv.name}.`);
+                          }}
+                        >
+                          Re-pin Schema
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        style={{ padding: "0.25rem 0.6rem", fontSize: "0.75rem" }}
+                        onClick={async () => {
+                          try {
+                            const updated = await api.refreshMcpServerTools(srv.id);
+                            setMcpServers(updated);
+                          } catch (err) {
+                            setStatus(err instanceof Error ? err.message : String(err));
+                          }
+                        }}
+                      >
+                        Inspect
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-ghost"
+                        aria-label={`Remove ${srv.name}`}
+                        onClick={async () => {
+                          const updated = await api.deleteMcpServer(srv.id);
+                          setMcpServers(updated);
+                        }}
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div style={{ display: "flex", gap: "0.45rem", flexWrap: "wrap", marginTop: "0.65rem", alignItems: "center" }}>
+              <input
+                className="field-input"
+                style={{ minWidth: 140, flex: "1 1 140px" }}
+                placeholder="Server name (e.g. GitHub)"
+                value={mcpName}
+                onChange={(e) => setMcpName(e.target.value)}
+              />
+              <select
+                className="field-input"
+                aria-label="MCP transport"
+                style={{ width: 110 }}
+                value={mcpTransport}
+                onChange={(e) => setMcpTransport(e.target.value as "stdio" | "http")}
+              >
+                <option value="stdio">stdio</option>
+                <option value="http">http</option>
+              </select>
+              {mcpTransport === "stdio" ? (
+                <input
+                  className="field-input"
+                  style={{ minWidth: 210, flex: "2 1 210px" }}
+                  placeholder="Command (e.g. npx -y @modelcontextprotocol/server-github)"
+                  value={mcpCommandLine}
+                  onChange={(e) => setMcpCommandLine(e.target.value)}
+                />
+              ) : (
+                <input
+                  className="field-input"
+                  style={{ minWidth: 210, flex: "2 1 210px" }}
+                  placeholder="https://mcp.example.com/mcp"
+                  value={mcpUrl}
+                  onChange={(e) => setMcpUrl(e.target.value)}
+                />
+              )}
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={mcpBusy || !mcpName.trim() || (mcpTransport === "stdio" ? !mcpCommandLine.trim() : !mcpUrl.trim())}
+                onClick={async () => {
+                  setMcpBusy(true);
+                  setStatus(null);
+                  const parts = mcpCommandLine.trim().split(/\s+/).filter(Boolean);
+                  try {
+                    const updated = await api.saveMcpServer({
+                      name: mcpName.trim(),
+                      transport: mcpTransport,
+                      command: parts[0] ?? "",
+                      args: parts.slice(1),
+                      url: mcpUrl.trim(),
+                      enabled: true,
+                    });
+                    setMcpServers(updated);
+                    setMcpName("");
+                    setMcpCommandLine("");
+                    setMcpUrl("");
+                    setStatus("MCP server connected & schema pinned.");
+                  } catch (err) {
+                    setStatus(err instanceof Error ? err.message : String(err));
+                  } finally {
+                    setMcpBusy(false);
+                  }
+                }}
+              >
+                Add MCP Server
+              </button>
             </div>
           </section>
         </>

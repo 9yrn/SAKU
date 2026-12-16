@@ -169,6 +169,38 @@ export interface PendingToolApproval {
   created_at: number;
 }
 
+export interface McpToolInfo {
+  name: string;
+  description: string;
+  input_schema: Record<string, unknown>;
+  read_only: boolean;
+}
+
+export interface McpServerConfig {
+  id: string;
+  name: string;
+  transport: "stdio" | "http";
+  command: string;
+  args: string[];
+  url: string;
+  enabled: boolean;
+  pinned_schema_hash: string | null;
+  schema_drifted: boolean;
+  tools: McpToolInfo[];
+  last_checked_at: number | null;
+}
+
+export interface McpServerInput {
+  id?: string;
+  name: string;
+  transport: "stdio" | "http";
+  command: string;
+  args: string[];
+  url: string;
+  auth_token?: string;
+  enabled: boolean;
+}
+
 export interface ClipboardSanitizeResult {
   text: string;
   blocked: boolean;

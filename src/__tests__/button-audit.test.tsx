@@ -101,6 +101,11 @@ const { mockApi } = vi.hoisted(() => ({
     listPendingToolApprovals: vi.fn().mockResolvedValue([]),
     resolveToolApproval: vi.fn().mockResolvedValue("Approved"),
     onToolApproval: vi.fn().mockResolvedValue(() => {}),
+    listMcpServers: vi.fn().mockResolvedValue([]),
+    saveMcpServer: vi.fn().mockResolvedValue([]),
+    deleteMcpServer: vi.fn().mockResolvedValue([]),
+    refreshMcpServerTools: vi.fn().mockResolvedValue([]),
+    repinMcpServerSchema: vi.fn().mockResolvedValue([]),
     onChatStream: vi.fn().mockResolvedValue(() => {}),
   },
 }));
