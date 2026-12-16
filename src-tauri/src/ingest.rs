@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 // shortcut: 10 MB single-file cap in M1 to prevent OOM on accidental binary drops; stream-chunk large PDFs in M2.
 pub const MAX_INGEST_BYTES: usize = 10 * 1024 * 1024;
 const TARGET_CHUNK_CHARS: usize = 800;
+const CHUNK_OVERLAP_CHARS: usize = 100;
+const MAX_DOCX_XML_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextChunk {
@@ -77,7 +79,8 @@ pub fn is_blocked(path_or_ref: &str, content_preview: &str, patterns: &[String])
     false
 }
 
-/// Splits text along Markdown headings and paragraph boundaries, preserving exact 1-based line numbers and valid UTF-8.
+/// Splits text along Markdown headings and paragraph boundaries, preserving exact 1-based line numbers,
+/// valid UTF-8, and trailing line overlap within long single-heading sections.
 pub fn chunk_text(text: &str) -> Vec<TextChunk> {
     let normalized = text.replace("\r\n", "\n");
     let lines: Vec<&str> = normalized.lines().collect();
@@ -87,25 +90,61 @@ pub fn chunk_text(text: &str) -> Vec<TextChunk> {
 
     let mut chunks = Vec::new();
     let mut heading = "Document".to_string();
-    let mut buf = String::new();
-    let mut start_line: i64 = 1;
-    let mut cur_line: i64 = 1;
+    let mut buf: Vec<(i64, String)> = Vec::new();
 
     let flush = |chunks: &mut Vec<TextChunk>,
                  heading: &str,
-                 buf: &mut String,
-                 start: i64,
-                 end: i64| {
-        let trimmed = buf.trim();
-        if !trimmed.is_empty() {
-            chunks.push(TextChunk {
-                heading: heading.to_string(),
-                content: trimmed.to_string(),
-                start_line: start,
-                end_line: end.max(start),
-            });
+                 buf: &mut Vec<(i64, String)>,
+                 keep_overlap: bool| {
+        // Trim leading blank lines for exact start_line while preserving trailing span end_line.
+        let first_non_empty = buf.iter().position(|(_, l)| !l.trim().is_empty());
+        if let Some(first) = first_non_empty {
+            let content = buf[first..]
+                .iter()
+                .map(|(_, l)| l.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+                .trim()
+                .to_string();
+            if !content.is_empty() {
+                chunks.push(TextChunk {
+                    heading: heading.to_string(),
+                    content,
+                    start_line: buf[first].0,
+                    end_line: buf.last().map(|(ln, _)| *ln).unwrap_or(buf[first].0),
+                });
+            }
         }
-        buf.clear();
+        if !keep_overlap {
+            buf.clear();
+            return;
+        }
+        // Retain trailing non-empty lines up to CHUNK_OVERLAP_CHARS (never keeping the entire buffer).
+        let mut overlap_rev = Vec::new();
+        let mut chars = 0usize;
+        for item in buf.iter().rev() {
+            if overlap_rev.len() + 1 >= buf.len() {
+                break;
+            }
+            if item.1.trim().is_empty() && overlap_rev.is_empty() {
+                continue;
+            }
+            let item_chars = item.1.chars().count() + 1;
+            if !overlap_rev.is_empty() && chars + item_chars > CHUNK_OVERLAP_CHARS {
+                break;
+            }
+            if item_chars > CHUNK_OVERLAP_CHARS * 2 {
+                break;
+            }
+            chars += item_chars;
+            overlap_rev.push(item.clone());
+        }
+        overlap_rev.reverse();
+        *buf = overlap_rev;
+    };
+
+    let buf_char_len = |buf: &[(i64, String)]| -> usize {
+        buf.iter().map(|(_, l)| l.chars().count() + 1).sum()
     };
 
     for (idx, line) in lines.iter().enumerate() {
@@ -120,64 +159,155 @@ pub fn chunk_text(text: &str) -> Vec<TextChunk> {
             && trimmed.trim_start_matches('#').starts_with(' ');
 
         if is_heading {
-            flush(&mut chunks, &heading, &mut buf, start_line, line_no - 1);
+            flush(&mut chunks, &heading, &mut buf, false);
             heading = trimmed.trim_start_matches('#').trim().to_string();
             if heading.is_empty() {
                 heading = "Section".to_string();
             }
-            start_line = line_no;
-            buf.push_str(line);
-            buf.push('\n');
-            cur_line = line_no;
+            buf.push((line_no, (*line).to_string()));
             continue;
         }
 
-        if buf.is_empty() {
-            start_line = line_no;
+        let prospective_chars = buf_char_len(&buf) + line.chars().count() + 1;
+        if prospective_chars > TARGET_CHUNK_CHARS && buf.iter().any(|(_, l)| !l.trim().is_empty()) {
+            flush(&mut chunks, &heading, &mut buf, true);
         }
 
-        let prospective_chars = buf.chars().count() + line.chars().count() + 1;
-        if prospective_chars > TARGET_CHUNK_CHARS && !buf.trim().is_empty() {
-            flush(&mut chunks, &heading, &mut buf, start_line, line_no - 1);
-            start_line = line_no;
-        }
-
-        // Handle ultra-long single lines (> TARGET_CHUNK_CHARS) safely by char count
-        if line.chars().count() > TARGET_CHUNK_CHARS {
-            flush(&mut chunks, &heading, &mut buf, start_line, line_no - 1);
-            let mut slice_buf = String::new();
-            for ch in line.chars() {
-                slice_buf.push(ch);
-                if slice_buf.chars().count() >= TARGET_CHUNK_CHARS {
+        // Handle ultra-long single lines (> TARGET_CHUNK_CHARS) safely by char count with overlap
+        let line_chars: Vec<char> = line.chars().collect();
+        if line_chars.len() > TARGET_CHUNK_CHARS {
+            flush(&mut chunks, &heading, &mut buf, false);
+            let step = TARGET_CHUNK_CHARS.saturating_sub(CHUNK_OVERLAP_CHARS).max(1);
+            let mut offset = 0usize;
+            while offset < line_chars.len() {
+                let end = (offset + TARGET_CHUNK_CHARS).min(line_chars.len());
+                let slice: String = line_chars[offset..end].iter().collect();
+                let trimmed_slice = slice.trim();
+                if end == line_chars.len() {
+                    if !trimmed_slice.is_empty() {
+                        buf.push((line_no, trimmed_slice.to_string()));
+                    }
+                    break;
+                }
+                if !trimmed_slice.is_empty() {
                     chunks.push(TextChunk {
                         heading: heading.clone(),
-                        content: slice_buf.trim().to_string(),
+                        content: trimmed_slice.to_string(),
                         start_line: line_no,
                         end_line: line_no,
                     });
-                    slice_buf.clear();
                 }
+                offset += step;
             }
-            if !slice_buf.trim().is_empty() {
-                buf.push_str(&slice_buf);
-                buf.push('\n');
-                start_line = line_no;
-            }
-            cur_line = line_no;
             continue;
         }
 
-        buf.push_str(line);
-        buf.push('\n');
-        cur_line = line_no;
+        buf.push((line_no, (*line).to_string()));
 
-        if line.trim().is_empty() && buf.chars().count() >= TARGET_CHUNK_CHARS / 2 {
-            flush(&mut chunks, &heading, &mut buf, start_line, cur_line);
+        if line.trim().is_empty() && buf_char_len(&buf) >= TARGET_CHUNK_CHARS / 2 {
+            flush(&mut chunks, &heading, &mut buf, true);
         }
     }
 
-    flush(&mut chunks, &heading, &mut buf, start_line, cur_line);
+    flush(&mut chunks, &heading, &mut buf, false);
     chunks
+}
+
+fn unescape_xml_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp..];
+        if let Some(semi) = after.find(';').filter(|&p| p <= 10) {
+            let entity = &after[1..semi];
+            let decoded = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                s if s.starts_with("#x") || s.starts_with("#X") => {
+                    u32::from_str_radix(&s[2..], 16).ok().and_then(char::from_u32)
+                }
+                s if s.starts_with('#') => s[1..].parse::<u32>().ok().and_then(char::from_u32),
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = &rest[amp + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+pub fn extract_docx_text(bytes: &[u8]) -> Result<String, String> {
+    use std::io::Read;
+    let cursor = std::io::Cursor::new(bytes);
+    let mut archive = zip::ZipArchive::new(cursor).map_err(|e| format!("Failed to read DOCX: {e}"))?;
+    let entry = archive
+        .by_name("word/document.xml")
+        .map_err(|e| format!("DOCX missing word/document.xml: {e}"))?;
+    if entry.size() as usize > MAX_DOCX_XML_BYTES {
+        return Err("DOCX document.xml exceeds 4 MB safety limit.".into());
+    }
+    let mut xml = String::new();
+    entry
+        .take(MAX_DOCX_XML_BYTES as u64)
+        .read_to_string(&mut xml)
+        .map_err(|e| format!("Read DOCX XML: {e}"))?;
+
+    let mut raw = String::new();
+    let mut in_text_run = false;
+    let mut pos = 0usize;
+    while let Some(rel_open) = xml[pos..].find('<') {
+        let open = pos + rel_open;
+        if in_text_run && open > pos {
+            raw.push_str(&unescape_xml_entities(&xml[pos..open]));
+        }
+        let Some(rel_close) = xml[open + 1..].find('>') else {
+            break;
+        };
+        let close = open + 1 + rel_close;
+        let tag = xml[open + 1..close].trim();
+        let tag_name = tag
+            .split(|c: char| c.is_ascii_whitespace() || c == '/')
+            .next()
+            .unwrap_or("");
+        let is_closing = tag.starts_with('/');
+        let is_self_closing = tag.ends_with('/');
+
+        if is_closing {
+            if tag == "/w:t" {
+                in_text_run = false;
+            } else if tag == "/w:p" && !raw.ends_with('\n') {
+                raw.push('\n');
+            }
+        } else if tag_name == "w:t" && !is_self_closing {
+            in_text_run = true;
+        } else if matches!(tag_name, "w:br" | "w:cr") {
+            raw.push('\n');
+        } else if tag_name == "w:tab" {
+            raw.push('\t');
+        }
+        pos = close + 1;
+    }
+
+    let cleaned = raw
+        .lines()
+        .map(|l| l.trim_end())
+        .filter(|l| !l.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if cleaned.is_empty() {
+        return Err("DOCX has no extractable text.".into());
+    }
+    Ok(cleaned)
 }
 
 fn extract_pdf_doc(doc: lopdf::Document) -> Result<String, String> {
@@ -327,11 +457,61 @@ pub async fn upsert_document(
     Ok(true)
 }
 
-fn is_supported_note_file(path: &Path) -> bool {
+pub fn is_supported_note_file(path: &Path) -> bool {
     matches!(
-        path.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase()).as_deref(),
-        Some("md") | Some("markdown") | Some("txt")
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some(
+            "md" | "markdown" | "txt" | "pdf" | "docx" | "csv" | "log" | "html" | "htm" | "rs"
+                | "ts" | "tsx" | "js" | "jsx" | "py" | "json" | "toml" | "yaml" | "yml"
+                | "sql" | "go" | "java" | "c" | "cpp" | "h"
+        )
     )
+}
+
+pub fn read_supported_bytes_text(ext: &str, bytes: &[u8]) -> Result<String, String> {
+    if bytes.len() > MAX_INGEST_BYTES {
+        return Err(format!(
+            "File exceeds {} MB limit ({} bytes).",
+            MAX_INGEST_BYTES / (1024 * 1024),
+            bytes.len()
+        ));
+    }
+    match ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str() {
+        "pdf" => extract_pdf_bytes(bytes),
+        "docx" => extract_docx_text(bytes),
+        "html" | "htm" => {
+            let html = String::from_utf8_lossy(bytes);
+            Ok(crate::web::extract_readable_web_text("", &html).1)
+        }
+        "md" | "markdown" | "txt" | "csv" | "log" | "rs" | "ts" | "tsx" | "js" | "jsx"
+        | "py" | "json" | "toml" | "yaml" | "yml" | "sql" | "go" | "java" | "c" | "cpp"
+        | "h" => Ok(String::from_utf8_lossy(bytes).into_owned()),
+        other => Err(format!("Unsupported file type '.{other}'.")),
+    }
+}
+
+pub fn read_supported_file_text(path: &Path) -> Result<String, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("stat file: {e}"))?;
+    if meta.len() as usize > MAX_INGEST_BYTES {
+        return Err(format!(
+            "File exceeds {} MB limit: {}",
+            MAX_INGEST_BYTES / (1024 * 1024),
+            path.display()
+        ));
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if ext == "pdf" {
+        return extract_pdf_text(path);
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("read file: {e}"))?;
+    read_supported_bytes_text(&ext, &bytes)
 }
 
 fn walk_folder_notes(root: &Path, patterns: &[String], out: &mut Vec<PathBuf>) -> Result<(), String> {
@@ -363,6 +543,58 @@ fn walk_folder_notes(root: &Path, patterns: &[String], out: &mut Vec<PathBuf>) -
     Ok(())
 }
 
+pub async fn sync_single_file(
+    db_path: &Path,
+    file_path: &Path,
+    ollama_url: &str,
+) -> Result<bool, String> {
+    let path_str = file_path.to_string_lossy().to_string();
+    if !file_path.exists() {
+        let conn = open_db(db_path)?;
+        let existed = conn
+            .query_row(
+                "SELECT 1 FROM documents WHERE path_or_ref = ?1",
+                params![path_str],
+                |_| Ok(()),
+            )
+            .optional()
+            .map_err(|e| format!("check removed doc: {e}"))?
+            .is_some();
+        if existed {
+            delete_document_by_path(&conn, &path_str)?;
+        }
+        return Ok(existed);
+    }
+    if file_path.is_dir() || !is_supported_note_file(file_path) {
+        return Ok(false);
+    }
+    // Skip hidden directories (e.g. .git/) and blocklisted filenames early
+    let is_hidden_component = file_path.components().any(|c| {
+        matches!(c, std::path::Component::Normal(os) if os.to_string_lossy().starts_with('.'))
+    });
+    let patterns = {
+        let conn = open_db(db_path)?;
+        get_blocklist(&conn)?
+    };
+    if is_hidden_component || is_blocked(&path_str, "", &patterns) {
+        let conn = open_db(db_path)?;
+        delete_document_by_path(&conn, &path_str)?;
+        return Ok(false);
+    }
+
+    let text = match read_supported_file_text(file_path) {
+        Ok(t) => t,
+        Err(_) => return Ok(false),
+    };
+    let title = file_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Note")
+        .to_string();
+    let ollama_opt = (!ollama_url.trim().is_empty()).then_some(ollama_url);
+    upsert_document(db_path, "note", &path_str, &title, &text, ollama_opt).await
+}
+
 pub async fn sync_folder(
     db_path: &Path,
     folder_path: &Path,
@@ -384,18 +616,7 @@ pub async fn sync_folder(
     let mut skipped = 0usize;
 
     for file in files {
-        let meta = match std::fs::metadata(&file) {
-            Ok(m) => m,
-            Err(_) => {
-                skipped += 1;
-                continue;
-            }
-        };
-        if meta.len() as usize > MAX_INGEST_BYTES {
-            skipped += 1;
-            continue;
-        }
-        let text = match std::fs::read_to_string(&file) {
+        let text = match read_supported_file_text(&file) {
             Ok(t) => t,
             Err(_) => {
                 skipped += 1;
@@ -472,23 +693,42 @@ pub fn spawn_folder_watcher(db_path: PathBuf, ollama_url: Option<String>) -> Opt
             Ok(r) => r,
             Err(_) => return,
         };
-        let mut last_sync = Instant::now() - Duration::from_secs(5);
-        while let Ok(event) = rx.recv() {
-            if event.is_err() {
-                continue;
+        let ollama = ollama_url.as_deref().unwrap_or("");
+        while let Ok(first) = rx.recv() {
+            let mut changed_paths: HashSet<PathBuf> = HashSet::new();
+            if let Ok(ev) = first {
+                changed_paths.extend(ev.paths);
             }
-            // Debounce rapid bursts from editors
-            if last_sync.elapsed() < Duration::from_millis(450) {
-                continue;
+            // Coalesce burst writes during a 350ms trailing debounce window
+            let deadline = Instant::now() + Duration::from_millis(350);
+            while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+                match rx.recv_timeout(rem) {
+                    Ok(Ok(ev)) => changed_paths.extend(ev.paths),
+                    Ok(Err(_)) => {}
+                    Err(_) => break,
+                }
             }
-            while rx.try_recv().is_ok() {}
-            last_sync = Instant::now();
-            for folder in &folders {
-                let _ = rt.block_on(sync_folder(
-                    &db_path,
-                    Path::new(folder),
-                    ollama_url.as_deref(),
-                ));
+
+            if !changed_paths.is_empty() && changed_paths.len() <= 64 {
+                for path in changed_paths {
+                    if path.is_dir() {
+                        let _ = rt.block_on(sync_folder(
+                            &db_path,
+                            &path,
+                            ollama_url.as_deref(),
+                        ));
+                    } else {
+                        let _ = rt.block_on(sync_single_file(&db_path, &path, ollama));
+                    }
+                }
+            } else {
+                for folder in &folders {
+                    let _ = rt.block_on(sync_folder(
+                        &db_path,
+                        Path::new(folder),
+                        ollama_url.as_deref(),
+                    ));
+                }
             }
         }
     });
@@ -535,5 +775,129 @@ mod tests {
         assert_eq!(chunks[1].start_line, 4);
         assert_eq!(chunks[1].end_line, 6);
         assert!(chunks[0].content.contains("café ☕"));
+    }
+
+    #[test]
+    fn chunk_text_overlaps_long_sections_without_crossing_headings() {
+        let mut md = String::from("# LongSection\n");
+        for i in 1..=35 {
+            md.push_str(&format!(
+                "Line {i:02}: planning notes for local context chunk overlap verification.\n"
+            ));
+        }
+        md.push_str("# NextHeading\nFresh heading line\n");
+        let chunks = chunk_text(&md);
+        let long_chunks: Vec<_> = chunks
+            .iter()
+            .filter(|c| c.heading == "LongSection")
+            .collect();
+        assert!(
+            long_chunks.len() >= 2,
+            "expected >= 2 chunks in LongSection, got {}",
+            long_chunks.len()
+        );
+        let tail_line = long_chunks[0].content.lines().last().unwrap();
+        assert!(
+            long_chunks[1].content.contains(tail_line),
+            "expected overlap containing '{tail_line}' in second chunk:\n{}",
+            long_chunks[1].content
+        );
+        assert!(long_chunks[1].start_line <= long_chunks[0].end_line);
+
+        let next = chunks
+            .iter()
+            .find(|c| c.heading == "NextHeading")
+            .expect("NextHeading chunk");
+        assert!(!next.content.contains("planning notes"));
+        assert!(next.content.contains("Fresh heading line"));
+    }
+
+    #[test]
+    fn extract_docx_text_reads_paragraphs_and_unescapes_xml() {
+        use std::io::Write;
+        let mut raw = Vec::new();
+        {
+            let cur = std::io::Cursor::new(&mut raw);
+            let mut zw = zip::ZipWriter::new(cur);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("word/document.xml", opts).unwrap();
+            zw.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document><w:body>
+  <w:p><w:r><w:t>Hello &amp; welcome to SAKU</w:t></w:r></w:p>
+  <w:p><w:r><w:t>Budget &lt;2026&gt;</w:t></w:r></w:p>
+</w:body></w:document>"#,
+            )
+            .unwrap();
+            zw.finish().unwrap();
+        }
+        let extracted = extract_docx_text(&raw).expect("docx extraction");
+        assert!(extracted.contains("Hello & welcome to SAKU"));
+        assert!(extracted.contains("Budget <2026>"));
+        assert!(extracted.lines().count() >= 2);
+    }
+
+    #[test]
+    fn is_supported_note_file_accepts_daily_driver_formats_and_rejects_binaries() {
+        for ok in [
+            "notes.md", "doc.txt", "paper.pdf", "spec.docx", "data.csv", "page.html",
+            "main.rs", "app.ts", "view.tsx", "script.py", "cfg.json", "cargo.toml",
+        ] {
+            assert!(is_supported_note_file(Path::new(ok)), "expected supported: {ok}");
+        }
+        for bad in ["photo.png", "installer.dmg", "clip.mp4", "archive.zip", "app.exe"] {
+            assert!(!is_supported_note_file(Path::new(bad)), "expected rejected: {bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_single_file_indexes_updates_skips_unchanged_and_deletes_removed() {
+        use std::io::Write;
+        let tmp = std::env::temp_dir().join(format!(
+            "saku_single_sync_{}_{}",
+            std::process::id(),
+            crate::db::now_unix()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("saku.db");
+        {
+            let _ = open_db(&db_path).unwrap();
+        }
+        let a_path = tmp.join("a.md");
+        let b_path = tmp.join("b.docx");
+        std::fs::write(&a_path, "# Alpha\nInitial markdown notes.").unwrap();
+
+        let mut docx_bytes = Vec::new();
+        {
+            let mut zw = zip::ZipWriter::new(std::io::Cursor::new(&mut docx_bytes));
+            zw.start_file("word/document.xml", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(br#"<w:document><w:body><w:p><w:r><w:t>Beta docx content</w:t></w:r></w:p></w:body></w:document>"#)
+                .unwrap();
+            zw.finish().unwrap();
+        }
+        std::fs::write(&b_path, docx_bytes).unwrap();
+
+        assert!(sync_single_file(&db_path, &a_path, "").await.unwrap());
+        assert!(sync_single_file(&db_path, &b_path, "").await.unwrap());
+        assert!(!sync_single_file(&db_path, &a_path, "").await.unwrap());
+
+        std::fs::write(&a_path, "# Alpha\nUpdated markdown notes.").unwrap();
+        assert!(sync_single_file(&db_path, &a_path, "").await.unwrap());
+
+        std::fs::remove_file(&a_path).unwrap();
+        assert!(sync_single_file(&db_path, &a_path, "").await.unwrap());
+
+        let conn = open_db(&db_path).unwrap();
+        let remaining: i64 = conn
+            .query_row("SELECT COUNT(*) FROM documents", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining, 1);
+        let title: String = conn
+            .query_row("SELECT title FROM documents LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(title, "b");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

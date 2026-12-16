@@ -24,8 +24,8 @@ use db::{
     ConversationSummary, DocumentSummary, IndexStats, RoutingConfig, VaultActionRecord,
 };
 use ingest::{
-    extract_pdf_bytes, extract_pdf_text, spawn_folder_watcher, sync_folder, upsert_document,
-    MAX_INGEST_BYTES,
+    extract_docx_text, extract_pdf_text, read_supported_bytes_text, read_supported_file_text,
+    spawn_folder_watcher, sync_folder, upsert_document, MAX_INGEST_BYTES,
 };
 use llm::{
     fetch_provider_models, load_persona_markdown, run_llm_completion,
@@ -382,28 +382,7 @@ async fn ingest_dropbox_file(
     if !path.is_file() {
         return Err(format!("File not found: {file_path}"));
     }
-    let meta = std::fs::metadata(&path).map_err(|e| format!("stat file: {e}"))?;
-    if meta.len() as usize > MAX_INGEST_BYTES {
-        return Err("File exceeds 10 MB Milestone 1 limit.".into());
-    }
-
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-
-    let text = match ext.as_str() {
-        "pdf" => extract_pdf_text(&path)?,
-        "md" | "markdown" | "txt" | "json" | "csv" | "log" => {
-            std::fs::read_to_string(&path).map_err(|e| format!("read file: {e}"))?
-        }
-        other => {
-            return Err(format!(
-                "Unsupported file type '.{other}' in M1. Supported: .md, .txt, .pdf, .csv, .json"
-            ))
-        }
-    };
+    let text = read_supported_file_text(&path)?;
 
     let title = path
         .file_name()
@@ -639,21 +618,7 @@ async fn ingest_dropbox_bytes(
     ext: String,
     bytes: Vec<u8>,
 ) -> Result<SyncResult, String> {
-    if bytes.len() > MAX_INGEST_BYTES {
-        return Err("File exceeds 10 MB Milestone 1 limit.".into());
-    }
-    let clean_ext = ext.trim().trim_start_matches('.').to_ascii_lowercase();
-    let text = match clean_ext.as_str() {
-        "pdf" => extract_pdf_bytes(&bytes)?,
-        "md" | "markdown" | "txt" | "json" | "csv" | "log" => {
-            String::from_utf8(bytes).map_err(|_| "File is not valid UTF-8 text.".to_string())?
-        }
-        other => {
-            return Err(format!(
-                "Unsupported file type '.{other}'. Supported: .md, .txt, .pdf, .csv, .json"
-            ))
-        }
-    };
+    let text = read_supported_bytes_text(&ext, &bytes)?;
     let clean_title = if title.trim().is_empty() {
         "Dropped File".to_string()
     } else {
@@ -909,6 +874,10 @@ async fn import_app_context_file(
             }
         }
         "pdf" => (vault_bucket_rel("apps/chat-exports"), extract_pdf_text(&src)?),
+        "docx" => {
+            let bytes = std::fs::read(&src).map_err(|e| format!("read docx: {e}"))?;
+            (vault_bucket_rel("apps/chat-exports"), extract_docx_text(&bytes)?)
+        }
         _ => {
             let text = std::fs::read_to_string(&src).map_err(|e| format!("read file: {e}"))?;
             let bucket = match app_kind_norm.as_str() {
@@ -1271,7 +1240,8 @@ async fn vault_restore_file(
 ) -> Result<(String, Vec<VaultTreeNode>), String> {
     ensure_vault_gate(&state)?;
     let (restored_rel, abs) = restore_vault_file(&state.vault_path, &trash_id)?;
-    let content = std::fs::read_to_string(&abs).unwrap_or_default();
+    let content = read_supported_file_text(&abs)
+        .unwrap_or_else(|_| std::fs::read_to_string(&abs).unwrap_or_default());
     let ollama_url = {
         let conn = open_db(&state.db_path)?;
         get_json_or_default::<RoutingConfig>(&conn, "routing")?.ollama_url
@@ -1324,7 +1294,8 @@ async fn vault_upload_bytes(
 ) -> Result<(String, Vec<VaultTreeNode>), String> {
     ensure_vault_gate(&state)?;
     let (rel, abs) = upload_vault_bytes(&state.vault_path, &folder_rel, &filename, &bytes)?;
-    let content = std::fs::read_to_string(&abs).unwrap_or_default();
+    let content = read_supported_file_text(&abs)
+        .unwrap_or_else(|_| std::fs::read_to_string(&abs).unwrap_or_default());
     let ollama_url = {
         let conn = open_db(&state.db_path)?;
         get_json_or_default::<RoutingConfig>(&conn, "routing")?.ollama_url
