@@ -98,6 +98,9 @@ const { mockApi } = vi.hoisted(() => ({
     setupLocalModel: vi.fn(),
     stopLocalRuntime: vi.fn(),
     onLocalRuntimeProgress: vi.fn().mockResolvedValue(() => {}),
+    listPendingToolApprovals: vi.fn().mockResolvedValue([]),
+    resolveToolApproval: vi.fn().mockResolvedValue("Approved"),
+    onToolApproval: vi.fn().mockResolvedValue(() => {}),
     onChatStream: vi.fn().mockResolvedValue(() => {}),
   },
 }));

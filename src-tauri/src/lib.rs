@@ -7,6 +7,7 @@ pub mod llm;
 pub mod local_runtime;
 pub mod search;
 pub mod secrets;
+pub mod tools;
 pub mod vault;
 pub mod vault_auth;
 pub mod web;
@@ -32,7 +33,7 @@ use ingest::{
 };
 use llm::{
     fetch_provider_models, load_persona_markdown, run_llm_completion,
-    run_llm_completion_with_learning, StreamEventPayload,
+    run_llm_completion_with_learning, run_llm_turn_with_tools, StreamEventPayload,
 };
 use learning::{
     compute_context_budget, consolidate_playbook, delete_playbook_rule as remove_playbook_rule,
@@ -76,6 +77,7 @@ pub struct AppState {
     pub watcher: Mutex<Option<RecommendedWatcher>>,
     pub vault_auth: Mutex<VaultAuthSession>,
     pub local_runtime: Arc<local_runtime::LocalRuntimeManager>,
+    pub pending_approvals: Mutex<std::collections::HashMap<String, tools::PendingToolApproval>>,
 }
 
 impl AppState {
@@ -593,6 +595,119 @@ async fn setup_local_model(
 fn stop_local_runtime(state: State<AppState>) -> local_runtime::LocalRuntimeStatus {
     state.local_runtime.stop();
     state.local_runtime.status()
+}
+
+#[tauri::command]
+fn list_pending_tool_approvals(
+    state: State<AppState>,
+) -> Result<Vec<tools::PendingToolApproval>, String> {
+    let guard = state
+        .pending_approvals
+        .lock()
+        .map_err(|_| "pending approvals lock poisoned".to_string())?;
+    let mut list: Vec<tools::PendingToolApproval> = guard.values().cloned().collect();
+    list.sort_by_key(|a| a.created_at);
+    Ok(list)
+}
+
+async fn execute_vault_write(
+    app: &AppHandle,
+    state: &AppState,
+    conversation_id: &str,
+    ollama_url: &str,
+    bucket: &str,
+    title: &str,
+    body: &str,
+) -> Result<VaultActionRecord, String> {
+    let seq = DROP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let org_bucket = vault_bucket_rel(bucket).to_string();
+    let dest = state
+        .vault_path
+        .join(&org_bucket)
+        .join(format!("{}-{seq}.md", sanitize_filename(title)));
+    std::fs::create_dir_all(dest.parent().ok_or("invalid vault target path")?)
+        .map_err(|e| format!("create vault dir: {e}"))?;
+    let md = format!("# {title}\n\n{body}\n");
+    std::fs::write(&dest, &md).map_err(|e| format!("write vault note: {e}"))?;
+    let _ = rebuild_vault_index(&state.vault_path);
+    let dest_str = dest.to_string_lossy().to_string();
+    let _ = upsert_document(
+        &state.db_path,
+        "note",
+        &dest_str,
+        title,
+        &md,
+        Some(ollama_url),
+    )
+    .await;
+    let rec = VaultActionRecord {
+        title: title.to_string(),
+        bucket: org_bucket,
+        path: dest_str,
+    };
+    let _ = app.emit(
+        "saku://chat-stream",
+        StreamEventPayload {
+            conversation_id: conversation_id.to_string(),
+            state: "vault_action".into(),
+            vault_action: Some(rec.clone()),
+            ..Default::default()
+        },
+    );
+    Ok(rec)
+}
+
+#[tauri::command]
+async fn resolve_tool_approval(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    approval_id: String,
+    approved: bool,
+) -> Result<String, String> {
+    let item = {
+        let mut guard = state
+            .pending_approvals
+            .lock()
+            .map_err(|_| "pending approvals lock poisoned".to_string())?;
+        guard.remove(approval_id.trim())
+    }
+    .ok_or_else(|| "Approval request expired or already handled.".to_string())?;
+
+    if !approved {
+        return Ok(format!("Denied '{}'.", item.tool_name));
+    }
+
+    let args: serde_json::Value =
+        serde_json::from_str(&item.arguments_json).unwrap_or_else(|_| serde_json::json!({}));
+
+    if item.tool_name == "save_vault" && item.server_id.is_none() {
+        let bucket = args.get("bucket").and_then(|v| v.as_str()).unwrap_or("inbox");
+        let title = args
+            .get("title")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Saved Note");
+        let body = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
+        let ollama_url = state
+            .with_db(|conn| Ok(get_json_or_default::<RoutingConfig>(conn, "routing")?.ollama_url))
+            .unwrap_or_default();
+        let rec = execute_vault_write(
+            &app,
+            &state,
+            &item.conversation_id,
+            &ollama_url,
+            bucket,
+            title,
+            body,
+        )
+        .await?;
+        return Ok(format!("Saved '{}' to {}.", rec.title, rec.bucket));
+    }
+
+    Err(format!(
+        "No executor registered for approved tool '{}'.",
+        item.tool_name
+    ))
 }
 
 #[tauri::command]
@@ -1842,6 +1957,7 @@ async fn send_chat_message(
         )
     };
     let (qvec, qbackend) = local_embed_res;
+    let initial_web_tainted = !web_citations.is_empty();
 
     let handoff_plan = if skip_retrieval {
         Vec::new()
@@ -1990,6 +2106,7 @@ async fn send_chat_message(
     }
 
     let allow_writes = allow_vault_writes.unwrap_or(false);
+    let mut turn_tainted = initial_web_tainted;
     let completion_res = if verify_pass == Some(true) {
         let draft = run_llm_completion_with_learning(
             &app,
@@ -2085,27 +2202,184 @@ async fn send_chat_message(
             Err(e) => Err(e),
         }
     } else {
-        run_llm_completion_with_learning(
-            &app,
-            &conversation_id,
-            &routing,
-            &effective_behavior,
-            api_key.as_deref(),
-            &history,
-            &prompt_citations,
-            Some(&effective_provider),
-            model_override.as_deref(),
-            shared_notes,
-            Some(&growth),
-            allow_writes,
-            &collab_turns,
-            true,
-            &playbook_rules,
-            &exemplars,
-            budget.max_snippet_chars,
-            budget.max_memories,
-        )
-        .await
+        let available_tools = if skip_retrieval {
+            Vec::new()
+        } else {
+            tools::builtin_tool_specs(eff_web_mode != "off", allow_writes)
+        };
+        let mut extra_msgs: Vec<(String, String)> = Vec::new();
+        let mut hop = 0usize;
+        loop {
+            let turn_res = run_llm_turn_with_tools(
+                &app,
+                &conversation_id,
+                &routing,
+                &effective_behavior,
+                api_key.as_deref(),
+                &history,
+                &prompt_citations,
+                Some(&effective_provider),
+                model_override.as_deref(),
+                shared_notes,
+                Some(&growth),
+                allow_writes,
+                &collab_turns,
+                true,
+                &playbook_rules,
+                &exemplars,
+                budget.max_snippet_chars,
+                budget.max_memories,
+                &available_tools,
+                &extra_msgs,
+            )
+            .await;
+
+            match turn_res {
+                Err(e) => break Err(e),
+                Ok(outcome) => {
+                    if outcome.tool_calls.is_empty() || !tools::run_bounded_tool_loop_check(hop) {
+                        break Ok(outcome.text);
+                    }
+                    hop += 1;
+                    let mut tool_summary_lines = Vec::new();
+                    for tc in &outcome.tool_calls {
+                        let Some(spec) = available_tools.iter().find(|s| s.name == tc.name) else {
+                            tool_summary_lines.push(format!("Tool '{}' is unavailable.", tc.name));
+                            continue;
+                        };
+                        match tools::classify_tool_action(spec, turn_tainted) {
+                            tools::ToolDecision::AutoExecute => {
+                                if tc.name == "search_vault" {
+                                    let q = tc
+                                        .arguments
+                                        .get("query")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or(clean_prompt);
+                                    let lim = tc
+                                        .arguments
+                                        .get("limit")
+                                        .and_then(|v| v.as_u64())
+                                        .unwrap_or(4)
+                                        .clamp(1, 6) as usize;
+                                    let (tqvec, tqbackend) = search::embed_query_for_db(
+                                        has_ollama_chunks,
+                                        q,
+                                        Some(&routing.ollama_url),
+                                    )
+                                    .await;
+                                    let hits = state
+                                        .with_db(|conn| {
+                                            let mut res = search::hybrid_search_scoped(
+                                                conn,
+                                                q,
+                                                &tqvec,
+                                                &tqbackend,
+                                                effective_behavior.recency_bias,
+                                                lim,
+                                                context_scope.as_ref(),
+                                            )?;
+                                            if shield_vault {
+                                                let vp = state.vault_path.to_string_lossy().to_string();
+                                                res.retain(|c| !c.path_or_ref.starts_with(&vp));
+                                            }
+                                            Ok(res)
+                                        })
+                                        .unwrap_or_default();
+                                    let text = hits
+                                        .iter()
+                                        .map(|h| format!("{} ({}): {}", h.doc_title, h.heading, h.snippet))
+                                        .collect::<Vec<_>>()
+                                        .join("\n---\n");
+                                    tool_summary_lines.push(tools::wrap_untrusted_tool_output(
+                                        &tc.name,
+                                        None,
+                                        if text.is_empty() { "No matching vault notes found." } else { &text },
+                                    ));
+                                } else if tc.name == "web_search" {
+                                    turn_tainted = true;
+                                    let q = tc
+                                        .arguments
+                                        .get("query")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or(clean_prompt);
+                                    let w_hits = web::gather_web_citations_with_key(
+                                        q,
+                                        "on",
+                                        brave_key.as_deref(),
+                                    )
+                                    .await;
+                                    let text = w_hits
+                                        .iter()
+                                        .map(|c| format!("{} [{}]: {}", c.doc_title, c.path_or_ref, c.snippet))
+                                        .collect::<Vec<_>>()
+                                        .join("\n---\n");
+                                    tool_summary_lines.push(tools::wrap_untrusted_tool_output(
+                                        &tc.name,
+                                        None,
+                                        if text.is_empty() { "No live web results found." } else { &text },
+                                    ));
+                                } else if tc.name == "fetch_url" {
+                                    turn_tainted = true;
+                                    let u = tc.arguments.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                                    let w_hits = web::gather_web_citations_with_key(u, "on", None).await;
+                                    let text = w_hits
+                                        .iter()
+                                        .map(|c| format!("{} [{}]: {}", c.doc_title, c.path_or_ref, c.snippet))
+                                        .collect::<Vec<_>>()
+                                        .join("\n---\n");
+                                    tool_summary_lines.push(tools::wrap_untrusted_tool_output(
+                                        &tc.name,
+                                        None,
+                                        if text.is_empty() { "Could not read that URL." } else { &text },
+                                    ));
+                                }
+                            }
+                            tools::ToolDecision::RequireApproval { reason: _ } => {
+                                let seq = DROP_SEQ.fetch_add(1, Ordering::Relaxed);
+                                let appr_id = format!("appr-{seq}");
+                                let summary = if tc.name == "save_vault" {
+                                    let title = tc.arguments.get("title").and_then(|v| v.as_str()).unwrap_or("Note");
+                                    let bucket = tc.arguments.get("bucket").and_then(|v| v.as_str()).unwrap_or("inbox");
+                                    format!("Save note '{title}' into {bucket}")
+                                } else {
+                                    format!("Run mutating action '{}'", tc.name)
+                                };
+                                let pending = tools::PendingToolApproval {
+                                    id: appr_id.clone(),
+                                    conversation_id: conversation_id.clone(),
+                                    tool_name: tc.name.clone(),
+                                    server_id: spec.server_id.clone(),
+                                    summary,
+                                    arguments_json: serde_json::to_string_pretty(&tc.arguments).unwrap_or_default(),
+                                    tainted: turn_tainted,
+                                    created_at: now_unix(),
+                                };
+                                if let Ok(mut g) = state.pending_approvals.lock() {
+                                    g.insert(appr_id, pending.clone());
+                                }
+                                let _ = app.emit("saku://tool-approval", pending);
+                                tool_summary_lines.push(format!(
+                                    "Tool '{}' requires explicit user approval in SAKU UI and has NOT executed yet. Explain what was queued and continue.",
+                                    tc.name
+                                ));
+                            }
+                            tools::ToolDecision::Blocked { reason } => {
+                                tool_summary_lines.push(format!("Blocked '{}': {reason}", tc.name));
+                            }
+                        }
+                    }
+                    extra_msgs.push((
+                        "assistant".into(),
+                        if outcome.text.trim().is_empty() {
+                            "[Requested local/web tool lookup]".into()
+                        } else {
+                            outcome.text
+                        },
+                    ));
+                    extra_msgs.push(("user".into(), tool_summary_lines.join("\n\n")));
+                }
+            }
+        }
     };
 
     match completion_res {
@@ -2121,50 +2395,52 @@ async fn send_chat_message(
 
             let mut vault_actions: Vec<VaultActionRecord> = Vec::new();
             for (bucket, title, body) in pending_saves {
-                let seq = DROP_SEQ.fetch_add(1, Ordering::Relaxed);
-                let org_bucket = vault_bucket_rel(&bucket).to_string();
-                let dest = state
-                    .vault_path
-                    .join(&org_bucket)
-                    .join(format!("{}-{seq}.md", sanitize_filename(&title)));
-                if std::fs::create_dir_all(dest.parent().unwrap()).is_ok() {
-                    let md = format!("# {title}\n\n{body}\n");
-                    if std::fs::write(&dest, &md).is_ok() {
-                        let _ = rebuild_vault_index(&state.vault_path);
-                        let dest_str = dest.to_string_lossy().to_string();
-                        let _ = upsert_document(
-                            &state.db_path,
-                            "note",
-                            &dest_str,
-                            &title,
-                            &md,
-                            Some(&routing.ollama_url),
-                        )
-                        .await;
-                        let rec = VaultActionRecord {
-                            title,
-                            bucket: org_bucket,
-                            path: dest_str,
-                        };
-                        let _ = app.emit(
-                            "saku://chat-stream",
-                            StreamEventPayload {
-                                conversation_id: conversation_id.clone(),
-                                state: "vault_action".into(),
-                                vault_action: Some(rec.clone()),
-                                ..Default::default()
-                            },
-                        );
-                        vault_actions.push(rec);
+                if turn_tainted {
+                    let seq = DROP_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let appr_id = format!("appr-{seq}");
+                    let pending = tools::PendingToolApproval {
+                        id: appr_id.clone(),
+                        conversation_id: conversation_id.clone(),
+                        tool_name: "save_vault".into(),
+                        server_id: None,
+                        summary: format!("Save note '{title}' into {bucket}"),
+                        arguments_json: serde_json::json!({
+                            "bucket": bucket,
+                            "title": title,
+                            "content": body
+                        })
+                        .to_string(),
+                        tainted: true,
+                        created_at: now_unix(),
+                    };
+                    if let Ok(mut g) = state.pending_approvals.lock() {
+                        g.insert(appr_id, pending.clone());
                     }
+                    let _ = app.emit("saku://tool-approval", pending);
+                    continue;
+                }
+                if let Ok(rec) = execute_vault_write(
+                    &app,
+                    &state,
+                    &conversation_id,
+                    &routing.ollama_url,
+                    &bucket,
+                    &title,
+                    &body,
+                )
+                .await
+                {
+                    vault_actions.push(rec);
                 }
             }
 
             let saved = state.with_db(|conn| {
-                let applied_ids: Vec<String> = playbook_rules.iter().map(|r| r.id.clone()).collect();
-                let _ = save_last_applied_rules(conn, &routed_avatar, &applied_ids);
-                let updated_growth = record_agent_interaction(conn, &routed_avatar, clean_prompt)?;
-                let _ = sync_growth_markdown(&state.vault_path, &updated_growth);
+                if tools::allow_auto_playbook_write(turn_tainted) {
+                    let applied_ids: Vec<String> = playbook_rules.iter().map(|r| r.id.clone()).collect();
+                    let _ = save_last_applied_rules(conn, &routed_avatar, &applied_ids);
+                    let updated_growth = record_agent_interaction(conn, &routed_avatar, clean_prompt)?;
+                    let _ = sync_growth_markdown(&state.vault_path, &updated_growth);
+                }
                 append_message_full(
                     conn,
                     &conversation_id,
@@ -2278,6 +2554,7 @@ pub fn run() {
                 watcher: Mutex::new(watcher),
                 vault_auth: Mutex::new(VaultAuthSession::default()),
                 local_runtime,
+                pending_approvals: Mutex::new(std::collections::HashMap::new()),
             });
 
             if let Ok(tray_menu) = MenuBuilder::new(app)
@@ -2361,6 +2638,8 @@ pub fn run() {
             get_local_runtime_status,
             setup_local_model,
             stop_local_runtime,
+            list_pending_tool_approvals,
+            resolve_tool_approval,
             toggle_quick_window,
             open_main_window,
             configure_quick_access,

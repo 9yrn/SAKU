@@ -158,6 +158,17 @@ export interface SemanticEmbeddingStatus {
   total_chunks: number;
 }
 
+export interface PendingToolApproval {
+  id: string;
+  conversation_id: string;
+  tool_name: string;
+  server_id: string | null;
+  summary: string;
+  arguments_json: string;
+  tainted: boolean;
+  created_at: number;
+}
+
 export interface ClipboardSanitizeResult {
   text: string;
   blocked: boolean;

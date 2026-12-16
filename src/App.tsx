@@ -45,6 +45,7 @@ import {
   type EmailAccountInput,
   type EmailAccountSummary,
   type IndexStats,
+  type PendingToolApproval,
   type PersonaDoc,
   type ProviderId,
   type RoutingConfig,
@@ -123,6 +124,8 @@ export const App: React.FC = () => {
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("ai");
   const [bootLoaded, setBootLoaded] = useState(false);
   const [showOnboarding, setShowOnboarding] = useState(false);
+  const [pendingApprovals, setPendingApprovals] = useState<PendingToolApproval[]>([]);
+  const [approvalBusy, setApprovalBusy] = useState(false);
 
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
   const [syncing, setSyncing] = useState(false);
@@ -335,6 +338,45 @@ export const App: React.FC = () => {
         setBootLoaded(true);
       });
   }, []);
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    api
+      .listPendingToolApprovals?.()
+      .then((list) => {
+        if (!disposed && Array.isArray(list) && list.length > 0) {
+          setPendingApprovals(list);
+        }
+      })
+      .catch(() => {});
+    api
+      .onToolApproval?.((item) => {
+        if (disposed) return;
+        setPendingApprovals((prev) =>
+          prev.some((p) => p.id === item.id) ? prev : [...prev, item],
+        );
+      })
+      .then((fn) => {
+        if (disposed) fn?.();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
+  const handleResolveApproval = async (item: PendingToolApproval, approved: boolean) => {
+    setApprovalBusy(true);
+    try {
+      await api.resolveToolApproval(item.id, approved);
+    } finally {
+      setPendingApprovals((prev) => prev.filter((p) => p.id !== item.id));
+      setApprovalBusy(false);
+    }
+  };
 
   useEffect(() => {
     const theme = resolveTheme(uiPrefs.active_theme, uiPrefs.custom_themes);
@@ -1388,6 +1430,69 @@ export const App: React.FC = () => {
               setShowOnboarding(false);
             }}
           />
+        )}
+
+        {pendingApprovals.length > 0 && (
+          <div
+            className="modal-scrim modal-instant"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Approve Tool Action"
+          >
+            <div className="modal-card" style={{ maxWidth: 480 }}>
+              <h2 className="section-title" style={{ marginTop: 0 }}>
+                Approve Tool Action
+              </h2>
+              <p style={{ margin: "0.35rem 0", fontSize: "0.9rem", fontWeight: 550 }}>
+                {pendingApprovals[0].summary}
+              </p>
+              <div style={{ display: "flex", gap: "0.4rem", flexWrap: "wrap", marginBottom: "0.5rem" }}>
+                <span className="pill">{pendingApprovals[0].tool_name}</span>
+                <span className="pill">
+                  {pendingApprovals[0].server_id
+                    ? `MCP: ${pendingApprovals[0].server_id}`
+                    : "Built-in"}
+                </span>
+                {pendingApprovals[0].tainted && (
+                  <span className="pill" style={{ color: "var(--warning)" }}>
+                    Untrusted external input
+                  </span>
+                )}
+              </div>
+              <pre
+                style={{
+                  margin: "0 0 0.75rem",
+                  padding: "0.55rem 0.7rem",
+                  borderRadius: 10,
+                  background: "var(--bg-card-muted)",
+                  fontSize: "0.75rem",
+                  maxHeight: 160,
+                  overflow: "auto",
+                  whiteSpace: "pre-wrap",
+                }}
+              >
+                {pendingApprovals[0].arguments_json}
+              </pre>
+              <div style={{ display: "flex", justifyContent: "flex-end", gap: "0.5rem" }}>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={approvalBusy}
+                  onClick={() => void handleResolveApproval(pendingApprovals[0], false)}
+                >
+                  Deny
+                </button>
+                <button
+                  type="button"
+                  className="btn-primary"
+                  disabled={approvalBusy}
+                  onClick={() => void handleResolveApproval(pendingApprovals[0], true)}
+                >
+                  Approve
+                </button>
+              </div>
+            </div>
+          </div>
         )}
 
         {searchOpen && (

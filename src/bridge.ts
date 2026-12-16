@@ -20,6 +20,7 @@ import type {
   LocalRuntimeProgress,
   LocalRuntimeStatus,
   LocalSetupResult,
+  PendingToolApproval,
   PersonaDoc,
   QuickAccessStatus,
   RoutingConfig,
@@ -205,6 +206,12 @@ export const api = {
     handler: (payload: LocalRuntimeProgress) => void,
   ): Promise<UnlistenFn> =>
     listen<LocalRuntimeProgress>("saku://local-runtime-progress", (e) => handler(e.payload)),
+  listPendingToolApprovals: () =>
+    invoke<PendingToolApproval[]>("list_pending_tool_approvals"),
+  resolveToolApproval: (approvalId: string, approved: boolean) =>
+    invoke<string>("resolve_tool_approval", { approvalId, approved }),
+  onToolApproval: (handler: (payload: PendingToolApproval) => void): Promise<UnlistenFn> =>
+    listen<PendingToolApproval>("saku://tool-approval", (e) => handler(e.payload)),
   onChatStream: (handler: (payload: StreamEventPayload) => void): Promise<UnlistenFn> =>
     listen<StreamEventPayload>("saku://chat-stream", (e) => handler(e.payload)),
 };

@@ -1178,17 +1178,39 @@ struct OpenAiChoice {
 #[derive(Deserialize)]
 struct OpenAiDelta {
     content: Option<String>,
+    tool_calls: Option<Vec<OpenAiToolCallDelta>>,
+}
+#[derive(Deserialize)]
+struct OpenAiToolCallDelta {
+    index: Option<usize>,
+    id: Option<String>,
+    function: Option<OpenAiToolFnDelta>,
+}
+#[derive(Deserialize)]
+struct OpenAiToolFnDelta {
+    name: Option<String>,
+    arguments: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct AnthropicEvent {
     #[serde(rename = "type")]
     event_type: Option<String>,
+    index: Option<usize>,
+    content_block: Option<AnthropicContentBlock>,
     delta: Option<AnthropicDelta>,
+}
+#[derive(Deserialize)]
+struct AnthropicContentBlock {
+    #[serde(rename = "type")]
+    block_type: Option<String>,
+    id: Option<String>,
+    name: Option<String>,
 }
 #[derive(Deserialize)]
 struct AnthropicDelta {
     text: Option<String>,
+    partial_json: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1204,10 +1226,17 @@ struct GeminiContent {
     parts: Option<Vec<GeminiPart>>,
 }
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct GeminiPart {
     text: Option<String>,
     #[serde(default)]
     thought: bool,
+    function_call: Option<GeminiFunctionCall>,
+}
+#[derive(Deserialize)]
+struct GeminiFunctionCall {
+    name: Option<String>,
+    args: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -1218,6 +1247,22 @@ struct OllamaChatChunk {
 #[derive(Deserialize)]
 struct OllamaMsg {
     content: Option<String>,
+    tool_calls: Option<Vec<OllamaToolCall>>,
+}
+#[derive(Deserialize)]
+struct OllamaToolCall {
+    function: Option<OllamaToolFn>,
+}
+#[derive(Deserialize)]
+struct OllamaToolFn {
+    name: Option<String>,
+    arguments: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LlmTurnOutcome {
+    pub text: String,
+    pub tool_calls: Vec<crate::tools::ToolCallRequest>,
 }
 
 fn is_ollama_thinking_model(model: &str) -> bool {
@@ -1356,6 +1401,55 @@ pub async fn run_llm_completion_with_learning(
     max_snippet_chars: usize,
     max_memories: usize,
 ) -> Result<String, String> {
+    let outcome = run_llm_turn_with_tools(
+        app,
+        conversation_id,
+        routing,
+        behavior,
+        api_key,
+        history,
+        citations,
+        provider_override,
+        model_override,
+        shared_notes,
+        growth,
+        allow_vault_writes,
+        team_transcript,
+        emit_deltas,
+        playbook_rules,
+        exemplars,
+        max_snippet_chars,
+        max_memories,
+        &[],
+        &[],
+    )
+    .await?;
+    Ok(outcome.text)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_llm_turn_with_tools(
+    app: &AppHandle,
+    conversation_id: &str,
+    routing: &RoutingConfig,
+    behavior: &BehaviorConfig,
+    api_key: Option<&str>,
+    history: &[ChatMessage],
+    citations: &[Citation],
+    provider_override: Option<&str>,
+    model_override: Option<&str>,
+    shared_notes: &[SharedNote],
+    growth: Option<&AgentGrowth>,
+    allow_vault_writes: bool,
+    team_transcript: &[CollaborationTurn],
+    emit_deltas: bool,
+    playbook_rules: &[PlaybookRule],
+    exemplars: &[SavedExemplar],
+    max_snippet_chars: usize,
+    max_memories: usize,
+    tools: &[crate::tools::ToolSpec],
+    extra_messages: &[(String, String)],
+) -> Result<LlmTurnOutcome, String> {
     let provider = provider_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -1373,7 +1467,10 @@ pub async fn run_llm_completion_with_learning(
         max_snippet_chars,
         max_memories,
     );
-    let turn_msgs = attach_turn_context_to_history(history, &dynamic_context);
+    let mut turn_msgs = attach_turn_context_to_history(history, &dynamic_context);
+    for (role, content) in extra_messages {
+        turn_msgs.push((role.clone(), content.clone()));
+    }
     let temperature = derived_temperature(behavior);
     let max_tokens = derived_max_tokens(behavior);
 
@@ -1391,6 +1488,7 @@ pub async fn run_llm_completion_with_learning(
     let client = shared_llm_client()?;
 
     let mut full_text = String::new();
+    let mut collected_tools: Vec<crate::tools::ToolCallRequest> = Vec::new();
 
     match provider {
         "ollama" => {
@@ -1399,15 +1497,21 @@ pub async fn run_llm_completion_with_learning(
             for (role, content) in &turn_msgs {
                 msgs.push(serde_json::json!({ "role": role, "content": content }));
             }
+            let mut payload = build_ollama_chat_payload(
+                &model,
+                msgs,
+                temperature,
+                max_tokens,
+                &behavior.reasoning_effort,
+            );
+            if !tools.is_empty() {
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("tools".into(), serde_json::json!(crate::tools::to_openai_tools(tools)));
+                }
+            }
             let resp = client
                 .post(&url)
-                .json(&build_ollama_chat_payload(
-                    &model,
-                    msgs,
-                    temperature,
-                    max_tokens,
-                    &behavior.reasoning_effort,
-                ))
+                .json(&payload)
                 .send()
                 .await
                 .map_err(|_| {
@@ -1427,19 +1531,34 @@ pub async fn run_llm_completion_with_learning(
             let mut buf = String::new();
             let mut handle_ollama_line = |line: &str| -> bool {
                 if let Ok(parsed) = serde_json::from_str::<OllamaChatChunk>(line) {
-                    if let Some(delta) = parsed.message.and_then(|m| m.content) {
-                        if !delta.is_empty() {
-                            full_text.push_str(&delta);
-                            if emit_deltas {
-                                emit_stream(
-                                    app,
-                                    StreamEventPayload {
-                                        conversation_id: conversation_id.to_string(),
-                                        state: "delta".into(),
-                                        delta: Some(delta),
-                                        ..Default::default()
-                                    },
-                                );
+                    if let Some(msg) = parsed.message {
+                        if let Some(tcs) = msg.tool_calls {
+                            for (idx, tc) in tcs.into_iter().enumerate() {
+                                if let Some(func) = tc.function {
+                                    if let Some(name) = func.name.filter(|s| !s.is_empty()) {
+                                        collected_tools.push(crate::tools::ToolCallRequest {
+                                            id: format!("ollama-tc-{idx}"),
+                                            name,
+                                            arguments: func.arguments.unwrap_or_else(|| serde_json::json!({})),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(delta) = msg.content {
+                            if !delta.is_empty() {
+                                full_text.push_str(&delta);
+                                if emit_deltas {
+                                    emit_stream(
+                                        app,
+                                        StreamEventPayload {
+                                            conversation_id: conversation_id.to_string(),
+                                            state: "delta".into(),
+                                            delta: Some(delta),
+                                            ..Default::default()
+                                        },
+                                    );
+                                }
                             }
                         }
                     }
@@ -1467,7 +1586,7 @@ pub async fn run_llm_completion_with_learning(
                 .map(str::trim)
                 .filter(|k| !k.is_empty())
                 .ok_or_else(|| "OpenAI API key is not configured. Add it in Settings.".to_string())?;
-            let chunk = stream_openai_compatible(
+            let out = stream_openai_compatible(
                 client,
                 &routing.openai_base_url,
                 Some(key),
@@ -1480,16 +1599,18 @@ pub async fn run_llm_completion_with_learning(
                 conversation_id,
                 app,
                 emit_deltas,
+                tools,
             )
             .await?;
-            full_text.push_str(&chunk);
+            full_text.push_str(&out.text);
+            collected_tools = out.tool_calls;
         }
         "local" => {
             let base = routing.local_url.trim();
             if base.is_empty() {
                 return Err("Built-in local AI runtime is not started yet.".into());
             }
-            let chunk = stream_openai_compatible(
+            let out = stream_openai_compatible(
                 client,
                 base,
                 None,
@@ -1502,9 +1623,11 @@ pub async fn run_llm_completion_with_learning(
                 conversation_id,
                 app,
                 emit_deltas,
+                tools,
             )
             .await?;
-            full_text.push_str(&chunk);
+            full_text.push_str(&out.text);
+            collected_tools = out.tool_calls;
         }
         "anthropic" => {
             let key = api_key
@@ -1515,18 +1638,24 @@ pub async fn run_llm_completion_with_learning(
                 .iter()
                 .map(|(role, content)| serde_json::json!({ "role": role, "content": content }))
                 .collect();
+            let mut body_json = serde_json::json!({
+                "model": model,
+                "system": build_anthropic_system_blocks(&static_prefix, ""),
+                "messages": msgs,
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+                "stream": true
+            });
+            if !tools.is_empty() {
+                if let Some(obj) = body_json.as_object_mut() {
+                    obj.insert("tools".into(), serde_json::json!(crate::tools::to_anthropic_tools(tools)));
+                }
+            }
             let resp = client
                 .post("https://api.anthropic.com/v1/messages")
                 .header("x-api-key", key)
                 .header("anthropic-version", "2023-06-01")
-                .json(&serde_json::json!({
-                    "model": model,
-                    "system": build_anthropic_system_blocks(&static_prefix, ""),
-                    "messages": msgs,
-                    "temperature": temperature,
-                    "max_tokens": max_tokens,
-                    "stream": true
-                }))
+                .json(&body_json)
                 .send()
                 .await
                 .map_err(|e| format!("Anthropic request failed: {e}"))?;
@@ -1537,29 +1666,67 @@ pub async fn run_llm_completion_with_learning(
                 return Err(format_provider_error("Anthropic", status, &body));
             }
 
+            let mut anth_tools: std::collections::BTreeMap<usize, (String, String, String)> =
+                std::collections::BTreeMap::new();
             stream_sse_lines(resp, |data| {
                 if let Ok(parsed) = serde_json::from_str::<AnthropicEvent>(data) {
-                    if parsed.event_type.as_deref() == Some("content_block_delta") {
-                        if let Some(delta) = parsed.delta.and_then(|d| d.text) {
-                            if !delta.is_empty() {
-                                full_text.push_str(&delta);
-                                if emit_deltas {
-                                    emit_stream(
-                                        app,
-                                        StreamEventPayload {
-                                            conversation_id: conversation_id.to_string(),
-                                            state: "delta".into(),
-                                            delta: Some(delta),
-                                            ..Default::default()
-                                        },
+                    match parsed.event_type.as_deref() {
+                        Some("content_block_start") => {
+                            if let (Some(idx), Some(blk)) = (parsed.index, parsed.content_block) {
+                                if blk.block_type.as_deref() == Some("tool_use") {
+                                    anth_tools.insert(
+                                        idx,
+                                        (
+                                            blk.id.unwrap_or_else(|| format!("anth-{idx}")),
+                                            blk.name.unwrap_or_default(),
+                                            String::new(),
+                                        ),
                                     );
                                 }
                             }
                         }
+                        Some("content_block_delta") => {
+                            if let Some(d) = parsed.delta {
+                                if let (Some(idx), Some(pj)) = (parsed.index, d.partial_json) {
+                                    if let Some(entry) = anth_tools.get_mut(&idx) {
+                                        entry.2.push_str(&pj);
+                                    }
+                                }
+                                if let Some(delta) = d.text {
+                                    if !delta.is_empty() {
+                                        full_text.push_str(&delta);
+                                        if emit_deltas {
+                                            emit_stream(
+                                                app,
+                                                StreamEventPayload {
+                                                    conversation_id: conversation_id.to_string(),
+                                                    state: "delta".into(),
+                                                    delta: Some(delta),
+                                                    ..Default::default()
+                                                },
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
             })
             .await?;
+
+            for (_, (id, name, args_str)) in anth_tools {
+                if !name.trim().is_empty() {
+                    let arguments = serde_json::from_str(&args_str)
+                        .unwrap_or_else(|_| serde_json::json!({}));
+                    collected_tools.push(crate::tools::ToolCallRequest {
+                        id,
+                        name,
+                        arguments,
+                    });
+                }
+            }
         }
         "gemini" => {
             let key = api_key
@@ -1579,14 +1746,20 @@ pub async fn run_llm_completion_with_learning(
                     })
                 })
                 .collect();
+            let mut body_json = serde_json::json!({
+                "systemInstruction": { "parts": [{ "text": static_prefix }] },
+                "contents": contents,
+                "generationConfig": build_gemini_generation_config(&model, behavior, temperature, max_tokens)
+            });
+            if !tools.is_empty() {
+                if let Some(obj) = body_json.as_object_mut() {
+                    obj.insert("tools".into(), serde_json::json!(crate::tools::to_gemini_tools(tools)));
+                }
+            }
             let resp = client
                 .post(&url)
                 .header("x-goog-api-key", key)
-                .json(&serde_json::json!({
-                    "systemInstruction": { "parts": [{ "text": static_prefix }] },
-                    "contents": contents,
-                    "generationConfig": build_gemini_generation_config(&model, behavior, temperature, max_tokens)
-                }))
+                .json(&body_json)
                 .send()
                 .await
                 .map_err(|e| format!("Gemini request failed: {e}"))?;
@@ -1608,6 +1781,16 @@ pub async fn run_llm_completion_with_learning(
                         for p in parts {
                             if p.thought {
                                 continue;
+                            }
+                            if let Some(fc) = p.function_call {
+                                if let Some(name) = fc.name.filter(|s| !s.is_empty()) {
+                                    let idx = collected_tools.len();
+                                    collected_tools.push(crate::tools::ToolCallRequest {
+                                        id: format!("gem-tc-{idx}"),
+                                        name,
+                                        arguments: fc.args.unwrap_or_else(|| serde_json::json!({})),
+                                    });
+                                }
                             }
                             if let Some(delta) = p.text {
                                 if !delta.is_empty() {
@@ -1634,7 +1817,10 @@ pub async fn run_llm_completion_with_learning(
         other => return Err(format!("Unsupported provider: {other}")),
     }
 
-    Ok(full_text)
+    Ok(LlmTurnOutcome {
+        text: full_text,
+        tool_calls: collected_tools,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1651,24 +1837,31 @@ async fn stream_openai_compatible(
     conversation_id: &str,
     app: &AppHandle,
     emit_deltas: bool,
-) -> Result<String, String> {
+    tools: &[crate::tools::ToolSpec],
+) -> Result<LlmTurnOutcome, String> {
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
     let mut msgs = vec![serde_json::json!({ "role": "system", "content": static_prefix })];
     for (role, content) in turn_msgs {
         msgs.push(serde_json::json!({ "role": role, "content": content }));
+    }
+    let mut body_json = serde_json::json!({
+        "model": model,
+        "messages": msgs,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "stream": true
+    });
+    if !tools.is_empty() {
+        if let Some(obj) = body_json.as_object_mut() {
+            obj.insert("tools".into(), serde_json::json!(crate::tools::to_openai_tools(tools)));
+        }
     }
     let mut req = client.post(&url);
     if let Some(key) = api_key {
         req = req.bearer_auth(key);
     }
     let resp = req
-        .json(&serde_json::json!({
-            "model": model,
-            "messages": msgs,
-            "temperature": temperature,
-            "max_tokens": max_tokens,
-            "stream": true
-        }))
+        .json(&body_json)
         .send()
         .await
         .map_err(|e| format!("{provider_label} request failed: {e}"))?;
@@ -1680,36 +1873,71 @@ async fn stream_openai_compatible(
     }
 
     let mut out = String::new();
+    let mut tc_map: std::collections::BTreeMap<usize, (String, String, String)> =
+        std::collections::BTreeMap::new();
     stream_sse_lines(resp, |data| {
         if data == "[DONE]" {
             return;
         }
         if let Ok(parsed) = serde_json::from_str::<OpenAiChunk>(data) {
-            if let Some(delta) = parsed
-                .choices
-                .and_then(|mut c| c.pop())
-                .and_then(|c| c.delta)
-                .and_then(|d| d.content)
-            {
-                if !delta.is_empty() {
-                    out.push_str(&delta);
-                    if emit_deltas {
-                        emit_stream(
-                            app,
-                            StreamEventPayload {
-                                conversation_id: conversation_id.to_string(),
-                                state: "delta".into(),
-                                delta: Some(delta),
-                                ..Default::default()
-                            },
-                        );
+            if let Some(delta) = parsed.choices.and_then(|mut c| c.pop()).and_then(|c| c.delta) {
+                if let Some(tcs) = delta.tool_calls {
+                    for tc in tcs {
+                        let idx = tc.index.unwrap_or(0);
+                        let entry = tc_map
+                            .entry(idx)
+                            .or_insert_with(|| (format!("oai-tc-{idx}"), String::new(), String::new()));
+                        if let Some(id) = tc.id.filter(|s| !s.is_empty()) {
+                            entry.0 = id;
+                        }
+                        if let Some(f) = tc.function {
+                            if let Some(n) = f.name {
+                                entry.1.push_str(&n);
+                            }
+                            if let Some(a) = f.arguments {
+                                entry.2.push_str(&a);
+                            }
+                        }
+                    }
+                }
+                if let Some(text) = delta.content {
+                    if !text.is_empty() {
+                        out.push_str(&text);
+                        if emit_deltas {
+                            emit_stream(
+                                app,
+                                StreamEventPayload {
+                                    conversation_id: conversation_id.to_string(),
+                                    state: "delta".into(),
+                                    delta: Some(text),
+                                    ..Default::default()
+                                },
+                            );
+                        }
                     }
                 }
             }
         }
     })
     .await?;
-    Ok(out)
+
+    let tool_calls = tc_map
+        .into_values()
+        .filter(|(_, name, _)| !name.trim().is_empty())
+        .map(|(id, name, args_str)| {
+            let arguments = serde_json::from_str(&args_str).unwrap_or_else(|_| serde_json::json!({}));
+            crate::tools::ToolCallRequest {
+                id,
+                name,
+                arguments,
+            }
+        })
+        .collect();
+
+    Ok(LlmTurnOutcome {
+        text: out,
+        tool_calls,
+    })
 }
 
 async fn stream_sse_lines<F>(resp: reqwest::Response, mut on_data: F) -> Result<(), String>
