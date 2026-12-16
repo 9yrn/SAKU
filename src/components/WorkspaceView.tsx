@@ -1,10 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
+  Brain,
   Check,
   Columns2,
   Compass,
-  Copy,
+  FileText,
+  Ghost,
   Globe,
   History,
   Layers,
@@ -22,6 +24,7 @@ import {
   Trash2,
   Users,
   X,
+  Zap,
 } from "lucide-react";
 import {
   FRIENDS_CATALOG,
@@ -53,8 +56,10 @@ import {
   type WorkspaceLayout,
 } from "../types";
 import { CharacterAvatar } from "./CharacterAvatar";
+import { CopyConfirmButton } from "./CopyConfirmButton";
 import { LocalContextMenu } from "./LocalContextMenu";
 import { MarkdownMessage } from "./MarkdownMessage";
+import { QuickSwitcher } from "./QuickSwitcher";
 
 export interface AgentPaneState {
   paneId: string;
@@ -123,6 +128,7 @@ interface WorkspaceViewProps {
   ) => Promise<void>;
   onDeletePlaybookRule?: (avatarId: AvatarId, ruleId: string) => Promise<void>;
   onConsolidatePlaybook?: (avatarId: AvatarId) => Promise<string | void>;
+  onSummarizeSession?: (paneId: string) => Promise<ConversationSummary | null> | void;
   onToggleDoc: (docId: number) => void;
   onToggleFolder: (folder: string) => void;
   onSelectAllDocs: () => void;
@@ -170,6 +176,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   onRateMessage,
   onDeletePlaybookRule,
   onConsolidatePlaybook,
+  onSummarizeSession,
   onToggleDoc,
   onToggleFolder,
   onSelectAllDocs,
@@ -189,7 +196,17 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   const [teachInput, setTeachInput] = useState("");
   const [consolidatingAgent, setConsolidatingAgent] = useState<AvatarId | null>(null);
   const [consolidateNote, setConsolidateNote] = useState<string | null>(null);
-  const [copiedMsgId, setCopiedMsgId] = useState<number | null>(null);
+  const [summarizingPane, setSummarizingPane] = useState<string | null>(null);
+  const [summarizedPane, setSummarizedPane] = useState<string | null>(null);
+  const summarizeTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (summarizeTimerRef.current !== null) {
+        window.clearTimeout(summarizeTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!openFriendMenuPane && !openHistoryPane && !openGrowthPane) return;
@@ -263,9 +280,22 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
               type="button"
               role="tab"
               aria-selected={activeTabId === "auto"}
-              className={`tab-pill auto-tab ${activeTabId === "auto" ? "active" : ""}`}
+              className={`tab-pill auto-tab fluid-tab-btn ${activeTabId === "auto" ? "active" : ""}`}
               onClick={() => onSelectTab("auto")}
             >
+              {activeTabId === "auto" && (
+                <motion.span
+                  layoutId="workspace-fluid-tab"
+                  data-fluid-tab-pill="true"
+                  className="fluid-tab-pill"
+                  transition={
+                    reducedMotion
+                      ? { duration: 0 }
+                      : { type: "spring", stiffness: 500, damping: 35, mass: 0.85 }
+                  }
+                  aria-hidden="true"
+                />
+              )}
               <Compass size={14} strokeWidth={1.5} /> Auto
               {autoPane.sending && <span className="live-dot" />}
             </button>
@@ -280,6 +310,19 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                   className={`tab-pill-wrap ${isSelected ? "active" : ""}`}
                   style={{ "--friend-tint": f.accentTint } as React.CSSProperties}
                 >
+                  {isSelected && (
+                    <motion.span
+                      layoutId="workspace-fluid-tab"
+                      data-fluid-tab-pill="true"
+                      className="fluid-tab-pill"
+                      transition={
+                        reducedMotion
+                          ? { duration: 0 }
+                          : { type: "spring", stiffness: 500, damping: 35, mass: 0.85 }
+                      }
+                      aria-hidden="true"
+                    />
+                  )}
                   <button
                     type="button"
                     role="tab"
@@ -402,11 +445,16 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
               ? classifyTaskAgent(inputVal)
               : null;
 
+          const assignedFriend =
+            isAuto && pane.assignedAgentId
+              ? getFriendProfile(pane.assignedAgentId)
+              : null;
+
           return (
             <section
               key={pane.paneId}
               className="agent-pane"
-              style={{ "--friend-tint": isAuto ? "var(--accent)" : friend.accentTint } as React.CSSProperties}
+              style={{ "--friend-tint": isAuto ? (assignedFriend?.accentTint ?? "var(--accent)") : friend.accentTint } as React.CSSProperties}
               aria-label={isAuto ? "Auto agent pane" : `${friend.name} agent pane`}
             >
               <header className="pane-header">
@@ -415,14 +463,26 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                   style={{ display: "flex", alignItems: "center", gap: "0.65rem", minWidth: 0, position: "relative" }}
                 >
                   {isAuto ? (
-                    <div className="auto-badge-avatar">
-                      <Compass size={18} strokeWidth={1.5} />
-                    </div>
+                    assignedFriend ? (
+                      <CharacterAvatar
+                        avatarId={assignedFriend.id}
+                        customization={avatarCustomizations[assignedFriend.id] ?? assignedFriend.defaultCustomization}
+                        state={pane.avatarState}
+                        talking={pane.sending && Boolean(pane.streamingText.trim())}
+                        reducedMotion={reducedMotion}
+                        size={38}
+                      />
+                    ) : (
+                      <div className="auto-badge-avatar">
+                        <Compass size={18} strokeWidth={1.5} />
+                      </div>
+                    )
                   ) : (
                     <CharacterAvatar
                       avatarId={pane.avatarId}
                       customization={custom}
                       state={pane.avatarState}
+                      talking={pane.sending && Boolean(pane.streamingText.trim())}
                       reducedMotion={reducedMotion}
                       size={42}
                       interactive
@@ -440,8 +500,32 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                       <strong style={{ fontSize: "0.96rem", fontWeight: 550 }}>
                         {isAuto ? "Auto-Routed" : friend.name}
                       </strong>
+                      {isAuto && pane.sending && (
+                        <AnimatePresence mode="popLayout" initial={false}>
+                          <motion.span
+                            key={assignedFriend?.id ?? "picking"}
+                            initial={reducedMotion ? false : { opacity: 0, scale: 0.9 }}
+                            animate={{ opacity: 1, scale: 1 }}
+                            exit={reducedMotion ? undefined : { opacity: 0, scale: 0.9 }}
+                            transition={{ duration: 0.14 }}
+                            className="pill auto-assign-banner"
+                          >
+                            {assignedFriend ? (
+                              <>
+                                Assigned to <strong>{assignedFriend.name}</strong>
+                              </>
+                            ) : (
+                              "Routing..."
+                            )}
+                          </motion.span>
+                        </AnimatePresence>
+                      )}
                       <span className="muted-copy" style={{ fontSize: "0.75rem" }}>
-                        {isAuto ? "Matches prompts to the right companion" : friend.role}
+                        {isAuto
+                          ? assignedFriend
+                            ? assignedFriend.role
+                            : "Matches prompts to the right companion"
+                          : friend.role}
                       </span>
                     </div>
 
@@ -642,6 +726,45 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                       <Sprout size={13} /> Lv.{growth.level} {growth.level_title}
                     </button>
                   )}
+                  {onSummarizeSession && (
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      title="Summarize this session"
+                      aria-label={`Summarize session for ${isAuto ? "Auto" : friend.name}`}
+                      disabled={
+                        pane.sending ||
+                        pane.messages.length === 0 ||
+                        summarizingPane === pane.paneId
+                      }
+                      onClick={async () => {
+                        setSummarizingPane(pane.paneId);
+                        try {
+                          await onSummarizeSession(pane.paneId);
+                          setSummarizedPane(pane.paneId);
+                          if (summarizeTimerRef.current !== null) {
+                            window.clearTimeout(summarizeTimerRef.current);
+                          }
+                          summarizeTimerRef.current = window.setTimeout(() => {
+                            setSummarizedPane((cur) => (cur === pane.paneId ? null : cur));
+                          }, 1800);
+                        } finally {
+                          setSummarizingPane(null);
+                        }
+                      }}
+                      style={{ padding: "0.28rem 0.5rem", fontSize: "0.74rem", gap: "0.3rem" }}
+                    >
+                      {summarizedPane === pane.paneId ? (
+                        <>
+                          <Check size={13} /> Summarized
+                        </>
+                      ) : (
+                        <>
+                          <FileText size={13} /> Summarize Session
+                        </>
+                      )}
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="btn-ghost"
@@ -677,8 +800,21 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                     </button>
                   )}
 
-                  {openGrowthPane === pane.paneId && !isAuto && (
-                    <div className="popover-panel" style={{ top: "calc(100% + 8px)", right: 0, width: 320 }}>
+                  <AnimatePresence>
+                    {openGrowthPane === pane.paneId && !isAuto && (
+                      <motion.div
+                        key={`growth-menu-${pane.paneId}`}
+                        initial={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.96, y: -4 }}
+                        animate={reducedMotion ? { opacity: 1 } : { opacity: 1, scale: 1, y: 0 }}
+                        exit={
+                          reducedMotion
+                            ? { opacity: 0, transition: { duration: 0.12 } }
+                            : { opacity: 0, scale: 0.96, y: -3, transition: { duration: 0.12 } }
+                        }
+                        transition={{ type: "spring", bounce: 0, duration: 0.18 }}
+                        className="popover-panel"
+                        style={{ top: "calc(100% + 8px)", right: 0, width: 320, transformOrigin: "top right" }}
+                      >
                       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "0.45rem" }}>
                         <strong style={{ fontSize: "0.86rem" }}>
                           {friend.name}'s Growth · Lv.{growth.level}
@@ -796,14 +932,25 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                           </p>
                         )}
                       </div>
-                    </div>
-                  )}
+                      </motion.div>
+                    )}
+                  </AnimatePresence>
 
-                  {openHistoryPane === pane.paneId && (
-                    <div
-                      className="popover-panel"
-                      style={{ top: "calc(100% + 8px)", right: 0, width: 260 }}
-                    >
+                  <AnimatePresence>
+                    {openHistoryPane === pane.paneId && (
+                      <motion.div
+                        key={`history-menu-${pane.paneId}`}
+                        initial={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.96, y: -4 }}
+                        animate={reducedMotion ? { opacity: 1 } : { opacity: 1, scale: 1, y: 0 }}
+                        exit={
+                          reducedMotion
+                            ? { opacity: 0, transition: { duration: 0.12 } }
+                            : { opacity: 0, scale: 0.96, y: -3, transition: { duration: 0.12 } }
+                        }
+                        transition={{ type: "spring", bounce: 0, duration: 0.18 }}
+                        className="popover-panel"
+                        style={{ top: "calc(100% + 8px)", right: 0, width: 260, transformOrigin: "top right" }}
+                      >
                       <div style={{ fontWeight: 650, fontSize: "0.84rem", marginBottom: "0.45rem" }}>
                         Recent Chats
                       </div>
@@ -818,21 +965,34 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                               key={c.id}
                               type="button"
                               className="btn-secondary"
-                              style={{ justifyContent: "flex-start", fontSize: "0.78rem", padding: "0.4rem 0.65rem" }}
+                              style={{
+                                justifyContent: "flex-start",
+                                fontSize: "0.78rem",
+                                padding: "0.4rem 0.65rem",
+                                display: "grid",
+                                gap: "2px",
+                                textAlign: "left",
+                              }}
                               onClick={() => {
                                 onLoadConversationInPane(pane.paneId, c.id);
                                 setOpenHistoryPane(null);
                               }}
                             >
-                              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontWeight: 500 }}>
                                 {c.title}
                               </span>
+                              {c.summary && (
+                                <span className="muted-copy" style={{ fontSize: "0.7rem", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                  {c.summary}
+                                </span>
+                              )}
                             </button>
                           ))}
                         </div>
                       )}
-                    </div>
-                  )}
+                      </motion.div>
+                    )}
+                  </AnimatePresence>
                 </div>
               </header>
 
@@ -843,16 +1003,6 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                 avatarCustomizations={avatarCustomizations}
                 reducedMotion={reducedMotion}
                 sharedNotes={sharedNotes}
-                copiedMsgId={copiedMsgId}
-                onCopyMessage={async (m) => {
-                  try {
-                    await navigator.clipboard?.writeText(m.content);
-                  } catch {
-                    // Ignore in headless tests
-                  }
-                  setCopiedMsgId(m.id);
-                  window.setTimeout(() => setCopiedMsgId(null), 1500);
-                }}
                 onPinMessage={(msgAvatar, content) => onPinMessage(msgAvatar, content)}
                 onRateMessage={onRateMessage}
                 onSendStarter={(s) => onSendInPane(pane.paneId, s)}
@@ -874,48 +1024,72 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                     <Compass size={12} strokeWidth={1.5} /> Will route to <strong>{getFriendProfile(autoPreview.avatarId).name}</strong> · {autoPreview.reason}
                   </div>
                 )}
-                {(onTogglePaneAutonomy || onTogglePaneVerify || onCyclePaneWebMode) && (
-                  <div className="composer-controls">
-                    {onTogglePaneAutonomy && (
-                      <button
-                        type="button"
-                        className={`toggle-chip ${pane.autonomousHandoffs !== false ? "active" : ""}`}
-                        title="Allow friends to hand off sub-tasks to other specialists & write vault drafts"
-                        aria-label={`Autonomous team handoffs for ${isAuto ? "Auto" : friend.name}`}
-                        onClick={() => onTogglePaneAutonomy(pane.paneId)}
-                      >
-                        <Users size={13} strokeWidth={1.5} /> Auto Team
-                      </button>
-                    )}
-                    {onTogglePaneVerify && (
-                      <button
-                        type="button"
-                        className={`toggle-chip ${pane.verifyPass ? "active" : ""}`}
-                        title="Run 1-pass Critique & Revise self-check before final answer (great for small local LLMs)"
-                        aria-label={`Verify pass for ${isAuto ? "Auto" : friend.name}`}
-                        onClick={() => onTogglePaneVerify(pane.paneId)}
-                      >
-                        <ShieldCheck size={13} strokeWidth={1.5} /> Verify
-                      </button>
-                    )}
-                    {onCyclePaneWebMode && (
-                      <button
-                        type="button"
-                        className={`toggle-chip ${(pane.webMode ?? "auto") !== "off" ? "active" : ""}`}
-                        title="Web context mode: Auto (weather, URLs, live queries), On (always search web), Off (local only)"
-                        aria-label={`Web access mode for ${isAuto ? "Auto" : friend.name}`}
-                        onClick={() => onCyclePaneWebMode(pane.paneId)}
-                      >
-                        <Globe size={13} strokeWidth={1.5} />{" "}
-                        {(pane.webMode ?? "auto") === "on"
-                          ? "Web: On"
-                          : (pane.webMode ?? "auto") === "off"
-                            ? "Web: Off"
-                            : "Web: Auto"}
-                      </button>
-                    )}
-                  </div>
-                )}
+                <div className="composer-controls">
+                  <QuickSwitcher
+                    variant="compact"
+                    ariaLabel={`Slash mode for ${isAuto ? "Auto" : friend.name}`}
+                    title="Cycle companion slash mode"
+                    reducedMotion={reducedMotion}
+                    modeId={pane.behavior.mode}
+                    onCycle={(nextId) => {
+                      const nextMode = nextId as SlashMode;
+                      const preset = SLASH_MODE_PRESETS[nextMode];
+                      onChangePaneBehavior(pane.paneId, {
+                        ...pane.behavior,
+                        mode: nextMode,
+                        directness: preset.directness,
+                        proactivity: preset.proactivity,
+                        recency_bias: preset.recency_bias,
+                        rigor: preset.rigor,
+                        model_tier: preset.model_tier,
+                      });
+                    }}
+                    modes={[
+                      { id: "think", label: "/think", icon: <Brain size={13} strokeWidth={1.6} /> },
+                      { id: "brief", label: "/brief", icon: <Zap size={13} strokeWidth={1.6} /> },
+                      { id: "deep", label: "/deep", icon: <Layers size={13} strokeWidth={1.6} /> },
+                      { id: "ghost", label: "/ghost", icon: <Ghost size={13} strokeWidth={1.6} /> },
+                    ]}
+                  />
+                  {onTogglePaneAutonomy && (
+                    <button
+                      type="button"
+                      className={`toggle-chip ${pane.autonomousHandoffs !== false ? "active" : ""}`}
+                      title="Allow friends to hand off sub-tasks to other specialists & write vault drafts"
+                      aria-label={`Autonomous team handoffs for ${isAuto ? "Auto" : friend.name}`}
+                      onClick={() => onTogglePaneAutonomy(pane.paneId)}
+                    >
+                      <Users size={13} strokeWidth={1.5} /> Auto Team
+                    </button>
+                  )}
+                  {onTogglePaneVerify && (
+                    <button
+                      type="button"
+                      className={`toggle-chip ${pane.verifyPass ? "active" : ""}`}
+                      title="Run 1-pass Critique & Revise self-check before final answer (great for small local LLMs)"
+                      aria-label={`Verify pass for ${isAuto ? "Auto" : friend.name}`}
+                      onClick={() => onTogglePaneVerify(pane.paneId)}
+                    >
+                      <ShieldCheck size={13} strokeWidth={1.5} /> Verify
+                    </button>
+                  )}
+                  {onCyclePaneWebMode && (
+                    <QuickSwitcher
+                      variant="compact"
+                      ariaLabel={`Web access mode for ${isAuto ? "Auto" : friend.name}`}
+                      title="Web context mode: Auto (weather, URLs, live queries), On (always search web), Off (local only)"
+                      active={(pane.webMode ?? "auto") !== "off"}
+                      reducedMotion={reducedMotion}
+                      modeId={pane.webMode ?? "auto"}
+                      onCycle={() => onCyclePaneWebMode(pane.paneId)}
+                      modes={[
+                        { id: "auto", label: "Web: Auto", icon: <Globe size={13} strokeWidth={1.5} /> },
+                        { id: "on", label: "Web: On", icon: <Globe size={13} strokeWidth={1.5} /> },
+                        { id: "off", label: "Web: Off", icon: <Globe size={13} strokeWidth={1.5} /> },
+                      ]}
+                    />
+                  )}
+                </div>
                 <div className="composer-pill">
                   <button
                     type="button"
@@ -1001,8 +1175,6 @@ interface PaneStreamProps {
   avatarCustomizations: Record<AvatarId, AvatarCustomization>;
   reducedMotion: boolean;
   sharedNotes: SharedNote[];
-  copiedMsgId: number | null;
-  onCopyMessage: (m: ChatMessage) => void;
   onPinMessage: (avatarId: AvatarId, content: string) => void;
   onRateMessage?: (
     paneId: string,
@@ -1068,8 +1240,6 @@ const PaneStream: React.FC<PaneStreamProps> = ({
   avatarCustomizations,
   reducedMotion,
   sharedNotes,
-  copiedMsgId,
-  onCopyMessage,
   onPinMessage,
   onRateMessage,
   onSendStarter,
@@ -1191,15 +1361,15 @@ const PaneStream: React.FC<PaneStreamProps> = ({
             {m.role === "assistant" && (
               <>
                 <div className="bubble-actions">
-                  <button
-                    type="button"
-                    className="btn-ghost"
+                  <CopyConfirmButton
+                    value={m.content}
+                    copyText="Copy"
+                    copiedText="Copied"
+                    ariaLabel="Copy assistant reply"
+                    reducedMotion={reducedMotion}
+                    className="btn-ghost copy-confirm-btn"
                     style={{ padding: "0.15rem 0.45rem", fontSize: "0.72rem" }}
-                    onClick={() => onCopyMessage(m)}
-                  >
-                    {copiedMsgId === m.id ? <Check size={12} /> : <Copy size={12} />}
-                    {copiedMsgId === m.id ? "Copied" : "Copy"}
-                  </button>
+                  />
                   <button
                     type="button"
                     className={isPinned ? "btn-primary" : "btn-ghost"}
@@ -1292,70 +1462,70 @@ const PaneStream: React.FC<PaneStreamProps> = ({
 
       {pane.sending && (
         <div className="bubble-row assistant">
-          {isAuto && (
-            <motion.div
-              key={pane.assignedAgentId ?? "picking"}
-              initial={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.94, y: 6 }}
-              animate={reducedMotion ? { opacity: 1 } : { opacity: 1, scale: 1, y: 0 }}
-              transition={{ type: "spring", stiffness: 360, damping: 24 }}
-              className="auto-assign-banner"
-            >
-              {(() => {
-                const candidate = pane.assignedAgentId
-                  ? getFriendProfile(pane.assignedAgentId)
-                  : FRIENDS_CATALOG[cycleIdx];
-                return (
-                  <>
-                    <CharacterAvatar
-                      avatarId={candidate.id}
-                      customization={avatarCustomizations[candidate.id]}
-                      state={pane.assignedAgentId ? "generating" : "retrieving"}
-                      reducedMotion={reducedMotion}
-                      size={26}
-                    />
-                    <span>
-                      {pane.assignedAgentId ? (
-                        <>
-                          Assigned to <strong>{candidate.name}</strong>
-                          {pane.assignedReason ? ` — ${pane.assignedReason}` : ""}
-                        </>
-                      ) : (
-                        <>Choosing specialist… checking {candidate.name}</>
-                      )}
-                    </span>
-                  </>
-                );
-              })()}
-            </motion.div>
-          )}
           {pane.streamingCollabTurns.length > 0 && (
             <CollabThreadView turns={pane.streamingCollabTurns} defaultOpen />
           )}
-          <div className="bubble assistant streaming-bubble">
-            {smoothText ? (
-              <div>
-                <MarkdownMessage text={smoothText} citations={pane.streamingCitations} />
-                <span className="md-stream-caret" aria-hidden="true" />
-              </div>
-            ) : (
-              <span className="muted-copy" style={{ display: "inline-flex", alignItems: "center", gap: "0.45rem" }}>
-                <span className="typing-dots" aria-hidden="true">
-                  <span />
-                  <span />
-                  <span />
-                </span>
-                {pane.searchingWeb
-                  ? "Searching live web..."
-                  : pane.verifying
-                    ? "Running 1-pass self-critique & verify..."
-                    : pane.avatarState === "retrieving"
-                      ? "Checking your local vault..."
-                      : isAuto
-                        ? "Picking the best friend & thinking..."
-                        : friend.thinkingVerb}
-              </span>
-            )}
-          </div>
+          {(() => {
+            const streamingFriend = isAuto
+              ? pane.assignedAgentId
+                ? getFriendProfile(pane.assignedAgentId)
+                : FRIENDS_CATALOG[cycleIdx]
+              : friend;
+            const isSpeaking = pane.sending && Boolean(smoothText.trim());
+            return (
+              <>
+                {isAuto && (
+                  <span className="muted-copy" style={{ fontSize: "0.72rem", marginLeft: 34 }}>
+                    {pane.assignedAgentId
+                      ? streamingFriend.name
+                      : `Routing · checking ${streamingFriend.name}...`}
+                  </span>
+                )}
+                <div
+                  className="assistant-msg-wrap"
+                  style={{ "--friend-tint": streamingFriend.accentTint } as React.CSSProperties}
+                >
+                  <div className="assistant-msg-avatar">
+                    <CharacterAvatar
+                      avatarId={streamingFriend.id}
+                      customization={
+                        avatarCustomizations[streamingFriend.id] ?? streamingFriend.defaultCustomization
+                      }
+                      state={pane.avatarState}
+                      talking={isSpeaking}
+                      reducedMotion={reducedMotion}
+                      size={26}
+                    />
+                  </div>
+                  <div className="bubble assistant streaming-bubble">
+                    {smoothText ? (
+                      <div>
+                        <MarkdownMessage text={smoothText} citations={pane.streamingCitations} />
+                        <span className="md-stream-caret" aria-hidden="true" />
+                      </div>
+                    ) : (
+                      <span className="muted-copy" style={{ display: "inline-flex", alignItems: "center", gap: "0.45rem" }}>
+                        <span className="typing-dots" aria-hidden="true">
+                          <span />
+                          <span />
+                          <span />
+                        </span>
+                        {pane.searchingWeb
+                          ? "Searching live web..."
+                          : pane.verifying
+                            ? "Running 1-pass self-critique & verify..."
+                            : pane.avatarState === "retrieving"
+                              ? "Checking your local vault..."
+                              : isAuto && !pane.assignedAgentId
+                                ? "Routing to the best companion..."
+                                : streamingFriend.thinkingVerb}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              </>
+            );
+          })()}
         </div>
       )}
 

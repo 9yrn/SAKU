@@ -7,6 +7,7 @@ interface CharacterAvatarProps {
   avatarId: AvatarId;
   customization?: AvatarCustomization;
   state?: AvatarState;
+  talking?: boolean;
   reducedMotion?: boolean;
   size?: number;
   interactive?: boolean;
@@ -20,6 +21,7 @@ export const CharacterAvatar: React.FC<CharacterAvatarProps> = ({
   avatarId,
   customization,
   state = "idle",
+  talking,
   reducedMotion = false,
   size = 44,
   interactive = false,
@@ -29,6 +31,7 @@ export const CharacterAvatar: React.FC<CharacterAvatarProps> = ({
   ariaLabel,
 }) => {
   const cfg = customization ?? DEFAULT_AVATAR_CUSTOMIZATIONS[avatarId];
+  const isTalking = Boolean(talking);
   const bgColor = cfg.bgColor ?? "transparent";
   const isTransparent = bgColor === "transparent";
   const isDarkBg = bgColor === "#1E1B4B" || bgColor === "#0F172A";
@@ -119,6 +122,7 @@ export const CharacterAvatar: React.FC<CharacterAvatarProps> = ({
           size={spriteSize}
           expression={cfg.expression}
           eyewear={cfg.eyewear}
+          talking={isTalking}
         />
       </span>
     </span>

@@ -21,6 +21,7 @@ import {
 } from "../types";
 import { CharacterAvatar } from "./CharacterAvatar";
 import { MarkdownMessage } from "./MarkdownMessage";
+import { SakuLogoMark } from "./SakuLogoMark";
 
 const QUICK_BEHAVIOR: BehaviorConfig = {
   mode: "think",
@@ -201,9 +202,11 @@ export const QuickSakuWindow: React.FC = () => {
               avatarId={activeAvatar}
               customization={uiPrefs.avatar_customizations[activeAvatar]}
               state={sending ? "generating" : "idle"}
+              talking={sending && Boolean(smooth.trim())}
               reducedMotion={uiPrefs.reduced_motion}
               size={30}
             />
+            <SakuLogoMark size={16} />
             <strong style={{ fontSize: "0.92rem", fontWeight: 550 }}>Quick SAKU</strong>
             <span className="pill">
               {targetMode === "auto" ? "Auto-routed" : activeFriend.name}

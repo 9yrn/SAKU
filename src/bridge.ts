@@ -75,6 +75,8 @@ export const api = {
     invoke<ChatMessage[]>("get_conversation_messages", { conversationId }),
   deleteConversation: (conversationId: string) =>
     invoke<ConversationSummary[]>("delete_conversation", { conversationId }),
+  summarizeConversationSession: (conversationId: string) =>
+    invoke<ConversationSummary>("summarize_conversation_session", { conversationId }),
   globalSearch: (query: string, recencyBias?: number) =>
     invoke<Citation[]>("global_search", { query, recencyBias }),
   sendChatMessage: (

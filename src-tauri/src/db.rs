@@ -324,6 +324,12 @@ pub struct ConversationSummary {
     pub title: String,
     pub mode: String,
     pub updated_at: i64,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub message_count: i64,
+    #[serde(default)]
+    pub agent_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -469,7 +475,10 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
             id TEXT PRIMARY KEY,
             title TEXT NOT NULL,
             mode TEXT NOT NULL,
-            updated_at INTEGER NOT NULL
+            updated_at INTEGER NOT NULL,
+            summary TEXT NOT NULL DEFAULT '',
+            message_count INTEGER NOT NULL DEFAULT 0,
+            agent_id TEXT
         );
         CREATE TABLE IF NOT EXISTS messages (
             id INTEGER PRIMARY KEY,
@@ -494,7 +503,16 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
     )
     .map_err(|e| format!("init schema: {e}"))?;
 
-    // Migrate existing messages tables missing metadata columns
+    // Migrate existing conversations & messages tables missing metadata columns
+    let _ = conn.execute(
+        "ALTER TABLE conversations ADD COLUMN summary TEXT NOT NULL DEFAULT ''",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE conversations ADD COLUMN message_count INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
+    let _ = conn.execute("ALTER TABLE conversations ADD COLUMN agent_id TEXT", []);
     let _ = conn.execute("ALTER TABLE messages ADD COLUMN agent_id TEXT", []);
     let _ = conn.execute("ALTER TABLE messages ADD COLUMN route_reason TEXT", []);
     let _ = conn.execute(
@@ -527,6 +545,7 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
         }
         set_setting(conn, "blocklist_seeded", "1")?;
     }
+    backfill_legacy_conversations(conn)?;
     Ok(())
 }
 
@@ -701,9 +720,332 @@ pub fn delete_document_by_path(conn: &Connection, path_or_ref: &str) -> Result<(
     Ok(())
 }
 
+fn truncate_chars_on_word(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let prefix: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+    if let Some(last_space) = prefix.rfind(' ') {
+        if last_space >= max_chars / 3 {
+            return format!("{}…", prefix[..last_space].trim_end());
+        }
+    }
+    format!("{}…", prefix.trim_end())
+}
+
+fn squeeze_char_runs(word: &str) -> String {
+    let mut out = String::with_capacity(word.len());
+    let mut prev: Option<char> = None;
+    for ch in word.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if prev != Some(lower) {
+            out.push(lower);
+            prev = Some(lower);
+        }
+    }
+    out
+}
+
+fn is_elongated_greeting_token(token: &str) -> bool {
+    matches!(
+        squeeze_char_runs(token).as_str(),
+        "hi" | "hey" | "helo" | "yo" | "sup"
+    )
+}
+
+fn is_elongated_companion_token(token: &str) -> bool {
+    matches!(
+        squeeze_char_runs(token).as_str(),
+        "saku" | "mika" | "ren" | "nori" | "kumo"
+    )
+}
+
+fn strip_filler_prefixes(raw: &str) -> String {
+    const FILLERS: &[&str] = &[
+        "hey saku",
+        "hi saku",
+        "hello saku",
+        "hey mika",
+        "hey ren",
+        "hey nori",
+        "hey kumo",
+        "can you please",
+        "could you please",
+        "would you please",
+        "please help me",
+        "i need you to",
+        "i want you to",
+        "tell me about",
+        "help me",
+        "can you",
+        "could you",
+        "would you",
+        "tell me",
+        "please",
+        "hello",
+        "hey",
+        "hi",
+        "yo",
+    ];
+    let mut current = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut saw_greeting = false;
+    loop {
+        let lower = current.to_lowercase();
+        let mut matched_len = None;
+        for pat in FILLERS {
+            if lower.starts_with(pat) {
+                let rest = &lower[pat.len()..];
+                let next = rest.chars().next();
+                if next.is_none()
+                    || matches!(next, Some(c) if c.is_whitespace() || ",:-!.".contains(c))
+                {
+                    if matches!(
+                        *pat,
+                        "hi" | "hey" | "hello" | "yo" | "hey saku" | "hi saku" | "hello saku"
+                            | "hey mika" | "hey ren" | "hey nori" | "hey kumo"
+                    ) {
+                        saw_greeting = true;
+                    }
+                    matched_len = Some(pat.len());
+                    break;
+                }
+            }
+        }
+        if matched_len.is_none() && !current.is_empty() {
+            let end_idx = current
+                .find(|c: char| c.is_whitespace() || ",:-!.".contains(c))
+                .unwrap_or(current.len());
+            let token = &lower[..end_idx];
+            if is_elongated_greeting_token(token) {
+                saw_greeting = true;
+                matched_len = Some(end_idx);
+            } else if saw_greeting && is_elongated_companion_token(token) {
+                matched_len = Some(end_idx);
+            }
+        }
+        let Some(len) = matched_len else {
+            break;
+        };
+        current = current[len..]
+            .trim_start_matches(|c: char| c.is_whitespace() || ",:-!.".contains(c))
+            .to_string();
+    }
+    current
+}
+
+fn clean_topic_title(raw: &str) -> String {
+    let cleaned = strip_filler_prefixes(raw);
+    let cleaned = cleaned.trim_end_matches(|c: char| "?!.".contains(c)).trim();
+    let lower = cleaned.to_lowercase();
+    if cleaned.is_empty()
+        || matches!(
+            lower.as_str(),
+            "thanks" | "thank you" | "ok" | "okay" | "test" | "testing"
+        )
+    {
+        return String::new();
+    }
+    let mut chars = cleaned.chars();
+    let capitalized = match chars.next() {
+        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+        None => String::new(),
+    };
+    truncate_chars_on_word(&capitalized, 48)
+}
+
+fn strip_citation_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            if let Some(rel_end) = input[i..].find(']') {
+                let inner = &input[i + 1..i + rel_end];
+                let mut chars = inner.chars();
+                let is_cite = matches!(chars.next(), Some('S' | 'W' | 'D' | 'M'))
+                    && !chars.as_str().is_empty()
+                    && chars.all(|c| c.is_ascii_digit());
+                if is_cite {
+                    i += rel_end + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn clean_summary_line(raw: &str) -> String {
+    let mut parts = Vec::new();
+    for line in raw.lines() {
+        let t = line
+            .trim()
+            .trim_start_matches(|c: char| "#>-*•".contains(c) || c.is_whitespace());
+        if !t.is_empty() {
+            parts.push(t);
+        }
+    }
+    let joined = parts.join(" ");
+    let without_md = joined
+        .replace("**", "")
+        .replace("__", "")
+        .replace('`', "");
+    let without_cites = strip_citation_tags(&without_md);
+    let collapsed = without_cites.split_whitespace().collect::<Vec<_>>().join(" ");
+    truncate_chars_on_word(&collapsed, 120)
+}
+
+fn derive_title_and_summary_from_pairs<'a>(
+    items: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> (String, String) {
+    let collected: Vec<(&str, &str)> = items.into_iter().collect();
+    let mut best_title = String::new();
+    let mut fallback_user = String::new();
+    let mut last_assistant = String::new();
+    let mut last_user = String::new();
+
+    for (role, content) in &collected {
+        if *role == "user" {
+            let trimmed = content.trim();
+            if !trimmed.is_empty() {
+                last_user = trimmed.to_string();
+                if fallback_user.is_empty() {
+                    fallback_user = truncate_chars_on_word(
+                        &trimmed.split_whitespace().collect::<Vec<_>>().join(" "),
+                        48,
+                    );
+                }
+                if best_title.is_empty() {
+                    let candidate = clean_topic_title(trimmed);
+                    if candidate.chars().count() >= 4 {
+                        best_title = candidate;
+                    }
+                }
+            }
+        } else if *role == "assistant" {
+            let candidate = clean_summary_line(content);
+            if !candidate.is_empty() {
+                last_assistant = candidate;
+            }
+        }
+    }
+
+    let title = if !best_title.is_empty() {
+        best_title
+    } else if !fallback_user.is_empty() {
+        fallback_user
+    } else {
+        "New Session".to_string()
+    };
+
+    let summary = if !last_assistant.is_empty() {
+        last_assistant
+    } else {
+        clean_summary_line(&last_user)
+    };
+
+    (title, summary)
+}
+
+pub fn derive_session_title_and_summary(messages: &[ChatMessage]) -> (String, String) {
+    derive_title_and_summary_from_pairs(
+        messages.iter().map(|m| (m.role.as_str(), m.content.as_str())),
+    )
+}
+
+pub fn summarize_conversation(
+    conn: &Connection,
+    conversation_id: &str,
+) -> Result<ConversationSummary, String> {
+    let msgs = get_messages(conn, conversation_id)?;
+    let (title, summary) = derive_session_title_and_summary(&msgs);
+    let msg_count = msgs.len() as i64;
+    let latest_agent = msgs.iter().rev().find_map(|m| m.agent_id.clone());
+
+    conn.execute(
+        "UPDATE conversations
+         SET title = ?1,
+             summary = ?2,
+             message_count = ?3,
+             agent_id = COALESCE(?4, agent_id)
+         WHERE id = ?5",
+        params![title, summary, msg_count, latest_agent, conversation_id],
+    )
+    .map_err(|e| format!("update summarized conversation: {e}"))?;
+
+    conn.query_row(
+        "SELECT id, title, mode, updated_at, summary, message_count, agent_id
+         FROM conversations WHERE id = ?1",
+        params![conversation_id],
+        |r| {
+            Ok(ConversationSummary {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                mode: r.get(2)?,
+                updated_at: r.get(3)?,
+                summary: r.get(4)?,
+                message_count: r.get(5)?,
+                agent_id: r.get(6)?,
+            })
+        },
+    )
+    .map_err(|e| format!("load summarized conversation: {e}"))
+}
+
+pub fn backfill_legacy_conversations(conn: &Connection) -> Result<(), String> {
+    let mut stmt = conn
+        .prepare("SELECT id, title FROM conversations WHERE summary = '' OR message_count = 0")
+        .map_err(|e| format!("prepare legacy conv backfill: {e}"))?;
+    let pending: Vec<(String, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(|e| format!("query legacy conv backfill: {e}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("collect legacy conv backfill: {e}"))?;
+    drop(stmt);
+
+    for (conv_id, existing_title) in pending {
+        let msgs = get_messages(conn, &conv_id)?;
+        if msgs.is_empty() {
+            continue;
+        }
+        let (derived_title, summary) = derive_session_title_and_summary(&msgs);
+        let msg_count = msgs.len() as i64;
+        let latest_agent = msgs.iter().rev().find_map(|m| m.agent_id.clone());
+        let next_title = if derived_title != "New Session"
+            && (clean_topic_title(&existing_title).is_empty() || existing_title != derived_title)
+        {
+            derived_title
+        } else {
+            existing_title
+        };
+        conn.execute(
+            "UPDATE conversations
+             SET title = ?1,
+                 summary = CASE WHEN summary = '' THEN ?2 ELSE summary END,
+                 message_count = ?3,
+                 agent_id = COALESCE(?4, agent_id)
+             WHERE id = ?5",
+            params![next_title, summary, msg_count, latest_agent, conv_id],
+        )
+        .map_err(|e| format!("apply legacy conv backfill: {e}"))?;
+    }
+    Ok(())
+}
+
 pub fn list_conversations(conn: &Connection) -> Result<Vec<ConversationSummary>, String> {
     let mut stmt = conn
-        .prepare("SELECT id, title, mode, updated_at FROM conversations ORDER BY updated_at DESC")
+        .prepare(
+            "SELECT c.id, c.title, c.mode, c.updated_at, c.summary,
+                    CASE WHEN c.message_count > 0 THEN c.message_count
+                         ELSE (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id) END,
+                    c.agent_id
+             FROM conversations c
+             ORDER BY c.updated_at DESC",
+        )
         .map_err(|e| format!("prepare conversations: {e}"))?;
     let rows = stmt
         .query_map([], |r| {
@@ -712,6 +1054,9 @@ pub fn list_conversations(conn: &Connection) -> Result<Vec<ConversationSummary>,
                 title: r.get(1)?,
                 mode: r.get(2)?,
                 updated_at: r.get(3)?,
+                summary: r.get(4)?,
+                message_count: r.get(5)?,
+                agent_id: r.get(6)?,
             })
         })
         .map_err(|e| format!("query conversations: {e}"))?;
@@ -777,8 +1122,9 @@ pub fn append_message_full(
         .unchecked_transaction()
         .map_err(|e| format!("begin message tx: {e}"))?;
     tx.execute(
-        "INSERT OR IGNORE INTO conversations(id, title, mode, updated_at) VALUES(?1, 'New Chat', ?2, ?3)",
-        params![conversation_id, mode_for_conv, now],
+        "INSERT OR IGNORE INTO conversations(id, title, mode, updated_at, summary, message_count, agent_id)
+         VALUES(?1, 'New Chat', ?2, ?3, '', 0, ?4)",
+        params![conversation_id, mode_for_conv, now, agent_id],
     )
     .map_err(|e| format!("ensure conv: {e}"))?;
     tx.execute(
@@ -789,37 +1135,75 @@ pub fn append_message_full(
     .map_err(|e| format!("insert message: {e}"))?;
     let msg_id = tx.last_insert_rowid();
 
+    let mut stmt = tx
+        .prepare("SELECT role, content FROM messages WHERE conversation_id = ?1 ORDER BY id ASC")
+        .map_err(|e| format!("prepare conv history: {e}"))?;
+    let pairs: Vec<(String, String)> = stmt
+        .query_map(params![conversation_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(|e| format!("query conv history: {e}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("collect conv history: {e}"))?;
+    drop(stmt);
+
+    let msg_count = pairs.len() as i64;
+    let (derived_title, derived_summary) =
+        derive_title_and_summary_from_pairs(pairs.iter().map(|(r, c)| (r.as_str(), c.as_str())));
+
+    let existing_title: String = tx
+        .query_row(
+            "SELECT title FROM conversations WHERE id = ?1",
+            params![conversation_id],
+            |r| r.get(0),
+        )
+        .unwrap_or_default();
+    let should_refresh_title = existing_title == "New Chat"
+        || existing_title == "New Session"
+        || clean_topic_title(&existing_title).chars().count() < 4
+        || (role == "user" && msg_count <= 3);
+    let next_title = if should_refresh_title {
+        derived_title
+    } else {
+        existing_title
+    };
+
     if role == "user" {
-        let count: i64 = tx
-            .query_row(
-                "SELECT COUNT(*) FROM messages WHERE conversation_id = ?1",
-                params![conversation_id],
-                |r| r.get(0),
-            )
-            .map_err(|e| format!("count msgs: {e}"))?;
-        if count == 1 {
-            let preview: String = content.trim().chars().take(48).collect();
-            let title = if preview.is_empty() {
-                "New Chat".to_string()
-            } else {
-                preview
-            };
-            tx.execute(
-                "UPDATE conversations SET title = ?1, mode = ?2, updated_at = ?3 WHERE id = ?4",
-                params![title, mode_for_conv, now, conversation_id],
-            )
-            .map_err(|e| format!("update conv title: {e}"))?;
-        } else {
-            tx.execute(
-                "UPDATE conversations SET mode = ?1, updated_at = ?2 WHERE id = ?3",
-                params![mode_for_conv, now, conversation_id],
-            )
-            .map_err(|e| format!("touch conv: {e}"))?;
-        }
+        tx.execute(
+            "UPDATE conversations
+             SET title = ?1,
+                 mode = ?2,
+                 updated_at = ?3,
+                 summary = CASE WHEN summary = '' THEN ?4 ELSE summary END,
+                 message_count = ?5,
+                 agent_id = COALESCE(?6, agent_id)
+             WHERE id = ?7",
+            params![
+                next_title,
+                mode_for_conv,
+                now,
+                derived_summary,
+                msg_count,
+                agent_id,
+                conversation_id
+            ],
+        )
+        .map_err(|e| format!("update conv title: {e}"))?;
     } else {
         tx.execute(
-            "UPDATE conversations SET updated_at = ?1 WHERE id = ?2",
-            params![now, conversation_id],
+            "UPDATE conversations
+             SET title = ?1,
+                 updated_at = ?2,
+                 summary = ?3,
+                 message_count = ?4,
+                 agent_id = COALESCE(?5, agent_id)
+             WHERE id = ?6",
+            params![
+                next_title,
+                now,
+                derived_summary,
+                msg_count,
+                agent_id,
+                conversation_id
+            ],
         )
         .map_err(|e| format!("touch conv: {e}"))?;
     }
@@ -1219,5 +1603,194 @@ mod tests {
             local_routing.selected_models.get("local").map(String::as_str),
             Some("qwen3-4b-q4")
         );
+    }
+
+    #[test]
+    fn session_summary_strips_filler_and_persists_manual_summary() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+
+        let messages = vec![
+            ChatMessage {
+                id: 1,
+                conversation_id: "sess-1".into(),
+                role: "user".into(),
+                content: "Hey Saku, can you please help me plan my Q4 product roadmap?".into(),
+                citations: vec![],
+                created_at: 1_700_000_000,
+                agent_id: Some("saku".into()),
+                route_reason: None,
+                collab_turns: vec![],
+                vault_actions: vec![],
+            },
+            ChatMessage {
+                id: 2,
+                conversation_id: "sess-1".into(),
+                role: "assistant".into(),
+                content: "## Q4 Roadmap\nFocus on **local-first memory** [S1], fast session summaries, and offline reliability.".into(),
+                citations: vec![],
+                created_at: 1_700_000_010,
+                agent_id: Some("nori".into()),
+                route_reason: None,
+                collab_turns: vec![],
+                vault_actions: vec![],
+            },
+        ];
+
+        let (title, summary) = derive_session_title_and_summary(&messages);
+        assert!(!title.to_lowercase().starts_with("hey saku"));
+        assert!(!title.to_lowercase().starts_with("can you"));
+        assert!(title.to_lowercase().contains("plan my q4 product roadmap"), "title={title}");
+        assert!(title.chars().count() <= 48);
+        assert!(summary.contains("local-first memory"), "summary={summary}");
+        assert!(!summary.contains("##"));
+        assert!(!summary.contains("[S1]"));
+        assert!(summary.chars().count() <= 120);
+
+        let greeting_first = vec![
+            ChatMessage {
+                id: 3,
+                conversation_id: "sess-greet".into(),
+                role: "user".into(),
+                content: "hi".into(),
+                citations: vec![],
+                created_at: 1_700_000_000,
+                agent_id: Some("saku".into()),
+                route_reason: None,
+                collab_turns: vec![],
+                vault_actions: vec![],
+            },
+            ChatMessage {
+                id: 4,
+                conversation_id: "sess-greet".into(),
+                role: "assistant".into(),
+                content: "Hey! What are we tackling?".into(),
+                citations: vec![],
+                created_at: 1_700_000_002,
+                agent_id: Some("saku".into()),
+                route_reason: None,
+                collab_turns: vec![],
+                vault_actions: vec![],
+            },
+            ChatMessage {
+                id: 5,
+                conversation_id: "sess-greet".into(),
+                role: "user".into(),
+                content: "Debug my Rust SQLite migration error".into(),
+                citations: vec![],
+                created_at: 1_700_000_010,
+                agent_id: Some("saku".into()),
+                route_reason: None,
+                collab_turns: vec![],
+                vault_actions: vec![],
+            },
+        ];
+        let (upgraded_title, _) = derive_session_title_and_summary(&greeting_first);
+        assert_eq!(upgraded_title, "Debug my Rust SQLite migration error");
+
+        append_message_full(
+            &conn,
+            "sess-persist",
+            "user",
+            "Hey Saku, can you organize my reading notes?",
+            &[],
+            "think",
+            Some("saku"),
+            None,
+            &[],
+            &[],
+        )
+        .unwrap();
+        append_message_full(
+            &conn,
+            "sess-persist",
+            "assistant",
+            "Grouped your 3 articles into **03-knowledge/reading.md** [S1] with key takeaways.",
+            &[],
+            "think",
+            Some("nori"),
+            None,
+            &[],
+            &[],
+        )
+        .unwrap();
+
+        let listed = list_conversations(&conn).unwrap();
+        let item = listed.iter().find(|c| c.id == "sess-persist").unwrap();
+        assert_eq!(item.message_count, 2);
+        assert_eq!(item.agent_id.as_deref(), Some("nori"));
+        assert!(!item.summary.is_empty());
+
+        let manual = summarize_conversation(&conn, "sess-persist").unwrap();
+        assert_eq!(manual.id, "sess-persist");
+        assert!(!manual.title.to_lowercase().starts_with("hey saku"));
+        assert!(manual.summary.contains("Grouped your 3 articles"));
+        assert_eq!(manual.message_count, 2);
+    }
+
+    #[test]
+    fn legacy_conversations_backfill_and_strip_elongated_greetings() {
+        assert_eq!(clean_topic_title("Hi mikaaaaaa"), "");
+        assert_eq!(clean_topic_title("heyyyyy sakuuu!!"), "");
+        assert_eq!(
+            clean_topic_title("hi whats the weather like today"),
+            "Whats the weather like today"
+        );
+
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+
+        // Simulate legacy conversation rows written before summary/message_count existed
+        conn.execute(
+            "INSERT INTO conversations(id, title, mode, updated_at, summary, message_count)
+             VALUES('legacy-weather', 'hi whats the weather like today', 'think', 1700000100, '', 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages(conversation_id, role, content, citations_json, created_at, agent_id)
+             VALUES('legacy-weather', 'user', 'hi whats the weather like today', '[]', 1700000101, 'saku')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages(conversation_id, role, content, citations_json, created_at, agent_id)
+             VALUES('legacy-weather', 'assistant', 'Clear skies in Colombo, 29C with a light breeze [W1].', '[]', 1700000105, 'kumo')",
+            [],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO conversations(id, title, mode, updated_at, summary, message_count)
+             VALUES('legacy-hi', 'Hi mikaaaaaa', 'brief', 1700000200, '', 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages(conversation_id, role, content, citations_json, created_at, agent_id)
+             VALUES('legacy-hi', 'user', 'Hi mikaaaaaa', '[]', 1700000201, 'mika')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages(conversation_id, role, content, citations_json, created_at, agent_id)
+             VALUES('legacy-hi', 'assistant', 'Hi! What task are we lining up?', '[]', 1700000203, 'mika')",
+            [],
+        )
+        .unwrap();
+
+        backfill_legacy_conversations(&conn).unwrap();
+
+        let listed = list_conversations(&conn).unwrap();
+        let weather = listed.iter().find(|c| c.id == "legacy-weather").unwrap();
+        assert_eq!(weather.title, "Whats the weather like today");
+        assert!(weather.summary.contains("Clear skies in Colombo"));
+        assert!(!weather.summary.contains("[W1]"));
+        assert_eq!(weather.message_count, 2);
+        assert_eq!(weather.agent_id.as_deref(), Some("kumo"));
+
+        let hi = listed.iter().find(|c| c.id == "legacy-hi").unwrap();
+        assert_eq!(hi.message_count, 2);
+        assert!(!hi.summary.is_empty());
     }
 }

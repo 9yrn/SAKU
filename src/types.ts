@@ -434,6 +434,9 @@ export interface ConversationSummary {
   title: string;
   mode: SlashMode;
   updated_at: number;
+  summary?: string;
+  message_count?: number;
+  agent_id?: string | null;
 }
 
 export interface Citation {

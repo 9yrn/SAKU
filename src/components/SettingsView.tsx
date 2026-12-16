@@ -44,6 +44,7 @@ import type {
   VerifyProviderResult,
 } from "../types";
 import { AvatarStudio } from "./AvatarStudio";
+import { FluidTabs } from "./FluidTabs";
 
 export type SettingsTab = "ai" | "friends" | "appearance" | "benchmarks";
 
@@ -266,44 +267,33 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               Connect AI providers, read friend personas & growth, and customize layout & feel.
             </p>
           </div>
-          <div className="segmented-row" role="tablist" aria-label="Settings sections">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === "ai"}
-              className={`seg-btn ${tab === "ai" ? "active" : ""}`}
-              onClick={() => setTab("ai")}
-            >
-              <Cpu size={14} /> AI & Models
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === "friends"}
-              className={`seg-btn ${tab === "friends" ? "active" : ""}`}
-              onClick={() => setTab("friends")}
-            >
-              <Users size={16} strokeWidth={1.5} /> Friends & Avatars
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === "appearance"}
-              className={`seg-btn ${tab === "appearance" ? "active" : ""}`}
-              onClick={() => setTab("appearance")}
-            >
-              <Palette size={14} /> Appearance & General
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === "benchmarks"}
-              className={`seg-btn ${tab === "benchmarks" ? "active" : ""}`}
-              onClick={() => setTab("benchmarks")}
-            >
-              <Gauge size={14} /> Dev & Benchmarks
-            </button>
-          </div>
+          <FluidTabs
+            layoutId="settings-fluid-tab"
+            ariaLabel="Settings sections"
+            className="segmented-row fluid-tabs"
+            tabClassName="seg-btn fluid-tab-btn"
+            reducedMotion={uiPrefs.reduced_motion}
+            activeId={tab}
+            onChange={(nextId) => setTab(nextId as SettingsTab)}
+            tabs={[
+              { id: "ai", label: "AI & Models", icon: <Cpu size={14} /> },
+              {
+                id: "friends",
+                label: "Friends & Avatars",
+                icon: <Users size={15} strokeWidth={1.5} />,
+              },
+              {
+                id: "appearance",
+                label: "Appearance & General",
+                icon: <Palette size={14} />,
+              },
+              {
+                id: "benchmarks",
+                label: "Dev & Benchmarks",
+                icon: <Gauge size={14} />,
+              },
+            ]}
+          />
         </div>
 
         {status && (
@@ -315,7 +305,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
       {tab === "ai" && (
         <>
-          <section className="bento-card span-12">
+          <div className="span-12 studio-section-label">Local AI &amp; Offline Capabilities</div>
+
+          <section className="bento-card span-6">
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: "0.5rem", flexWrap: "wrap" }}>
               <div>
                 <h2 className="section-title" style={{ display: "flex", alignItems: "center", gap: 6 }}>
@@ -397,7 +389,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             )}
           </section>
 
-          <section className="bento-card span-12">
+          <section className="bento-card span-6">
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "0.5rem", flexWrap: "wrap" }}>
               <div>
                 <h2 className="section-title" style={{ display: "flex", alignItems: "center", gap: 6 }}>
@@ -407,7 +399,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   Local pure-Rust semantic embeddings ({semanticStatus?.model_name ?? "minishlab/potion-base-8M"}) find synonyms and concepts across your vault offline.
                 </p>
               </div>
-              <div style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", flexWrap: "wrap" }}>
                 <span className="pill">
                   {semanticStatus?.loaded
                     ? `Active (${semanticStatus.semantic_chunks}/${semanticStatus.total_chunks} chunks)`
@@ -439,6 +431,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </div>
             </div>
           </section>
+
+          <div className="span-12 studio-section-label">AI Providers &amp; Models</div>
 
           {PROVIDER_META.map((meta) => {
             const st = apiKeys.find((k) => k.provider === meta.id);

@@ -26,6 +26,7 @@ const { mockApi } = vi.hoisted(() => ({
     updateBlocklist: vi.fn(),
     getConversationMessages: vi.fn(),
     deleteConversation: vi.fn(),
+    summarizeConversationSession: vi.fn(),
     globalSearch: vi.fn(),
     sendChatMessage: vi.fn(),
     autoClassifyPrompt: vi.fn(),

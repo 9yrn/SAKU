@@ -136,14 +136,35 @@ const PixelFaceOverlay: React.FC<{
   );
 };
 
+const PixelTalkingMouth: React.FC = () => (
+  <g data-pixel-talking-mouth="true" aria-hidden="true">
+    <rect x={16} y={24} width={8} height={3} fill="#FCE6C9" />
+    <g className="pixel-mouth-frame pixel-mouth-f1">
+      <rect x={18} y={25} width={4} height={1} fill="#231E3A" />
+    </g>
+    <g className="pixel-mouth-frame pixel-mouth-f2">
+      <rect x={18} y={24} width={4} height={2} fill="#231E3A" />
+      <rect x={19} y={25} width={2} height={1} fill="#D96B7D" />
+    </g>
+    <g className="pixel-mouth-frame pixel-mouth-f3">
+      <rect x={17} y={24} width={6} height={1} fill="#231E3A" />
+      <rect x={18} y={25} width={4} height={2} fill="#231E3A" />
+      <rect x={19} y={25} width={2} height={1} fill="#F294A4" />
+    </g>
+  </g>
+);
+
 export const PixelSprite: React.FC<{
   avatarId: AvatarId;
   size: number;
   expression?: AvatarExpression;
   eyewear?: AvatarEyewear;
-}> = ({ avatarId, size, expression = "default", eyewear = "auto" }) => {
+  talking?: boolean;
+}> = ({ avatarId, size, expression = "default", eyewear = "auto", talking = false }) => {
   const dim = Math.round(size);
   const overlay = <PixelFaceOverlay avatarId={avatarId} expression={expression} eyewear={eyewear} />;
+  const talkingMouth = talking ? <PixelTalkingMouth /> : null;
+  const talkingAttr = talking ? "true" : "false";
   switch (avatarId) {
     case "nori":
       return (
@@ -157,6 +178,7 @@ export const PixelSprite: React.FC<{
           aria-label="Nori Pixel Avatar"
           data-expression={expression}
           data-eyewear={eyewear}
+          data-talking={talkingAttr}
         >
           <path fill="#231E3A" d="M17 1h6v1h-6zM15 2h3v1h-3zM22 2h3v1h-3zM14 3h2v1h-2zM18 3h8v1h-8zM13 4h14v1h-14zM13 5h14v1h-14zM14 6h12v1h-12zM14 7h1v1h-1zM25 7h1v1h-1zM13 8h2v1h-2zM25 8h2v1h-2zM11 9h7v1h-7zM22 9h7v1h-7zM9 10h22v1h-22zM8 11h5v1h-5zM18 11h4v1h-4zM27 11h5v1h-5zM7 12h26v1h-26zM7 13h11v1h-11zM22 13h11v1h-11zM7 14h9v1h-9zM24 14h9v1h-9zM7 15h7v1h-7zM26 15h7v1h-7zM7 16h6v1h-6zM15 16h3v1h-3zM22 16h3v1h-3zM27 16h6v1h-6zM7 17h6v1h-6zM27 17h6v1h-6zM7 18h6v1h-6zM14 18h4v1h-4zM22 18h4v1h-4zM27 18h6v1h-6zM7 19h7v1h-7zM18 19h4v1h-4zM26 19h7v1h-7zM7 20h7v1h-7zM15 20h1v1h-1zM18 20h1v1h-1zM21 20h1v1h-1zM23 20h1v1h-1zM26 20h7v1h-7zM7 21h7v1h-7zM15 21h2v1h-2zM18 21h1v1h-1zM21 21h1v1h-1zM23 21h2v1h-2zM26 21h7v1h-7zM7 22h7v1h-7zM18 22h1v1h-1zM20 22h2v1h-2zM26 22h7v1h-7zM7 23h6v1h-6zM14 23h4v1h-4zM19 23h2v1h-2zM22 23h4v1h-4zM27 23h6v1h-6zM7 24h6v1h-6zM27 24h6v1h-6zM7 25h6v1h-6zM17 25h1v1h-1zM22 25h1v1h-1zM27 25h6v1h-6zM6 26h8v1h-8zM18 26h4v1h-4zM26 26h8v1h-8zM6 27h8v1h-8zM26 27h8v1h-8zM7 28h9v1h-9zM24 28h9v1h-9zM8 29h6v1h-6zM15 29h10v1h-10zM26 29h6v1h-6zM16 30h1v1h-1zM23 30h1v1h-1zM16 31h1v1h-1zM23 31h1v1h-1zM15 32h2v1h-2zM23 32h2v1h-2zM13 33h2v1h-2zM17 33h1v1h-1zM22 33h1v1h-1zM25 33h2v1h-2zM11 34h2v1h-2zM17 34h2v1h-2zM21 34h2v1h-2zM27 34h2v1h-2zM10 35h1v1h-1zM18 35h4v1h-4zM29 35h1v1h-1zM9 36h1v1h-1zM30 36h1v1h-1zM8 37h1v1h-1zM31 37h1v1h-1zM8 38h1v1h-1zM11 38h1v1h-1zM28 38h1v1h-1zM31 38h1v1h-1zM7 39h1v1h-1zM11 39h1v1h-1zM28 39h1v1h-1zM32 39h1v1h-1z" />
           <path fill="#3A335C" d="M18 2h4v1h-4zM16 3h2v1h-2zM13 11h5v1h-5zM22 11h5v1h-5z" />
@@ -171,6 +193,7 @@ export const PixelSprite: React.FC<{
           <path fill="#EBC5A2" d="M17 30h6v1h-6zM17 31h1v1h-1zM22 31h1v1h-1z" />
           <path fill="#228A6B" d="M13 36h1v1h-1zM26 36h1v1h-1zM12 37h2v1h-2zM26 37h2v1h-2z" />
           {overlay}
+          {talkingMouth}
         </svg>
       );
     case "ren":
@@ -185,6 +208,7 @@ export const PixelSprite: React.FC<{
           aria-label="Ren Pixel Avatar"
           data-expression={expression}
           data-eyewear={eyewear}
+          data-talking={talkingAttr}
         >
           <path fill="#231E3A" d="M14 3h4v1h-4zM22 3h4v1h-4zM13 4h1v1h-1zM18 4h1v1h-1zM21 4h1v1h-1zM26 4h1v1h-1zM14 5h1v1h-1zM18 5h4v1h-4zM25 5h1v1h-1zM14 6h12v1h-12zM12 7h4v1h-4zM24 7h4v1h-4zM11 8h3v1h-3zM16 8h8v1h-8zM26 8h3v1h-3zM10 9h2v1h-2zM14 9h4v1h-4zM22 9h4v1h-4zM28 9h2v1h-2zM9 10h2v1h-2zM12 10h16v1h-16zM29 10h2v1h-2zM9 11h1v1h-1zM11 11h18v1h-18zM30 11h1v1h-1zM8 12h2v1h-2zM11 12h5v1h-5zM18 12h4v1h-4zM24 12h5v1h-5zM30 12h2v1h-2zM8 13h2v1h-2zM11 13h4v1h-4zM25 13h4v1h-4zM30 13h2v1h-2zM8 14h2v1h-2zM11 14h3v1h-3zM26 14h3v1h-3zM30 14h2v1h-2zM8 15h2v1h-2zM11 15h2v1h-2zM27 15h2v1h-2zM30 15h2v1h-2zM8 16h2v1h-2zM11 16h2v1h-2zM15 16h3v1h-3zM22 16h3v1h-3zM27 16h2v1h-2zM30 16h2v1h-2zM7 17h1v1h-1zM11 17h2v1h-2zM27 17h2v1h-2zM32 17h1v1h-1zM7 18h1v1h-1zM11 18h2v1h-2zM14 18h4v1h-4zM22 18h4v1h-4zM27 18h2v1h-2zM32 18h1v1h-1zM7 19h1v1h-1zM11 19h3v1h-3zM18 19h4v1h-4zM26 19h3v1h-3zM32 19h1v1h-1zM7 20h1v1h-1zM11 20h3v1h-3zM15 20h2v1h-2zM18 20h1v1h-1zM21 20h1v1h-1zM23 20h1v1h-1zM26 20h3v1h-3zM32 20h1v1h-1zM7 21h1v1h-1zM11 21h4v1h-4zM17 21h2v1h-2zM21 21h1v1h-1zM23 21h2v1h-2zM26 21h3v1h-3zM32 21h1v1h-1zM7 22h1v1h-1zM11 22h3v1h-3zM18 22h1v1h-1zM20 22h2v1h-2zM26 22h3v1h-3zM32 22h1v1h-1zM7 23h1v1h-1zM11 23h2v1h-2zM14 23h4v1h-4zM19 23h2v1h-2zM22 23h4v1h-4zM27 23h2v1h-2zM32 23h1v1h-1zM8 24h2v1h-2zM11 24h2v1h-2zM27 24h2v1h-2zM30 24h2v1h-2zM11 25h2v1h-2zM17 25h1v1h-1zM22 25h1v1h-1zM27 25h2v1h-2zM12 26h2v1h-2zM18 26h4v1h-4zM26 26h2v1h-2zM13 27h2v1h-2zM25 27h2v1h-2zM14 28h2v1h-2zM24 28h2v1h-2zM15 29h10v1h-10zM16 30h1v1h-1zM23 30h1v1h-1zM16 31h1v1h-1zM23 31h1v1h-1zM15 32h2v1h-2zM23 32h2v1h-2zM13 33h2v1h-2zM17 33h1v1h-1zM22 33h1v1h-1zM25 33h2v1h-2zM11 34h2v1h-2zM17 34h2v1h-2zM21 34h2v1h-2zM27 34h2v1h-2zM10 35h1v1h-1zM18 35h4v1h-4zM29 35h1v1h-1zM9 36h1v1h-1zM30 36h1v1h-1zM8 37h1v1h-1zM31 37h1v1h-1zM8 38h1v1h-1zM11 38h1v1h-1zM28 38h1v1h-1zM31 38h1v1h-1zM7 39h1v1h-1zM11 39h1v1h-1zM28 39h1v1h-1zM32 39h1v1h-1z" />
           <path fill="#84E69D" d="M14 4h1v1h-1zM17 4h1v1h-1zM22 4h1v1h-1zM25 4h1v1h-1z" />
@@ -199,6 +223,7 @@ export const PixelSprite: React.FC<{
           <path fill="#E56150" d="M15 33h2v1h-2zM23 33h2v1h-2zM13 34h4v1h-4zM23 34h4v1h-4zM11 35h7v1h-7zM22 35h7v1h-7zM10 36h3v1h-3zM14 36h12v1h-12zM27 36h3v1h-3zM9 37h3v1h-3zM14 37h12v1h-12zM28 37h3v1h-3zM9 38h2v1h-2zM12 38h16v1h-16zM29 38h2v1h-2zM8 39h3v1h-3zM12 39h16v1h-16zM29 39h3v1h-3z" />
           <path fill="#C24739" d="M13 36h1v1h-1zM26 36h1v1h-1zM12 37h2v1h-2zM26 37h2v1h-2z" />
           {overlay}
+          {talkingMouth}
         </svg>
       );
     case "kumo":
@@ -213,6 +238,7 @@ export const PixelSprite: React.FC<{
           aria-label="Kumo Pixel Avatar"
           data-expression={expression}
           data-eyewear={eyewear}
+          data-talking={talkingAttr}
         >
           <path fill="#231E3A" d="M16 7h8v1h-8zM14 8h12v1h-12zM13 9h4v1h-4zM23 9h4v1h-4zM12 10h16v1h-16zM11 11h18v1h-18zM11 12h18v1h-18zM11 13h4v1h-4zM19 13h2v1h-2zM25 13h4v1h-4zM11 14h3v1h-3zM26 14h3v1h-3zM11 15h2v1h-2zM27 15h2v1h-2zM11 16h2v1h-2zM15 16h3v1h-3zM22 16h3v1h-3zM27 16h2v1h-2zM11 17h2v1h-2zM27 17h2v1h-2zM10 18h3v1h-3zM27 18h3v1h-3zM10 19h1v1h-1zM12 19h1v1h-1zM16 19h2v1h-2zM22 19h2v1h-2zM27 19h1v1h-1zM29 19h1v1h-1zM10 20h1v1h-1zM12 20h1v1h-1zM16 20h2v1h-2zM22 20h2v1h-2zM27 20h1v1h-1zM29 20h1v1h-1zM10 21h1v1h-1zM12 21h1v1h-1zM20 21h1v1h-1zM27 21h1v1h-1zM29 21h1v1h-1zM10 22h3v1h-3zM19 22h2v1h-2zM27 22h3v1h-3zM11 23h2v1h-2zM27 23h2v1h-2zM11 24h2v1h-2zM27 24h2v1h-2zM12 25h2v1h-2zM18 25h4v1h-4zM26 25h2v1h-2zM12 26h2v1h-2zM26 26h2v1h-2zM13 27h2v1h-2zM25 27h2v1h-2zM14 28h2v1h-2zM24 28h2v1h-2zM15 29h10v1h-10zM16 30h1v1h-1zM23 30h1v1h-1zM16 31h1v1h-1zM23 31h1v1h-1zM15 32h2v1h-2zM23 32h2v1h-2zM13 33h2v1h-2zM17 33h1v1h-1zM22 33h1v1h-1zM25 33h2v1h-2zM11 34h2v1h-2zM17 34h2v1h-2zM21 34h2v1h-2zM27 34h2v1h-2zM10 35h1v1h-1zM18 35h4v1h-4zM29 35h1v1h-1zM9 36h1v1h-1zM30 36h1v1h-1zM8 37h1v1h-1zM31 37h1v1h-1zM8 38h1v1h-1zM11 38h1v1h-1zM28 38h1v1h-1zM31 38h1v1h-1zM7 39h1v1h-1zM11 39h1v1h-1zM28 39h1v1h-1zM32 39h1v1h-1z" />
           <path fill="#3A335C" d="M17 9h6v1h-6z" />
@@ -223,6 +249,7 @@ export const PixelSprite: React.FC<{
           <path fill="#D1C2A8" d="M16 35h2v1h-2zM22 35h2v1h-2zM16 36h1v1h-1zM18 36h4v1h-4zM23 36h1v1h-1zM12 37h2v1h-2zM26 37h2v1h-2z" />
           <path fill="#B5A68E" d="M17 36h1v1h-1zM22 36h1v1h-1z" />
           {overlay}
+          {talkingMouth}
         </svg>
       );
     case "mika":
@@ -237,6 +264,7 @@ export const PixelSprite: React.FC<{
           aria-label="Mika Pixel Avatar"
           data-expression={expression}
           data-eyewear={eyewear}
+          data-talking={talkingAttr}
         >
           <path fill="#231E3A" d="M16 6h8v1h-8zM14 7h12v1h-12zM13 8h4v1h-4zM23 8h4v1h-4zM12 9h16v1h-16zM11 10h18v1h-18zM11 11h15v1h-15zM28 11h1v1h-1zM10 12h14v1h-14zM28 12h1v1h-1zM10 13h14v1h-14zM26 13h4v1h-4zM10 14h5v1h-5zM18 14h5v1h-5zM26 14h4v1h-4zM10 15h4v1h-4zM19 15h3v1h-3zM26 15h4v1h-4zM10 16h4v1h-4zM26 16h4v1h-4zM10 17h3v1h-3zM15 17h3v1h-3zM22 17h3v1h-3zM27 17h3v1h-3zM10 18h3v1h-3zM27 18h3v1h-3zM10 19h3v1h-3zM16 19h2v1h-2zM22 19h2v1h-2zM27 19h3v1h-3zM10 20h3v1h-3zM15 20h1v1h-1zM18 20h1v1h-1zM21 20h1v1h-1zM24 20h1v1h-1zM27 20h3v1h-3zM10 21h3v1h-3zM20 21h1v1h-1zM27 21h3v1h-3zM9 22h4v1h-4zM19 22h2v1h-2zM27 22h4v1h-4zM9 23h4v1h-4zM27 23h4v1h-4zM9 24h5v1h-5zM17 24h1v1h-1zM22 24h1v1h-1zM26 24h5v1h-5zM8 25h7v1h-7zM18 25h4v1h-4zM25 25h7v1h-7zM8 26h7v1h-7zM25 26h7v1h-7zM8 27h8v1h-8zM24 27h8v1h-8zM8 28h24v1h-24zM15 29h10v1h-10zM16 30h1v1h-1zM23 30h1v1h-1zM16 31h1v1h-1zM23 31h1v1h-1zM15 32h2v1h-2zM23 32h2v1h-2zM13 33h2v1h-2zM17 33h1v1h-1zM22 33h1v1h-1zM25 33h2v1h-2zM11 34h2v1h-2zM16 34h3v1h-3zM21 34h3v1h-3zM27 34h2v1h-2zM10 35h1v1h-1zM16 35h1v1h-1zM19 35h2v1h-2zM23 35h1v1h-1zM29 35h1v1h-1zM9 36h1v1h-1zM17 36h2v1h-2zM21 36h2v1h-2zM30 36h1v1h-1zM8 37h1v1h-1zM18 37h1v1h-1zM21 37h1v1h-1zM31 37h1v1h-1zM8 38h1v1h-1zM11 38h1v1h-1zM18 38h1v1h-1zM21 38h1v1h-1zM28 38h1v1h-1zM31 38h1v1h-1zM7 39h1v1h-1zM11 39h1v1h-1zM18 39h1v1h-1zM21 39h1v1h-1zM28 39h1v1h-1zM32 39h1v1h-1z" />
           <path fill="#3A335C" d="M17 8h6v1h-6z" />
@@ -248,6 +276,7 @@ export const PixelSprite: React.FC<{
           <path fill="#489AB0" d="M15 33h2v1h-2zM23 33h2v1h-2zM13 34h2v1h-2zM25 34h2v1h-2zM11 35h5v1h-5zM17 35h2v1h-2zM21 35h2v1h-2zM24 35h5v1h-5zM10 36h3v1h-3zM14 36h3v1h-3zM23 36h3v1h-3zM27 36h3v1h-3zM9 37h3v1h-3zM14 37h4v1h-4zM19 37h2v1h-2zM22 37h4v1h-4zM28 37h3v1h-3zM9 38h2v1h-2zM12 38h6v1h-6zM19 38h2v1h-2zM22 38h6v1h-6zM29 38h2v1h-2zM8 39h3v1h-3zM12 39h6v1h-6zM22 39h6v1h-6zM29 39h3v1h-3z" />
           <path fill="#31768A" d="M15 34h1v1h-1zM24 34h1v1h-1zM13 36h1v1h-1zM19 36h2v1h-2zM26 36h1v1h-1zM12 37h2v1h-2zM26 37h2v1h-2zM19 39h2v1h-2z" />
           {overlay}
+          {talkingMouth}
         </svg>
       );
     default:
@@ -262,6 +291,7 @@ export const PixelSprite: React.FC<{
           aria-label="Saku Pixel Avatar"
           data-expression={expression}
           data-eyewear={eyewear}
+          data-talking={talkingAttr}
         >
           <path fill="#F9C744" d="M35 5h1v1h-1zM35 6h1v1h-1zM33 7h2v1h-2zM36 7h2v1h-2zM35 8h1v1h-1zM35 9h1v1h-1z" />
           <path fill="#231E3A" d="M14 6h12v1h-12zM12 7h16v1h-16zM11 8h5v1h-5zM24 8h5v1h-5zM10 9h4v1h-4zM26 9h4v1h-4zM9 10h3v1h-3zM28 10h3v1h-3zM8 11h3v1h-3zM12 11h6v1h-6zM22 11h6v1h-6zM29 11h3v1h-3zM8 12h2v1h-2zM11 12h5v1h-5zM18 12h4v1h-4zM24 12h5v1h-5zM30 12h2v1h-2zM8 13h2v1h-2zM11 13h4v1h-4zM25 13h4v1h-4zM30 13h2v1h-2zM7 14h3v1h-3zM11 14h3v1h-3zM26 14h3v1h-3zM30 14h3v1h-3zM7 15h3v1h-3zM11 15h2v1h-2zM27 15h2v1h-2zM30 15h3v1h-3zM7 16h3v1h-3zM11 16h2v1h-2zM15 16h3v1h-3zM22 16h3v1h-3zM27 16h2v1h-2zM30 16h3v1h-3zM7 17h1v1h-1zM11 17h2v1h-2zM27 17h2v1h-2zM32 17h1v1h-1zM7 18h1v1h-1zM11 18h2v1h-2zM14 18h4v1h-4zM22 18h4v1h-4zM27 18h2v1h-2zM32 18h1v1h-1zM7 19h1v1h-1zM11 19h3v1h-3zM18 19h4v1h-4zM26 19h3v1h-3zM32 19h1v1h-1zM7 20h1v1h-1zM11 20h3v1h-3zM15 20h2v1h-2zM18 20h1v1h-1zM21 20h1v1h-1zM23 20h2v1h-2zM26 20h3v1h-3zM32 20h1v1h-1zM7 21h1v1h-1zM11 21h4v1h-4zM17 21h2v1h-2zM21 21h2v1h-2zM25 21h4v1h-4zM32 21h1v1h-1zM7 22h1v1h-1zM11 22h3v1h-3zM18 22h1v1h-1zM20 22h2v1h-2zM26 22h3v1h-3zM32 22h1v1h-1zM7 23h1v1h-1zM11 23h2v1h-2zM14 23h4v1h-4zM19 23h2v1h-2zM22 23h4v1h-4zM27 23h2v1h-2zM32 23h1v1h-1zM8 24h2v1h-2zM11 24h2v1h-2zM27 24h2v1h-2zM30 24h2v1h-2zM8 25h5v1h-5zM17 25h1v1h-1zM22 25h1v1h-1zM27 25h5v1h-5zM9 26h5v1h-5zM18 26h4v1h-4zM26 26h5v1h-5zM9 27h5v1h-5zM26 27h5v1h-5zM10 28h6v1h-6zM24 28h6v1h-6zM15 29h10v1h-10zM16 30h1v1h-1zM23 30h1v1h-1zM16 31h1v1h-1zM23 31h1v1h-1zM15 32h2v1h-2zM23 32h2v1h-2zM13 33h2v1h-2zM17 33h1v1h-1zM22 33h1v1h-1zM25 33h2v1h-2zM11 34h2v1h-2zM17 34h2v1h-2zM21 34h2v1h-2zM27 34h2v1h-2zM10 35h1v1h-1zM18 35h4v1h-4zM29 35h1v1h-1zM9 36h1v1h-1zM30 36h1v1h-1zM8 37h1v1h-1zM31 37h1v1h-1zM8 38h1v1h-1zM11 38h1v1h-1zM28 38h1v1h-1zM31 38h1v1h-1zM7 39h1v1h-1zM11 39h1v1h-1zM28 39h1v1h-1zM32 39h1v1h-1z" />
@@ -274,6 +304,7 @@ export const PixelSprite: React.FC<{
           <path fill="#F5A3B5" d="M13 23h1v1h-1zM26 23h1v1h-1zM13 24h2v1h-2zM25 24h2v1h-2z" />
           <path fill="#EBC5A2" d="M17 30h6v1h-6zM17 31h1v1h-1zM22 31h1v1h-1z" />
           {overlay}
+          {talkingMouth}
         </svg>
       );
   }

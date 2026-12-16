@@ -2,7 +2,6 @@ import React, { useState } from "react";
 import {
   Bookmark,
   Calendar,
-  ClipboardCopy,
   Code2,
   Eye,
   EyeOff,
@@ -17,6 +16,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { api } from "../bridge";
+import { CopyConfirmButton } from "./CopyConfirmButton";
 import type {
   DetectedAppSource,
   DocumentSummary,
@@ -156,16 +156,27 @@ export const SourcesView: React.FC<SourcesViewProps> = ({
               <FolderPlus size={16} strokeWidth={1.5} /> Connect Everyday Apps & Context Vault
             </h2>
             <p className="muted-copy" style={{ margin: "0.2rem 0 0", fontSize: "0.8rem" }}>
-              Files are organized into <code>00-inbox/</code>, <code>01-daily/</code>, <code>02-projects/</code>, <code>03-knowledge/</code>, <code>04-apps/</code>, and <code>05-agents/</code>
-              {vaultPath ? ` (${vaultPath})` : ""}.
+              Files are organized into <code>00-inbox/</code>, <code>01-daily/</code>, <code>02-projects/</code>, <code>03-knowledge/</code>, <code>04-apps/</code>, and <code>05-agents/</code>.
             </p>
+            {vaultPath && (
+              <div className="vault-path-strip">
+                <code className="vault-path-code">{vaultPath}</code>
+                <CopyConfirmButton
+                  value={vaultPath}
+                  copyText="Copy Path"
+                  copiedText="Copied"
+                  ariaLabel="Copy Vault Path"
+                  onCopied={() => setStatus("Vault path copied to clipboard.")}
+                />
+              </div>
+            )}
           </div>
           <button type="button" className="btn-secondary" onClick={() => runAction(onRefreshDetected)}>
             <RefreshCw size={14} /> Scan Local Apps
           </button>
         </div>
 
-        <div className="connector-grid">
+        <div className="sources-connector-grid">
           <div className="connector-tile">
             <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 650, fontSize: "0.86rem" }}>
               <Globe size={15} style={{ color: "var(--accent)" }} /> Web Clipper
@@ -195,29 +206,65 @@ export const SourcesView: React.FC<SourcesViewProps> = ({
             </div>
           </div>
 
-          <button
-            type="button"
-            className="connector-tile btn-tile"
-            onClick={() => runAction(() => onImportAppFile("calendar"), "Calendar imported into apps/calendar/.")}
-          >
-            <Calendar size={16} style={{ color: "var(--accent)" }} />
-            <div style={{ textAlign: "left" }}>
-              <div style={{ fontWeight: 650, fontSize: "0.85rem" }}>Calendar (.ics)</div>
-              <div className="muted-copy" style={{ fontSize: "0.75rem" }}>Apple / Google Calendar export</div>
+          <div className="connector-tile">
+            <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 650, fontSize: "0.86rem" }}>
+              <Calendar size={15} style={{ color: "var(--accent)" }} /> Mac Calendar &amp; Clips
             </div>
-          </button>
-
-          <button
-            type="button"
-            className="connector-tile btn-tile"
-            onClick={() => runAction(() => onImportAppFile("chat-exports"), "App notes imported into apps/chat-exports/.")}
-          >
-            <MessageSquareText size={16} style={{ color: "var(--accent)" }} />
-            <div style={{ textAlign: "left" }}>
-              <div style={{ fontWeight: 650, fontSize: "0.85rem" }}>Chats & Notion Exports</div>
-              <div className="muted-copy" style={{ fontSize: "0.75rem" }}>Import .txt, .json, .csv, .md</div>
+            <div style={{ display: "flex", gap: "0.4rem", flexWrap: "wrap" }}>
+              <button
+                type="button"
+                className="btn-secondary"
+                style={{ padding: "0.35rem 0.65rem", fontSize: "0.78rem" }}
+                onClick={() =>
+                  runAction(async () => {
+                    const summary = await api.syncMacosCalendarReminders();
+                    await onResync();
+                    setStatus(
+                      `Synced ${summary.events_count} events and ${summary.reminders_count} reminders to Vault.`,
+                    );
+                  })
+                }
+              >
+                <Calendar size={13} /> Sync Mac Calendar &amp; Reminders
+              </button>
+              <CopyConfirmButton
+                copyText="Copy Browser Bookmarklet"
+                copiedText="Copied"
+                className="btn-ghost copy-confirm-btn"
+                style={{ padding: "0.32rem 0.6rem", fontSize: "0.76rem" }}
+                getValue={() => api.getClipBookmarklet()}
+                onCopied={() =>
+                  setStatus(
+                    "Copied browser bookmarklet (or use saku://clip?source=apple-notes&title=...&text=...).",
+                  )
+                }
+              />
             </div>
-          </button>
+            <div style={{ display: "flex", gap: "0.4rem" }}>
+              <input
+                className="field-input"
+                style={{ fontSize: "0.8rem", padding: "0.4rem 0.65rem" }}
+                placeholder="saku://clip?title=...&text=..."
+                value={clipLink}
+                onChange={(e) => setClipLink(e.target.value)}
+              />
+              <button
+                type="button"
+                className="btn-secondary"
+                style={{ padding: "0.4rem 0.75rem", fontSize: "0.8rem" }}
+                disabled={!clipLink.trim()}
+                onClick={() =>
+                  runAction(async () => {
+                    await api.ingestSakuClipUrl(clipLink.trim());
+                    setClipLink("");
+                    await onResync();
+                  }, "Clipped saku:// link into Vault.")
+                }
+              >
+                Clip Link
+              </button>
+            </div>
+          </div>
 
           <button
             type="button"
@@ -264,6 +311,30 @@ export const SourcesView: React.FC<SourcesViewProps> = ({
           <button
             type="button"
             className="connector-tile btn-tile"
+            onClick={() => runAction(() => onImportAppFile("calendar"), "Calendar imported into apps/calendar/.")}
+          >
+            <Calendar size={16} style={{ color: "var(--accent)" }} />
+            <div style={{ textAlign: "left" }}>
+              <div style={{ fontWeight: 650, fontSize: "0.85rem" }}>Calendar (.ics)</div>
+              <div className="muted-copy" style={{ fontSize: "0.75rem" }}>Apple / Google Calendar export</div>
+            </div>
+          </button>
+
+          <button
+            type="button"
+            className="connector-tile btn-tile"
+            onClick={() => runAction(() => onImportAppFile("chat-exports"), "App notes imported into apps/chat-exports/.")}
+          >
+            <MessageSquareText size={16} style={{ color: "var(--accent)" }} />
+            <div style={{ textAlign: "left" }}>
+              <div style={{ fontWeight: 650, fontSize: "0.85rem" }}>Chats & Notion Exports</div>
+              <div className="muted-copy" style={{ fontSize: "0.75rem" }}>Import .txt, .json, .csv, .md</div>
+            </div>
+          </button>
+
+          <button
+            type="button"
+            className="connector-tile btn-tile"
             onClick={() => runAction(onConnectCodeProject, "Repo docs indexed into projects/.")}
           >
             <Code2 size={16} style={{ color: "var(--accent)" }} />
@@ -273,66 +344,23 @@ export const SourcesView: React.FC<SourcesViewProps> = ({
             </div>
           </button>
 
-          <div className="connector-tile">
-            <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 650, fontSize: "0.86rem" }}>
-              <Calendar size={15} style={{ color: "var(--accent)" }} /> Mac Calendar &amp; Clips
+          <button
+            type="button"
+            className="connector-tile btn-tile"
+            onClick={() =>
+              document
+                .getElementById("watched-folders-section")
+                ?.scrollIntoView?.({ behavior: "smooth" })
+            }
+          >
+            <FolderPlus size={16} style={{ color: "var(--accent)" }} />
+            <div style={{ textAlign: "left" }}>
+              <div style={{ fontWeight: 650, fontSize: "0.85rem" }}>Local Context Folders</div>
+              <div className="muted-copy" style={{ fontSize: "0.75rem" }}>
+                {stats.watched_folders.length} watched folder{stats.watched_folders.length === 1 ? "" : "s"} linked
+              </div>
             </div>
-            <div style={{ display: "flex", gap: "0.4rem", flexWrap: "wrap" }}>
-              <button
-                type="button"
-                className="btn-secondary"
-                style={{ padding: "0.35rem 0.65rem", fontSize: "0.78rem" }}
-                onClick={() =>
-                  runAction(async () => {
-                    const summary = await api.syncMacosCalendarReminders();
-                    await onResync();
-                    setStatus(
-                      `Synced ${summary.events_count} events and ${summary.reminders_count} reminders to Vault.`,
-                    );
-                  })
-                }
-              >
-                <Calendar size={13} /> Sync Mac Calendar &amp; Reminders
-              </button>
-              <button
-                type="button"
-                className="btn-ghost"
-                style={{ padding: "0.35rem 0.65rem", fontSize: "0.78rem" }}
-                onClick={() =>
-                  runAction(async () => {
-                    const bm = await api.getClipBookmarklet();
-                    await navigator.clipboard?.writeText(bm);
-                  }, "Copied browser bookmarklet (or use saku://clip?source=apple-notes&title=...&text=...).")
-                }
-              >
-                <ClipboardCopy size={13} /> Copy Browser Bookmarklet
-              </button>
-            </div>
-            <div style={{ display: "flex", gap: "0.4rem" }}>
-              <input
-                className="field-input"
-                style={{ fontSize: "0.8rem", padding: "0.4rem 0.65rem" }}
-                placeholder="saku://clip?title=...&text=..."
-                value={clipLink}
-                onChange={(e) => setClipLink(e.target.value)}
-              />
-              <button
-                type="button"
-                className="btn-secondary"
-                style={{ padding: "0.4rem 0.75rem", fontSize: "0.8rem" }}
-                disabled={!clipLink.trim()}
-                onClick={() =>
-                  runAction(async () => {
-                    await api.ingestSakuClipUrl(clipLink.trim());
-                    setClipLink("");
-                    await onResync();
-                  }, "Clipped saku:// link into Vault.")
-                }
-              >
-                Clip Link
-              </button>
-            </div>
-          </div>
+          </button>
         </div>
 
         {/* Email & Direct IMAP Sync */}
@@ -355,103 +383,131 @@ export const SourcesView: React.FC<SourcesViewProps> = ({
             </button>
           </div>
 
-          <div className="email-imap-grid">
-            <select
-              aria-label="Email provider preset"
-              className="field-input"
-              value={emailPreset}
-              onChange={(e) => {
-                const val = e.target.value;
-                setEmailPreset(val);
-                const preset = EMAIL_PRESETS[val];
-                if (preset) {
-                  if (preset.host) setImapHost(preset.host);
-                  setImapPort(preset.port);
-                }
-              }}
-            >
-              {Object.entries(EMAIL_PRESETS).map(([k, v]) => (
-                <option key={k} value={k}>
-                  {v.label}
-                </option>
-              ))}
-            </select>
-            <input
-              className="field-input"
-              placeholder="Account label (e.g. Work)"
-              value={emailLabel}
-              onChange={(e) => setEmailLabel(e.target.value)}
-            />
-            <input
-              className="field-input"
-              placeholder="you@example.com"
-              value={emailAddress}
-              onChange={(e) => setEmailAddress(e.target.value)}
-            />
-            <input
-              aria-label="IMAP host"
-              className="field-input"
-              placeholder="imap.gmail.com"
-              value={imapHost}
-              onChange={(e) => setImapHost(e.target.value)}
-            />
-            <input
-              aria-label="IMAP port"
-              type="number"
-              className="field-input"
-              value={String(imapPort)}
-              onChange={(e) => setImapPort(Number(e.target.value) || 993)}
-            />
-            <div style={{ display: "flex", gap: "0.3rem", alignItems: "center" }}>
-              <input
-                type={showImapPass ? "text" : "password"}
-                className="field-input"
-                placeholder="App password (stored locally 0600)"
-                value={imapPassword}
-                onChange={(e) => setImapPassword(e.target.value)}
-              />
+          <div className="email-form-grid">
+            <div className="email-form-row-3">
+              <label className="email-field">
+                <span>Provider</span>
+                <select
+                  aria-label="Email provider preset"
+                  className="field-input"
+                  value={emailPreset}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setEmailPreset(val);
+                    const preset = EMAIL_PRESETS[val];
+                    if (preset) {
+                      if (preset.host) setImapHost(preset.host);
+                      setImapPort(preset.port);
+                    }
+                  }}
+                >
+                  {Object.entries(EMAIL_PRESETS).map(([k, v]) => (
+                    <option key={k} value={k}>
+                      {v.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="email-field">
+                <span>Account Label</span>
+                <input
+                  className="field-input"
+                  placeholder="Account label (e.g. Work)"
+                  value={emailLabel}
+                  onChange={(e) => setEmailLabel(e.target.value)}
+                />
+              </label>
+
+              <label className="email-field">
+                <span>Email Address</span>
+                <input
+                  className="field-input"
+                  placeholder="you@example.com"
+                  value={emailAddress}
+                  onChange={(e) => setEmailAddress(e.target.value)}
+                />
+              </label>
+            </div>
+
+            <div className="email-form-row-bottom">
+              <label className="email-field">
+                <span>App Password</span>
+                <div className="input-with-action">
+                  <input
+                    type={showImapPass ? "text" : "password"}
+                    className="field-input"
+                    placeholder="App password (stored locally 0600)"
+                    value={imapPassword}
+                    onChange={(e) => setImapPassword(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="btn-ghost input-inline-btn"
+                    aria-label={showImapPass ? "Hide app password" : "Show app password"}
+                    onClick={() => setShowImapPass((v) => !v)}
+                  >
+                    {showImapPass ? <EyeOff size={14} /> : <Eye size={14} />}
+                  </button>
+                </div>
+              </label>
+
+              <label className="email-field">
+                <span>IMAP Host</span>
+                <input
+                  aria-label="IMAP host"
+                  className="field-input"
+                  placeholder="imap.gmail.com"
+                  value={imapHost}
+                  onChange={(e) => setImapHost(e.target.value)}
+                />
+              </label>
+
+              <label className="email-field">
+                <span>Port</span>
+                <input
+                  aria-label="IMAP port"
+                  type="number"
+                  className="field-input"
+                  value={String(imapPort)}
+                  onChange={(e) => setImapPort(Number(e.target.value) || 993)}
+                />
+              </label>
+
               <button
                 type="button"
-                className="btn-ghost"
-                aria-label={showImapPass ? "Hide app password" : "Show app password"}
-                onClick={() => setShowImapPass((v) => !v)}
+                className="btn-primary email-submit-btn"
+                disabled={
+                  emailBusy === "save" ||
+                  !emailAddress.trim() ||
+                  !imapHost.trim() ||
+                  !imapPassword.trim() ||
+                  !onSaveEmailAccount
+                }
+                onClick={() =>
+                  runAction(async () => {
+                    if (!onSaveEmailAccount) return;
+                    setEmailBusy("save");
+                    try {
+                      await onSaveEmailAccount({
+                        label: emailLabel.trim() || emailAddress.trim(),
+                        email: emailAddress.trim(),
+                        imap_host: imapHost.trim(),
+                        imap_port: imapPort,
+                        password: imapPassword.trim(),
+                        folder: "INBOX",
+                        max_messages: 20,
+                      });
+                      setImapPassword("");
+                    } finally {
+                      setEmailBusy(null);
+                    }
+                  }, "Email account saved & synced.")
+                }
               >
-                {showImapPass ? <EyeOff size={14} /> : <Eye size={14} />}
+                {emailBusy === "save" ? "Connecting…" : "Connect & Sync Email"}
               </button>
             </div>
-            <button
-              type="button"
-              className="btn-primary"
-              disabled={
-                emailBusy === "save" ||
-                !emailAddress.trim() ||
-                !imapHost.trim() ||
-                !imapPassword.trim() ||
-                !onSaveEmailAccount
-              }
-              onClick={() =>
-                runAction(async () => {
-                  if (!onSaveEmailAccount) return;
-                  setEmailBusy("save");
-                  try {
-                    await onSaveEmailAccount({
-                      label: emailLabel.trim() || emailAddress.trim(),
-                      email: emailAddress.trim(),
-                      imap_host: imapHost.trim(),
-                      imap_port: imapPort,
-                      password: imapPassword.trim(),
-                      folder: "INBOX",
-                      max_messages: 20,
-                    });
-                    setImapPassword("");
-                  } finally {
-                    setEmailBusy(null);
-                  }
-                }, "Email account saved & synced.")
-              }
-            >
-              {emailBusy === "save" ? "Connecting…" : "Connect & Sync Email"}
-            </button>
           </div>
 
           {emailAccounts.length > 0 && (
@@ -527,7 +583,7 @@ export const SourcesView: React.FC<SourcesViewProps> = ({
         )}
       </section>
 
-      <section className="bento-card span-6">
+      <section id="watched-folders-section" className="bento-card span-6">
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
           <h2 className="section-title">Markdown / Obsidian Folders</h2>
           <button
@@ -570,21 +626,13 @@ export const SourcesView: React.FC<SourcesViewProps> = ({
             No watched folders yet.
           </p>
         ) : (
-          <div style={{ display: "grid", gap: "0.45rem", maxHeight: 170, overflowY: "auto" }}>
+          <div className="sources-folder-list">
             {stats.watched_folders.map((folder) => (
               <div
                 key={folder}
-                style={{
-                  display: "flex",
-                  justifyContent: "space-between",
-                  alignItems: "center",
-                  padding: "0.5rem 0.7rem",
-                  borderRadius: 10,
-                  background: "var(--bg-card-muted)",
-                  gap: "0.5rem",
-                }}
+                className="indexed-vault-row"
               >
-                <span style={{ fontSize: "0.82rem", overflow: "hidden", textOverflow: "ellipsis" }}>
+                <span style={{ fontSize: "0.82rem", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                   {folder}
                 </span>
                 <button
@@ -676,21 +724,13 @@ export const SourcesView: React.FC<SourcesViewProps> = ({
             No documents in this category yet.
           </p>
         ) : (
-          <div style={{ display: "grid", gap: "0.45rem", maxHeight: 320, overflowY: "auto" }}>
+          <div className="indexed-vault-list">
             {filteredDocs.map((doc) => (
               <div
                 key={doc.id}
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: "0.6rem",
-                  padding: "0.55rem 0.75rem",
-                  borderRadius: 12,
-                  background: "var(--bg-card-muted)",
-                }}
+                className="indexed-vault-row"
               >
-                <div style={{ minWidth: 0 }}>
+                <div style={{ minWidth: 0, overflow: "hidden" }}>
                   <div style={{ fontWeight: 600, fontSize: "0.86rem", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                     {doc.title}
                   </div>

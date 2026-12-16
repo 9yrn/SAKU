@@ -1162,6 +1162,15 @@ fn delete_conversation(
 }
 
 #[tauri::command]
+fn summarize_conversation_session(
+    state: State<AppState>,
+    conversation_id: String,
+) -> Result<ConversationSummary, String> {
+    let conn = open_db(&state.db_path)?;
+    db::summarize_conversation(&conn, &conversation_id)
+}
+
+#[tauri::command]
 async fn global_search(
     state: State<'_, AppState>,
     query: String,
@@ -2022,12 +2031,15 @@ async fn send_chat_message(
 
     let mut effective_behavior = behavior.clone();
     let (routed_avatar, route_reason) = if auto_route == Some(true) {
+        if llm::is_builtin_catalog_personality_prompt(&effective_behavior.personality_prompt) {
+            effective_behavior.personality_prompt.clear();
+        }
         let (picked, reason) = classify_task_agent(clean_prompt);
         effective_behavior.avatar_id = picked.clone();
         match picked.as_str() {
             "ren" => {
                 effective_behavior.mode = "think".into();
-                effective_behavior.directness = 35;
+                effective_behavior.directness = 32;
                 effective_behavior.rigor = 35;
             }
             "nori" => {
@@ -2037,18 +2049,21 @@ async fn send_chat_message(
             }
             "mika" => {
                 effective_behavior.mode = "brief".into();
-                effective_behavior.directness = 85;
-                effective_behavior.proactivity = 90;
+                effective_behavior.directness = 86;
+                effective_behavior.proactivity = 88;
+                effective_behavior.rigor = 82;
             }
             "kumo" => {
                 effective_behavior.mode = "ghost".into();
-                effective_behavior.directness = 98;
-                effective_behavior.proactivity = 10;
+                effective_behavior.directness = 96;
+                effective_behavior.proactivity = 15;
+                effective_behavior.rigor = 75;
             }
             _ => {
                 effective_behavior.mode = "think".into();
                 effective_behavior.directness = 48;
                 effective_behavior.proactivity = 65;
+                effective_behavior.rigor = 65;
             }
         }
         (picked, Some(reason))
@@ -2243,8 +2258,9 @@ async fn send_chat_message(
     for ((delegate_id, subtask), delegate_growth) in handoff_plan.into_iter().zip(delegate_growths) {
         let mut delegate_behavior = effective_behavior.clone();
         delegate_behavior.avatar_id = delegate_id.clone();
-        delegate_behavior.mode = "brief".into();
-        delegate_behavior.directness = 72;
+        if llm::is_builtin_catalog_personality_prompt(&delegate_behavior.personality_prompt) {
+            delegate_behavior.personality_prompt.clear();
+        }
         delegate_behavior.max_tokens_override = Some(420);
         let delegate_history = vec![ChatMessage {
             id: 0,
@@ -2375,7 +2391,10 @@ async fn send_chat_message(
                         id: 0,
                         conversation_id: conversation_id.clone(),
                         role: "user".into(),
-                        content: "Carefully self-check your draft against the question, your <ace_playbook> rules, and any retrieved [S1]/[S2] sources. Fix any inaccuracy, hallucination, or filler, and output ONLY the final improved reply.".into(),
+                        content: format!(
+                            "Carefully self-check your draft against the question, your <ace_playbook> rules, and any retrieved [S1]/[S2] sources. Fix any factual inaccuracy or citation error while strictly preserving your <voice_constitution> voice, structure, and cadence (do not flatten into generic prose). Output ONLY the final improved reply.\n<voice_anchor>{}</voice_anchor>",
+                            llm::voice_anchor_for(&routed_avatar)
+                        ),
                         citations: vec![],
                         created_at: now_unix(),
                         agent_id: None,
@@ -2609,7 +2628,14 @@ async fn send_chat_message(
                             outcome.text
                         },
                     ));
-                    extra_msgs.push(("user".into(), tool_summary_lines.join("\n\n")));
+                    extra_msgs.push((
+                        "user".into(),
+                        format!(
+                            "{}\n\n<voice_anchor>{}</voice_anchor>",
+                            tool_summary_lines.join("\n\n"),
+                            llm::voice_anchor_for(&routed_avatar)
+                        ),
+                    ));
                 }
             }
         }
@@ -2854,6 +2880,7 @@ pub fn run() {
             disable_provider,
             get_conversation_messages,
             delete_conversation,
+            summarize_conversation_session,
             global_search,
             send_chat_message,
             auto_classify_prompt,

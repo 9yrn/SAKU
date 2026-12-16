@@ -13,6 +13,7 @@ import type {
   VerifyProviderResult,
 } from "../types";
 import { AvatarStudio } from "./AvatarStudio";
+import { SakuLogoMark } from "./SakuLogoMark";
 
 interface OnboardingModalProps {
   uiPrefs: UiPrefs;
@@ -173,19 +174,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                 <div className="onboarding-eyebrow">Step 1 of 4 · How SAKU Works</div>
                 <div className="onboarding-welcome-hero">
                   <div className="onboarding-orbit-mark" aria-hidden="true">
-                    <svg width="32" height="32" viewBox="0 0 24 24">
-                      <circle
-                        cx="12"
-                        cy="12"
-                        r="8.5"
-                        fill="none"
-                        stroke="currentColor"
-                        strokeWidth="2"
-                        strokeDasharray="44 10"
-                        strokeLinecap="round"
-                      />
-                      <circle cx="12" cy="12" r="2.6" fill="currentColor" />
-                    </svg>
+                    <SakuLogoMark size={32} />
                   </div>
                   <h1 className="display-title" style={{ textAlign: "center" }}>
                     Meet SAKU

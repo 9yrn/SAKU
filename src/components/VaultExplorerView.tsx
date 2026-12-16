@@ -9,6 +9,7 @@ import {
   FilePlus2,
   FileText,
   Folder,
+  FolderPlus,
   HardDrive,
   KeyRound,
   LayoutDashboard,
@@ -25,6 +26,7 @@ import {
 } from "lucide-react";
 import { api } from "../bridge";
 import type {
+  IndexStats,
   UiPrefs,
   VaultAuthStatus,
   VaultFsEntry,
@@ -33,6 +35,8 @@ import type {
   VaultTreeNode,
 } from "../types";
 import { CharacterAvatar } from "./CharacterAvatar";
+import { CopyConfirmButton } from "./CopyConfirmButton";
+import { FluidTabs } from "./FluidTabs";
 import { MarkdownMessage } from "./MarkdownMessage";
 
 interface VaultExplorerViewProps {
@@ -41,6 +45,11 @@ interface VaultExplorerViewProps {
   initialCreateOpen?: boolean;
   onConsumeInitialCreate?: () => void;
   onVaultMutated: () => Promise<void>;
+  stats?: IndexStats;
+  syncing?: boolean;
+  onResync?: () => void;
+  onGoSources?: () => void;
+  onDropTextOrFiles?: (text: string, files: FileList | null) => void;
 }
 
 type VaultViewMode = "overview" | "list" | "cards" | "split" | "trash";
@@ -97,7 +106,13 @@ export const VaultExplorerView: React.FC<VaultExplorerViewProps> = ({
   initialCreateOpen,
   onConsumeInitialCreate,
   onVaultMutated,
+  stats,
+  syncing = false,
+  onResync,
+  onGoSources,
+  onDropTextOrFiles,
 }) => {
+  const [trayDropActive, setTrayDropActive] = useState(false);
   const [auth, setAuth] = useState<VaultAuthStatus | null>(null);
   const [tree, setTree] = useState<VaultTreeNode[]>([]);
   const [trashItems, setTrashItems] = useState<VaultTrashItem[]>([]);
@@ -376,6 +391,16 @@ export const VaultExplorerView: React.FC<VaultExplorerViewProps> = ({
               </strong>
             </div>
             <div style={{ display: "flex", alignItems: "center", gap: "0.4rem", flexWrap: "wrap" }}>
+              {!editMode && (
+                <CopyConfirmButton
+                  value={content}
+                  copyText="Copy"
+                  copiedText="Copied"
+                  ariaLabel="Copy vault file content"
+                  reducedMotion={uiPrefs.reduced_motion}
+                  onCopied={() => setStatusMsg("Copied file contents.")}
+                />
+              )}
               {!isIndex && (
                 <>
                   <select
@@ -700,57 +725,33 @@ export const VaultExplorerView: React.FC<VaultExplorerViewProps> = ({
       </header>
 
       {/* View Switcher Bar */}
-      <div className="vault-view-tabs" role="tablist" aria-label="Vault Views">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={viewMode === "overview"}
-          className={`vault-view-tab ${viewMode === "overview" ? "active" : ""}`}
-          onClick={() => setViewMode("overview")}
-        >
-          <LayoutDashboard size={14} strokeWidth={1.5} /> Overview
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={viewMode === "list"}
-          className={`vault-view-tab ${viewMode === "list" ? "active" : ""}`}
-          onClick={() => setViewMode("list")}
-        >
-          <LayoutList size={14} strokeWidth={1.5} /> List
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={viewMode === "cards"}
-          className={`vault-view-tab ${viewMode === "cards" ? "active" : ""}`}
-          onClick={() => setViewMode("cards")}
-        >
-          <LayoutGrid size={14} strokeWidth={1.5} /> Cards
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={viewMode === "split"}
-          className={`vault-view-tab ${viewMode === "split" ? "active" : ""}`}
-          onClick={() => setViewMode("split")}
-        >
-          <Columns2 size={14} strokeWidth={1.5} /> Split Reader
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={viewMode === "trash"}
-          className={`vault-view-tab ${viewMode === "trash" ? "active" : ""}`}
-          onClick={() => {
-            setViewMode("trash");
+      <FluidTabs
+        layoutId="vault-fluid-tab"
+        ariaLabel="Vault Views"
+        className="vault-view-tabs fluid-tabs"
+        tabClassName="vault-view-tab fluid-tab-btn"
+        reducedMotion={uiPrefs.reduced_motion}
+        activeId={viewMode}
+        onChange={(nextId) => {
+          const next = nextId as VaultViewMode;
+          setViewMode(next);
+          if (next === "trash") {
             void refreshTrashAndMeta();
-          }}
-        >
-          <Trash2 size={14} strokeWidth={1.5} /> Recently Deleted
-          {trashItems.length > 0 && <span className="pill">{trashItems.length}</span>}
-        </button>
-      </div>
+          }
+        }}
+        tabs={[
+          { id: "overview", label: "Overview", icon: <LayoutDashboard size={14} strokeWidth={1.5} /> },
+          { id: "list", label: "List", icon: <LayoutList size={14} strokeWidth={1.5} /> },
+          { id: "cards", label: "Cards", icon: <LayoutGrid size={14} strokeWidth={1.5} /> },
+          { id: "split", label: "Split Reader", icon: <Columns2 size={14} strokeWidth={1.5} /> },
+          {
+            id: "trash",
+            label: "Recently Deleted",
+            icon: <Trash2 size={14} strokeWidth={1.5} />,
+            badge: trashItems.length > 0 ? <span className="pill">{trashItems.length}</span> : undefined,
+          },
+        ]}
+      />
 
       {(errorMsg || statusMsg) && (
         <div
@@ -1139,8 +1140,94 @@ export const VaultExplorerView: React.FC<VaultExplorerViewProps> = ({
             {renderReaderCard()}
           </div>
 
-          {/* Right Rail: Vault Storage + Recent Activity */}
+          {/* Right Rail: Local Context Tray + Vault Storage + Recent Activity */}
           <aside className="vault-right-rail" aria-label="Vault storage and activity">
+            {(stats || onResync || onDropTextOrFiles) && (
+              <section
+                className={`bento-card vault-context-tray ${trayDropActive ? "drop-card active" : ""}`}
+                onDragOver={(e) => {
+                  if (!onDropTextOrFiles) return;
+                  e.preventDefault();
+                  setTrayDropActive(true);
+                }}
+                onDragLeave={() => setTrayDropActive(false)}
+                onDrop={(e) => {
+                  if (!onDropTextOrFiles) return;
+                  e.preventDefault();
+                  setTrayDropActive(false);
+                  const text = e.dataTransfer.getData("text/plain");
+                  onDropTextOrFiles(text, e.dataTransfer.files);
+                }}
+              >
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
+                  <h2 className="section-title" style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    <FolderPlus size={15} strokeWidth={1.6} /> Local Context Tray
+                  </h2>
+                  {onGoSources && (
+                    <button type="button" className="btn-ghost" style={{ padding: "2px 6px", fontSize: "0.75rem" }} onClick={onGoSources}>
+                      Manage
+                    </button>
+                  )}
+                </div>
+
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                  {onResync && (
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      style={{ flex: 1, fontSize: "0.78rem", padding: "6px 10px" }}
+                      onClick={onResync}
+                      disabled={syncing}
+                    >
+                      <RefreshCw
+                        size={13}
+                        strokeWidth={1.5}
+                        className={syncing ? "icon-spin" : undefined}
+                      />{" "}
+                      {syncing ? "Syncing" : "Resync Vault"}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    style={{ fontSize: "0.78rem", padding: "6px 10px" }}
+                    onClick={() => fileInputRef.current?.click()}
+                  >
+                    <Upload size={13} /> Upload
+                  </button>
+                </div>
+
+                {stats && (
+                  <>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                      <span className="muted-copy" style={{ fontSize: "0.76rem" }}>Watched Folders</span>
+                      <span className="meta-stat">{stats.watched_folders.length} linked</span>
+                    </div>
+                    {stats.watched_folders.length === 0 ? (
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                        <span className="muted-copy" style={{ fontSize: "0.75rem" }}>
+                          No linked folders yet.
+                        </span>
+                        {onGoSources && (
+                          <button type="button" className="btn-ghost" style={{ fontSize: "0.75rem", padding: "2px 6px" }} onClick={onGoSources}>
+                            Add Folder
+                          </button>
+                        )}
+                      </div>
+                    ) : (
+                      <ul className="vault-watched-list">
+                        {stats.watched_folders.slice(0, 6).map((folder) => (
+                          <li key={folder} className="vault-watched-item" title={folder}>
+                            {folder}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </>
+                )}
+              </section>
+            )}
+
             <section className="bento-card" style={{ display: "grid", gap: "0.6rem" }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                 <h2 className="section-title" style={{ display: "flex", alignItems: "center", gap: 6 }}>

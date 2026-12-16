@@ -23,8 +23,10 @@ import {
   normalizeAvatarId,
 } from "./avatars/friends";
 import { CharacterAvatar } from "./components/CharacterAvatar";
+import { FluidTabs } from "./components/FluidTabs";
 import { HomeBentoView } from "./components/HomeBentoView";
 import { OnboardingModal } from "./components/OnboardingModal";
+import { SakuLogoMark } from "./components/SakuLogoMark";
 import { SettingsView, type SettingsTab } from "./components/SettingsView";
 import { SourcesView } from "./components/SourcesView";
 import { VaultExplorerView } from "./components/VaultExplorerView";
@@ -177,6 +179,13 @@ export const App: React.FC = () => {
   autoPaneRef.current = autoPane;
   const routingRef = useRef(routing);
   routingRef.current = routing;
+  const viewScrollRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (typeof viewScrollRef.current?.scrollTo === "function") {
+      viewScrollRef.current.scrollTo({ top: 0, behavior: "instant" as ScrollBehavior });
+    }
+  }, [view]);
 
   const syncPaneRouting = (
     list: AgentPaneState[],
@@ -432,7 +441,13 @@ export const App: React.FC = () => {
         return { ...pane, avatarState: "generating" as const };
       }
       if (ev.state === "delta" && ev.delta) {
-        return { ...pane, verifying: false, searchingWeb: false, streamingText: pane.streamingText + ev.delta };
+        return {
+          ...pane,
+          verifying: false,
+          searchingWeb: false,
+          avatarState: "generating" as const,
+          streamingText: pane.streamingText + ev.delta,
+        };
       }
       if (ev.state === "done") {
         return { ...pane, verifying: false, searchingWeb: false, avatarState: "idle" as const };
@@ -900,6 +915,19 @@ export const App: React.FC = () => {
       : uiPrefs.default_avatar;
   const activeFriendProfile = getFriendProfile(activeFriendInView);
   const activeDragDrop = panes.some((p) => p.avatarState === "drop_active");
+  const isTestDom =
+    typeof navigator !== "undefined" && /jsdom/i.test(navigator.userAgent);
+
+  const handleResync = async () => {
+    setSyncing(true);
+    try {
+      const res = await api.resyncSources();
+      setStats(res.stats);
+      setDocuments(res.documents);
+    } finally {
+      setSyncing(false);
+    }
+  };
 
   return (
     <MotionConfig reducedMotion={uiPrefs.reduced_motion ? "always" : "user"}>
@@ -913,19 +941,7 @@ export const App: React.FC = () => {
         <header className="top-strip">
           <div className="top-strip-left">
             <div className="rail-logo">
-              <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
-                <circle
-                  cx="12"
-                  cy="12"
-                  r="8.5"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="1.75"
-                  strokeDasharray="44 10"
-                  strokeLinecap="round"
-                />
-                <circle cx="12" cy="12" r="2.6" fill="currentColor" />
-              </svg>
+              <SakuLogoMark size={18} />
               <span>SAKU</span>
             </div>
 
@@ -1010,62 +1026,72 @@ export const App: React.FC = () => {
         </header>
 
         <main className="main-stage">
-          <div className="view-scroll">
-            <div key={view} className="view-transition-stage">
-              {view === "home" && (
-              <HomeBentoView
-                userName={uiPrefs.user_name}
-                activeFriendId={uiPrefs.default_avatar}
-                avatarCustomizations={uiPrefs.avatar_customizations}
-                agentGrowth={agentGrowth}
-                reducedMotion={uiPrefs.reduced_motion}
-                routing={routing}
-                stats={stats}
-                conversations={conversations}
-                syncing={syncing}
-                onNewChat={() => setView("workspace")}
-                onQuickAutoAsk={(prompt) => {
-                  setActiveTabId("auto");
-                  void sendInPane("auto", prompt);
+          <div ref={viewScrollRef} className="view-scroll">
+            <div className="view-transition-stage">
+              <motion.div
+                key={view}
+                className="view-crossfade"
+                initial={
+                  uiPrefs.reduced_motion || isTestDom
+                    ? false
+                    : { opacity: 0.01, scale: 0.992 }
+                }
+                animate={{ opacity: 1, scale: 1 }}
+                transition={{
+                  duration: isTestDom ? 0 : 0.18,
+                  ease: [0.22, 1, 0.36, 1],
                 }}
-                onQuickFriendAsk={(avatarId, prompt) => {
-                  if (panes[0]) {
-                    updateSingleOrMultiPane(panes[0].paneId, (p) => ({
-                      ...p,
-                      avatarId,
-                      behavior: applyFriendToBehavior(p.behavior, avatarId),
-                    }));
-                    setActiveTabId(panes[0].paneId);
-                    void sendInPane(panes[0].paneId, prompt);
-                  }
-                }}
-                onOpenFriendChat={openFriendChat}
-                onOpenConversation={openConversation}
-                onDeleteConversation={async (id) => {
-                  const list = await api.deleteConversation(id);
-                  setConversations(list);
-                }}
-                onGoSources={() => setView("sources")}
-                onGoSettings={(tab = "ai") => {
-                  setSettingsTab(tab);
-                  setView("settings");
-                }}
-                onQuickDropNote={() => {
-                  setVaultInitialCreate(true);
-                  setView("vault");
-                }}
-                onDropTextOrFiles={handleDropTextOrFiles}
-                onResync={async () => {
-                  setSyncing(true);
-                  try {
-                    const res = await api.resyncSources();
+              >
+                {view === "home" && (
+                <HomeBentoView
+                  userName={uiPrefs.user_name}
+                  activeFriendId={uiPrefs.default_avatar}
+                  avatarCustomizations={uiPrefs.avatar_customizations}
+                  agentGrowth={agentGrowth}
+                  reducedMotion={uiPrefs.reduced_motion}
+                  routing={routing}
+                  stats={stats}
+                  documents={documents}
+                  conversations={conversations}
+                  onNewChat={() => setView("workspace")}
+                  onQuickAutoAsk={(prompt) => {
+                    setActiveTabId("auto");
+                    void sendInPane("auto", prompt);
+                  }}
+                  onQuickFriendAsk={(avatarId, prompt) => {
+                    if (panes[0]) {
+                      updateSingleOrMultiPane(panes[0].paneId, (p) => ({
+                        ...p,
+                        avatarId,
+                        behavior: applyFriendToBehavior(p.behavior, avatarId),
+                      }));
+                      setActiveTabId(panes[0].paneId);
+                      void sendInPane(panes[0].paneId, prompt);
+                    }
+                  }}
+                  onOpenFriendChat={openFriendChat}
+                  onOpenConversation={openConversation}
+                  onDeleteConversation={async (id) => {
+                    const list = await api.deleteConversation(id);
+                    setConversations(list);
+                  }}
+                  onGoSettings={(tab = "ai") => {
+                    setSettingsTab(tab);
+                    setView("settings");
+                  }}
+                  onQuickDropNote={() => {
+                    setVaultInitialCreate(true);
+                    setView("vault");
+                  }}
+                  onGoVault={() => setView("vault")}
+                  onOpenSearch={() => setSearchOpen(true)}
+                  onQuickCaptureNoteText={async (text) => {
+                    const title = text.split(/\r?\n/)[0].trim().slice(0, 48) || "Quick Note";
+                    const res = await api.captureDailyNote(title, text, "inbox");
                     setStats(res.stats);
                     setDocuments(res.documents);
-                  } finally {
-                    setSyncing(false);
-                  }
-                }}
-              />
+                  }}
+                />
             )}
 
             {view === "workspace" && (
@@ -1241,6 +1267,19 @@ export const App: React.FC = () => {
                   setLearningStates((prev) => ({ ...prev, [avatarId]: updated }));
                   return `Merged ${report.merged_count}, pruned ${report.pruned_count} · ${report.active_rules} active rules`;
                 }}
+                onSummarizeSession={async (paneId) => {
+                  const target =
+                    paneId === "auto"
+                      ? autoPaneRef.current
+                      : panesRef.current.find((p) => p.paneId === paneId);
+                  if (!target || target.messages.length === 0) return null;
+                  const updated = await api.summarizeConversationSession(target.conversationId);
+                  setConversations((prev) => [
+                    updated,
+                    ...prev.filter((c) => c.id !== updated.id),
+                  ]);
+                  return updated;
+                }}
                 onToggleDoc={(docId) =>
                   setSelectedDocIds((prev) =>
                     prev.includes(docId) ? prev.filter((id) => id !== docId) : [...prev, docId],
@@ -1286,6 +1325,11 @@ export const App: React.FC = () => {
                 uiPrefs={uiPrefs}
                 initialCreateOpen={vaultInitialCreate}
                 onConsumeInitialCreate={() => setVaultInitialCreate(false)}
+                stats={stats}
+                syncing={syncing}
+                onResync={handleResync}
+                onGoSources={() => setView("sources")}
+                onDropTextOrFiles={handleDropTextOrFiles}
                 onVaultMutated={async () => {
                   const boot = await api.getBootstrap();
                   setStats(boot.stats);
@@ -1319,16 +1363,7 @@ export const App: React.FC = () => {
                   setStats(res.stats);
                   setDocuments(res.documents);
                 }}
-                onResync={async () => {
-                  setSyncing(true);
-                  try {
-                    const res = await api.resyncSources();
-                    setStats(res.stats);
-                    setDocuments(res.documents);
-                  } finally {
-                    setSyncing(false);
-                  }
-                }}
+                onResync={handleResync}
                 onDropText={async (title, text, bucket = "inbox") => {
                   const res = await api.captureDailyNote(title, text, bucket);
                   setStats(res.stats);
@@ -1439,6 +1474,7 @@ export const App: React.FC = () => {
                 onRunBenchmarks={() => api.runBenchmarks()}
               />
             )}
+              </motion.div>
             </div>
           </div>
         </main>
@@ -1447,29 +1483,19 @@ export const App: React.FC = () => {
           className={`studio-dock ${uiPrefs.rail_expanded ? "expanded" : "compact"}`}
           aria-label="Primary navigation"
         >
-          <div className="dock-nav">
-            {navItems.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                title={item.label}
-                aria-label={item.label}
-                className={`dock-item ${view === item.id ? "active" : ""}`}
-                onClick={() => setView(item.id)}
-              >
-                {view === item.id && (
-                  <motion.span
-                    layoutId="rail-active-pill"
-                    className="rail-active-pill"
-                    transition={{ type: "spring", duration: 0.22, bounce: 0 }}
-                    aria-hidden="true"
-                  />
-                )}
-                {item.icon}
-                {uiPrefs.rail_expanded && <span>{item.label}</span>}
-              </button>
-            ))}
-          </div>
+          <FluidTabs
+            asNav
+            layoutId="rail-active-pill"
+            pillClassName="rail-active-pill"
+            className="dock-nav"
+            tabClassName="dock-item"
+            compact={!uiPrefs.rail_expanded}
+            reducedMotion={uiPrefs.reduced_motion}
+            ariaLabel="Primary navigation tabs"
+            activeId={view}
+            onChange={(id) => setView(id as AppView)}
+            tabs={navItems}
+          />
 
           {uiPrefs.rail_expanded && (
             <>
