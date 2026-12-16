@@ -121,6 +121,15 @@ pub fn db_has_ollama_embeddings(conn: &Connection) -> bool {
     .is_ok()
 }
 
+pub fn db_has_semantic_embeddings(conn: &Connection) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM chunks WHERE embedding_backend = 'local-semantic' LIMIT 1",
+        [],
+        |_| Ok(1i64),
+    )
+    .is_ok()
+}
+
 #[derive(Deserialize)]
 struct OllamaEmbedResp {
     embeddings: Option<Vec<Vec<f32>>>,
@@ -139,9 +148,16 @@ pub async fn embed_query_for_db(
     text: &str,
     ollama_url: Option<&str>,
 ) -> (Vec<f32>, String) {
+    let semantic_loaded = crate::embeddings::active_semantic_model_dim().is_some();
     let cache_key = format!(
         "{}:{}",
-        if has_ollama_chunks { "o" } else { "h" },
+        if semantic_loaded {
+            "s"
+        } else if has_ollama_chunks {
+            "o"
+        } else {
+            "h"
+        },
         normalize_cache_key(text)
     );
     let cache = QUERY_EMBED_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -153,7 +169,9 @@ pub async fn embed_query_for_db(
 
     let now = now_unix();
     let in_cooldown = now < OLLAMA_EMBED_COOLDOWN_UNTIL.load(Ordering::Relaxed);
-    let res = if !has_ollama_chunks || in_cooldown {
+    let res = if let Some(sem_vec) = crate::embeddings::try_semantic_embed(text) {
+        (sem_vec, "local-semantic".to_string())
+    } else if !has_ollama_chunks || in_cooldown {
         (hash_embed(text), "local-hash".to_string())
     } else if let Some(base) = ollama_url.map(str::trim).filter(|s| !s.is_empty()) {
         let endpoint = format!("{}/api/embed", base.trim_end_matches('/'));
@@ -1044,5 +1062,14 @@ mod tests {
             "expected whole-word 'cat' line over substring 'category', got: {compact}"
         );
         assert!(!compact.contains("category"));
+    }
+
+    #[test]
+    fn cosine_similarity_returns_zero_on_mismatched_dimensions() {
+        let a = vec![1.0_f32; 256];
+        let b = vec![1.0_f32; 384];
+        assert_eq!(cosine_sim(&a, &b), 0.0);
+        assert_eq!(cosine_sim_bytes(&a, &encode_f32_blob(&b)), 0.0);
+        assert!(db_has_semantic_embeddings(&open_db(&temp_db_path("no_sem")).unwrap()) == false);
     }
 }

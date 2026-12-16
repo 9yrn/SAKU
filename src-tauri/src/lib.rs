@@ -1,5 +1,6 @@
 pub mod connectors;
 pub mod db;
+pub mod embeddings;
 pub mod ingest;
 pub mod learning;
 pub mod llm;
@@ -489,6 +490,38 @@ fn save_api_key(
     let conn = open_db(&state.db_path)?;
     crate::secrets::set_secret(&conn, &format!("api_key:{clean_provider}"), api_key.trim())?;
     get_api_key_statuses(&conn)
+}
+
+#[tauri::command]
+fn get_semantic_embedding_status(
+    state: State<AppState>,
+) -> Result<embeddings::SemanticEmbeddingStatus, String> {
+    let app_dir = state
+        .db_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    state.with_db(|conn| Ok(embeddings::get_semantic_status(conn, &app_dir)))
+}
+
+#[tauri::command]
+async fn install_semantic_embeddings(
+    state: State<'_, AppState>,
+) -> Result<embeddings::SemanticEmbeddingStatus, String> {
+    let app_dir = state
+        .db_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    embeddings::download_semantic_model(&app_dir).await?;
+    let db_path = state.db_path.clone();
+    tokio::task::spawn_blocking(move || -> Result<embeddings::SemanticEmbeddingStatus, String> {
+        let mut conn = open_db(&db_path)?;
+        let _ = embeddings::reembed_vault_chunks(&mut conn)?;
+        Ok(embeddings::get_semantic_status(&conn, &app_dir))
+    })
+    .await
+    .map_err(|e| format!("reembed task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -2112,6 +2145,12 @@ pub fn run() {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
             let watcher = spawn_folder_watcher(db_path.clone(), ollama_url);
+            if embeddings::is_semantic_model_installed(&data_dir) {
+                let emb_dir = embeddings::semantic_model_dir(&data_dir);
+                std::thread::spawn(move || {
+                    let _ = embeddings::load_semantic_model_from_dir(&emb_dir);
+                });
+            }
             app.manage(AppState {
                 db_path,
                 db: Mutex::new(conn),
@@ -2196,6 +2235,8 @@ pub fn run() {
             connect_code_project,
             capture_daily_note,
             run_benchmarks,
+            get_semantic_embedding_status,
+            install_semantic_embeddings,
             toggle_quick_window,
             open_main_window,
             configure_quick_access,
