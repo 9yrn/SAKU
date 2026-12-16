@@ -977,11 +977,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     style={{ justifyContent: "space-between" }}
                     onClick={() => onSaveUiPrefs({ ...uiPrefs, active_theme: t.id })}
                   >
-                    <span>{t.name}</span>
-                    <span style={{ display: "inline-flex", gap: 4 }}>
-                      <span style={{ width: 12, height: 12, borderRadius: 99, background: t.colors.bgCanvas, border: "1px solid currentColor" }} />
-                      <span style={{ width: 12, height: 12, borderRadius: 99, background: t.colors.accent }} />
-                      <span style={{ width: 12, height: 12, borderRadius: 99, background: t.colors.accentFeature }} />
+                    <span>
+                      {t.name}{" "}
+                      <span style={{ opacity: 0.65, fontSize: "0.76rem", fontWeight: 400 }}>
+                        · {t.appearance === "dark" ? "Dark" : "Light"}
+                      </span>
+                    </span>
+                    <span className="theme-swatch-row">
+                      <span className="theme-swatch-dot" style={{ background: t.colors.bgCanvas }} />
+                      <span className="theme-swatch-dot" style={{ background: t.colors.bgCard }} />
+                      <span className="theme-swatch-dot" style={{ background: t.colors.accent }} />
+                      <span className="theme-swatch-dot" style={{ background: t.colors.accentFeature }} />
                     </span>
                   </button>
                 );

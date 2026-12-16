@@ -275,7 +275,11 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
               const g = growthFor(p.avatarId);
               const isSelected = activeTabId === p.paneId;
               return (
-                <div key={p.paneId} className={`tab-pill-wrap ${isSelected ? "active" : ""}`}>
+                <div
+                  key={p.paneId}
+                  className={`tab-pill-wrap ${isSelected ? "active" : ""}`}
+                  style={{ "--friend-tint": f.accentTint } as React.CSSProperties}
+                >
                   <button
                     type="button"
                     role="tab"
@@ -402,6 +406,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
             <section
               key={pane.paneId}
               className="agent-pane"
+              style={{ "--friend-tint": isAuto ? "var(--accent)" : friend.accentTint } as React.CSSProperties}
               aria-label={isAuto ? "Auto agent pane" : `${friend.name} agent pane`}
             >
               <header className="pane-header">
@@ -624,44 +629,6 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                 </div>
 
                 <div data-popover-root style={{ display: "flex", alignItems: "center", gap: "0.3rem", position: "relative" }}>
-                  {onTogglePaneAutonomy && (
-                    <button
-                      type="button"
-                      className={`toggle-chip ${pane.autonomousHandoffs !== false ? "active" : ""}`}
-                      title="Allow friends to hand off sub-tasks to other specialists & write vault drafts"
-                      aria-label={`Autonomous team handoffs for ${isAuto ? "Auto" : friend.name}`}
-                      onClick={() => onTogglePaneAutonomy(pane.paneId)}
-                    >
-                      <Users size={13} strokeWidth={1.5} /> Auto Team
-                    </button>
-                  )}
-                  {onTogglePaneVerify && (
-                    <button
-                      type="button"
-                      className={`toggle-chip ${pane.verifyPass ? "active" : ""}`}
-                      title="Run 1-pass Critique & Revise self-check before final answer (great for small local LLMs)"
-                      aria-label={`Verify pass for ${isAuto ? "Auto" : friend.name}`}
-                      onClick={() => onTogglePaneVerify(pane.paneId)}
-                    >
-                      <ShieldCheck size={13} strokeWidth={1.5} /> Verify
-                    </button>
-                  )}
-                  {onCyclePaneWebMode && (
-                    <button
-                      type="button"
-                      className={`toggle-chip ${(pane.webMode ?? "auto") !== "off" ? "active" : ""}`}
-                      title="Web context mode: Auto (weather, URLs, live queries), On (always search web), Off (local only)"
-                      aria-label={`Web access mode for ${isAuto ? "Auto" : friend.name}`}
-                      onClick={() => onCyclePaneWebMode(pane.paneId)}
-                    >
-                      <Globe size={13} strokeWidth={1.5} />{" "}
-                      {(pane.webMode ?? "auto") === "on"
-                        ? "Web: On"
-                        : (pane.webMode ?? "auto") === "off"
-                          ? "Web: Off"
-                          : "Web: Auto"}
-                    </button>
-                  )}
                   {!isAuto && (
                     <button
                       type="button"
@@ -907,6 +874,48 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                     <Compass size={12} strokeWidth={1.5} /> Will route to <strong>{getFriendProfile(autoPreview.avatarId).name}</strong> · {autoPreview.reason}
                   </div>
                 )}
+                {(onTogglePaneAutonomy || onTogglePaneVerify || onCyclePaneWebMode) && (
+                  <div className="composer-controls">
+                    {onTogglePaneAutonomy && (
+                      <button
+                        type="button"
+                        className={`toggle-chip ${pane.autonomousHandoffs !== false ? "active" : ""}`}
+                        title="Allow friends to hand off sub-tasks to other specialists & write vault drafts"
+                        aria-label={`Autonomous team handoffs for ${isAuto ? "Auto" : friend.name}`}
+                        onClick={() => onTogglePaneAutonomy(pane.paneId)}
+                      >
+                        <Users size={13} strokeWidth={1.5} /> Auto Team
+                      </button>
+                    )}
+                    {onTogglePaneVerify && (
+                      <button
+                        type="button"
+                        className={`toggle-chip ${pane.verifyPass ? "active" : ""}`}
+                        title="Run 1-pass Critique & Revise self-check before final answer (great for small local LLMs)"
+                        aria-label={`Verify pass for ${isAuto ? "Auto" : friend.name}`}
+                        onClick={() => onTogglePaneVerify(pane.paneId)}
+                      >
+                        <ShieldCheck size={13} strokeWidth={1.5} /> Verify
+                      </button>
+                    )}
+                    {onCyclePaneWebMode && (
+                      <button
+                        type="button"
+                        className={`toggle-chip ${(pane.webMode ?? "auto") !== "off" ? "active" : ""}`}
+                        title="Web context mode: Auto (weather, URLs, live queries), On (always search web), Off (local only)"
+                        aria-label={`Web access mode for ${isAuto ? "Auto" : friend.name}`}
+                        onClick={() => onCyclePaneWebMode(pane.paneId)}
+                      >
+                        <Globe size={13} strokeWidth={1.5} />{" "}
+                        {(pane.webMode ?? "auto") === "on"
+                          ? "Web: On"
+                          : (pane.webMode ?? "auto") === "off"
+                            ? "Web: Off"
+                            : "Web: Auto"}
+                      </button>
+                    )}
+                  </div>
+                )}
                 <div className="composer-pill">
                   <button
                     type="button"
@@ -1091,7 +1100,21 @@ const PaneStream: React.FC<PaneStreamProps> = ({
     <div className="chat-stream">
       {pane.messages.length === 0 && !pane.streamingText && (
         <div className="chat-empty">
-          <h2 className="section-title" style={{ fontSize: "1.15rem" }}>
+          {!isAuto && (
+            <div style={{ display: "flex", justifyContent: "center", marginBottom: "0.2rem" }}>
+              <CharacterAvatar
+                avatarId={pane.avatarId}
+                customization={avatarCustomizations[pane.avatarId] ?? friend.defaultCustomization}
+                state={pane.avatarState}
+                reducedMotion={reducedMotion}
+                size={68}
+                interactive
+                pokeable
+                ariaLabel={`Nudge ${friend.name}`}
+              />
+            </div>
+          )}
+          <h2 className="section-title" style={{ fontSize: "1.18rem" }}>
             {isAuto ? "Auto-routed workspace" : friend.name}
           </h2>
           <p className="muted-copy" style={{ margin: 0, fontSize: "0.86rem" }}>
@@ -1134,13 +1157,28 @@ const PaneStream: React.FC<PaneStreamProps> = ({
             {m.role === "assistant" && m.collab_turns && m.collab_turns.length > 0 && (
               <CollabThreadView turns={m.collab_turns} />
             )}
-            <div className={`bubble ${m.role}`}>
-              {m.role === "assistant" ? (
-                <MarkdownMessage text={m.content} citations={m.citations} />
-              ) : (
-                m.content
-              )}
-            </div>
+            {m.role === "assistant" ? (
+              <div
+                className="assistant-msg-wrap"
+                style={{ "--friend-tint": msgFriend.accentTint } as React.CSSProperties}
+              >
+                <div className="assistant-msg-avatar">
+                  <CharacterAvatar
+                    avatarId={msgFriend.id}
+                    customization={avatarCustomizations[msgFriend.id] ?? msgFriend.defaultCustomization}
+                    reducedMotion={true}
+                    size={26}
+                  />
+                </div>
+                <div className="bubble assistant">
+                  <MarkdownMessage text={m.content} citations={m.citations} />
+                </div>
+              </div>
+            ) : (
+              <div className={`bubble ${m.role}`}>
+                {m.content}
+              </div>
+            )}
             {m.role === "assistant" && m.vault_actions && m.vault_actions.length > 0 && (
               <div style={{ display: "flex", gap: "0.35rem", flexWrap: "wrap" }}>
                 {m.vault_actions.map((va, idx) => (

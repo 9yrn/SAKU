@@ -7,10 +7,13 @@ import {
   Home,
   Lock,
   MessageSquare,
-  PanelLeftClose,
-  PanelLeftOpen,
+  Moon,
+  PanelBottomClose,
+  PanelBottomOpen,
+  Plus,
   Search,
   Settings,
+  Sun,
 } from "lucide-react";
 import { api } from "./bridge";
 import {
@@ -517,8 +520,65 @@ export const App: React.FC = () => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setSearchOpen((v) => !v);
-      } else if (e.key === "Escape") {
+        return;
+      }
+      if (e.key === "Escape") {
         setSearchOpen(false);
+        return;
+      }
+      if (e.metaKey || e.ctrlKey) {
+        const key = e.key.toLowerCase();
+        if (key === "0") {
+          e.preventDefault();
+          setActiveTabId("auto");
+          setView("workspace");
+          return;
+        }
+        const numIdx = Number(key);
+        if (numIdx >= 1 && numIdx <= FRIENDS_CATALOG.length) {
+          e.preventDefault();
+          const target = FRIENDS_CATALOG[numIdx - 1];
+          if (target) {
+            const first = panesRef.current[0];
+            if (first) {
+              setPanes((prev) =>
+                prev.map((p) =>
+                  p.paneId === first.paneId
+                    ? {
+                        ...p,
+                        avatarId: target.id,
+                        behavior: applyFriendToBehavior(p.behavior, target.id),
+                      }
+                    : p,
+                ),
+              );
+              setActiveTabId(first.paneId);
+            }
+            setView("workspace");
+          }
+          return;
+        }
+        if (key === "n" && !e.shiftKey) {
+          e.preventDefault();
+          setView("workspace");
+          setPanes((prev) =>
+            prev.map((p, idx) =>
+              idx === 0
+                ? {
+                    ...p,
+                    conversationId: crypto.randomUUID(),
+                    messages: [],
+                    streamingText: "",
+                    streamingCitations: [],
+                    streamingCollabTurns: [],
+                    assignedAgentId: null,
+                    assignedReason: null,
+                    errorMsg: null,
+                  }
+                : p,
+            ),
+          );
+        }
       }
     };
     window.addEventListener("keydown", onKey);
@@ -826,137 +886,130 @@ export const App: React.FC = () => {
     { id: "settings", label: "Settings", icon: <Settings size={16} strokeWidth={1.5} /> },
   ];
 
+  const resolvedTheme = resolveTheme(uiPrefs.active_theme, uiPrefs.custom_themes);
+  const isDarkTheme = resolvedTheme.appearance === "dark";
+  const toggleLightDarkTheme = () => {
+    const nextTheme = isDarkTheme ? "cupertino-daylight" : "macos-dark-glass";
+    void saveUiPrefs({ ...uiPrefs, active_theme: nextTheme });
+  };
+  const activeFriendInView =
+    view === "workspace"
+      ? panes.find((p) => p.paneId === activeTabId)?.avatarId ??
+        (activeTabId === "auto" ? autoPane.avatarId : panes[0]?.avatarId) ??
+        uiPrefs.default_avatar
+      : uiPrefs.default_avatar;
+  const activeFriendProfile = getFriendProfile(activeFriendInView);
+  const activeDragDrop = panes.some((p) => p.avatarState === "drop_active");
+
   return (
     <MotionConfig reducedMotion={uiPrefs.reduced_motion ? "always" : "user"}>
       <div className="app-shell">
-        <aside
-          className={`nav-rail ${uiPrefs.rail_expanded ? "expanded" : "compact"}`}
-          aria-label="Primary navigation"
-        >
-          <div>
-            <div className="rail-brand">
-              {uiPrefs.rail_expanded && (
-                <div className="rail-logo">
-                  <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
-                    <circle
-                      cx="12"
-                      cy="12"
-                      r="8.5"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="2"
-                      strokeDasharray="44 10"
-                      strokeLinecap="round"
-                    />
-                    <circle cx="12" cy="12" r="2.6" fill="currentColor" />
-                  </svg>
-                  <span>SAKU</span>
-                </div>
-              )}
-              <button
-                type="button"
-                className="btn-ghost"
-                aria-label={uiPrefs.rail_expanded ? "Collapse navigation rail" : "Expand navigation rail"}
-                style={{ color: "var(--text-on-rail)" }}
-                onClick={() =>
-                  saveUiPrefs({ ...uiPrefs, rail_expanded: !uiPrefs.rail_expanded })
-                }
-              >
-                {uiPrefs.rail_expanded ? (
-                  <PanelLeftClose size={16} strokeWidth={1.5} />
-                ) : (
-                  <PanelLeftOpen size={16} strokeWidth={1.5} />
-                )}
-              </button>
-            </div>
-
-            <nav className="rail-nav">
-              {navItems.map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  title={item.label}
-                  aria-label={item.label}
-                  className={`rail-item ${view === item.id ? "active" : ""}`}
-                  onClick={() => setView(item.id)}
-                >
-                  {view === item.id && (
-                    <motion.span
-                      layoutId="rail-active-pill"
-                      className="rail-active-pill"
-                      transition={{ type: "spring", duration: 0.22, bounce: 0 }}
-                      aria-hidden="true"
-                    />
-                  )}
-                  {item.icon}
-                  {uiPrefs.rail_expanded && <span>{item.label}</span>}
-                </button>
-              ))}
-            </nav>
+        {activeDragDrop && (
+          <div className="drop-overlay-banner" role="status" aria-live="polite">
+            <Plus size={14} strokeWidth={1.5} /> Drop files anywhere to add them to your Local Vault
           </div>
+        )}
 
-          {uiPrefs.rail_expanded ? (
-            <div className="rail-status-card">
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                <span style={{ fontWeight: 500 }}>Local Vault</span>
-                <span className="live-dot" aria-hidden="true" />
-              </div>
-              <span style={{ opacity: 0.72 }}>
-                {stats.doc_count} docs · {panes.length} {panes.length === 1 ? "companion" : "companions"}
-              </span>
+        <header className="top-strip">
+          <div className="top-strip-left">
+            <div className="rail-logo">
+              <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
+                <circle
+                  cx="12"
+                  cy="12"
+                  r="8.5"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.75"
+                  strokeDasharray="44 10"
+                  strokeLinecap="round"
+                />
+                <circle cx="12" cy="12" r="2.6" fill="currentColor" />
+              </svg>
+              <span>SAKU</span>
             </div>
-          ) : (
-            <CharacterAvatar
-              avatarId={uiPrefs.default_avatar}
-              customization={uiPrefs.avatar_customizations[uiPrefs.default_avatar]}
-              reducedMotion={true}
-              ariaLabel="Open Avatar Studio"
+
+            <button
+              type="button"
+              className="companion-strip-pill"
+              style={{ "--friend-tint": activeFriendProfile.accentTint } as React.CSSProperties}
+              aria-label="Open Avatar Studio"
+              title={`Active friend: ${activeFriendProfile.name} — Open Avatar Studio`}
               onClick={() => {
                 setSettingsTab("friends");
                 setView("settings");
               }}
-              size={36}
-            />
-          )}
-        </aside>
+            >
+              <CharacterAvatar
+                avatarId={activeFriendInView}
+                customization={uiPrefs.avatar_customizations[activeFriendInView]}
+                reducedMotion={true}
+                size={24}
+              />
+              <span>{activeFriendProfile.name}</span>
+            </button>
+          </div>
 
-        <main className="main-stage">
-          <header className="top-header">
+          <button
+            type="button"
+            className="search-trigger"
+            onClick={() => setSearchOpen(true)}
+          >
+            <span style={{ display: "inline-flex", gap: 8, alignItems: "center" }}>
+              <Search size={15} strokeWidth={1.5} /> Search or jump
+            </span>
+            <kbd className="keycap">⌘K</kbd>
+          </button>
+
+          <div className="top-strip-right">
             <button
               type="button"
-              className="search-trigger"
-              onClick={() => setSearchOpen(true)}
+              className="btn-ghost header-stat-btn"
+              onClick={() => {
+                setSettingsTab("ai");
+                setView("settings");
+              }}
             >
-              <span style={{ display: "inline-flex", gap: 8, alignItems: "center" }}>
-                <Search size={15} strokeWidth={1.5} /> Search vault and notes
-              </span>
-              <kbd className="keycap">⌘K</kbd>
+              {routing.enabled_providers.length > 0
+                ? `${routing.enabled_providers.length} AI ${routing.enabled_providers.length === 1 ? "provider" : "providers"}`
+                : "Setup AI"}
             </button>
+            <span className="muted-copy" aria-hidden="true">·</span>
+            <button
+              type="button"
+              className="btn-ghost header-stat-btn"
+              onClick={() => setView("vault")}
+            >
+              {stats.doc_count} {stats.doc_count === 1 ? "doc" : "docs"}
+            </button>
+            <button
+              type="button"
+              className="btn-ghost strip-icon-btn"
+              aria-label={isDarkTheme ? "Switch to light theme" : "Switch to dark theme"}
+              title={isDarkTheme ? "Switch to Cupertino Light" : "Switch to Graphite Dark"}
+              onClick={toggleLightDarkTheme}
+            >
+              {isDarkTheme ? <Sun size={16} strokeWidth={1.5} /> : <Moon size={16} strokeWidth={1.5} />}
+            </button>
+            <button
+              type="button"
+              className="btn-ghost strip-icon-btn"
+              aria-label={uiPrefs.rail_expanded ? "Collapse navigation rail" : "Expand navigation rail"}
+              title={uiPrefs.rail_expanded ? "Compact bottom dock" : "Expand bottom dock & squad bar"}
+              onClick={() =>
+                saveUiPrefs({ ...uiPrefs, rail_expanded: !uiPrefs.rail_expanded })
+              }
+            >
+              {uiPrefs.rail_expanded ? (
+                <PanelBottomClose size={16} strokeWidth={1.5} />
+              ) : (
+                <PanelBottomOpen size={16} strokeWidth={1.5} />
+              )}
+            </button>
+          </div>
+        </header>
 
-            <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
-              <button
-                type="button"
-                className="btn-ghost header-stat-btn"
-                onClick={() => {
-                  setSettingsTab("ai");
-                  setView("settings");
-                }}
-              >
-                {routing.enabled_providers.length > 0
-                  ? `${routing.enabled_providers.length} AI ${routing.enabled_providers.length === 1 ? "provider" : "providers"}`
-                  : "Setup AI"}
-              </button>
-              <span className="muted-copy" aria-hidden="true">·</span>
-              <button
-                type="button"
-                className="btn-ghost header-stat-btn"
-                onClick={() => setView("vault")}
-              >
-                {stats.doc_count} {stats.doc_count === 1 ? "doc" : "docs"}
-              </button>
-            </div>
-          </header>
-
+        <main className="main-stage">
           <div className="view-scroll">
             <div key={view} className="view-transition-stage">
               {view === "home" && (
@@ -974,6 +1027,17 @@ export const App: React.FC = () => {
                 onQuickAutoAsk={(prompt) => {
                   setActiveTabId("auto");
                   void sendInPane("auto", prompt);
+                }}
+                onQuickFriendAsk={(avatarId, prompt) => {
+                  if (panes[0]) {
+                    updateSingleOrMultiPane(panes[0].paneId, (p) => ({
+                      ...p,
+                      avatarId,
+                      behavior: applyFriendToBehavior(p.behavior, avatarId),
+                    }));
+                    setActiveTabId(panes[0].paneId);
+                    void sendInPane(panes[0].paneId, prompt);
+                  }
                 }}
                 onOpenFriendChat={openFriendChat}
                 onOpenConversation={openConversation}
@@ -1379,6 +1443,64 @@ export const App: React.FC = () => {
           </div>
         </main>
 
+        <nav
+          className={`studio-dock ${uiPrefs.rail_expanded ? "expanded" : "compact"}`}
+          aria-label="Primary navigation"
+        >
+          <div className="dock-nav">
+            {navItems.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                title={item.label}
+                aria-label={item.label}
+                className={`dock-item ${view === item.id ? "active" : ""}`}
+                onClick={() => setView(item.id)}
+              >
+                {view === item.id && (
+                  <motion.span
+                    layoutId="rail-active-pill"
+                    className="rail-active-pill"
+                    transition={{ type: "spring", duration: 0.22, bounce: 0 }}
+                    aria-hidden="true"
+                  />
+                )}
+                {item.icon}
+                {uiPrefs.rail_expanded && <span>{item.label}</span>}
+              </button>
+            ))}
+          </div>
+
+          {uiPrefs.rail_expanded && (
+            <>
+              <span className="dock-divider" aria-hidden="true" />
+              <div className="dock-squad" role="group" aria-label="Quick launch companions">
+                {FRIENDS_CATALOG.map((f, idx) => {
+                  const isCurrent = view === "workspace" && activeFriendInView === f.id;
+                  return (
+                    <button
+                      key={f.id}
+                      type="button"
+                      className={`dock-friend-btn ${isCurrent ? "active" : ""}`}
+                      style={{ "--friend-tint": f.accentTint } as React.CSSProperties}
+                      aria-label={`Chat with ${f.name} (${f.role})`}
+                      title={`${f.name} · ${f.role} · ⌘${idx + 1}`}
+                      onClick={() => openFriendChat(f.id)}
+                    >
+                      <CharacterAvatar
+                        avatarId={f.id}
+                        customization={uiPrefs.avatar_customizations[f.id]}
+                        reducedMotion={uiPrefs.reduced_motion}
+                        size={26}
+                      />
+                    </button>
+                  );
+                })}
+              </div>
+            </>
+          )}
+        </nav>
+
         {bootLoaded && showOnboarding && (
           <OnboardingModal
             uiPrefs={uiPrefs}
@@ -1507,11 +1629,73 @@ export const App: React.FC = () => {
               <input
                 autoFocus
                 className="field-input"
-                placeholder="Search across indexed notes & Drop Box..."
+                placeholder="Search notes and vault"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
               />
-              <div style={{ marginTop: "0.75rem", display: "grid", gap: "0.5rem" }}>
+              <div style={{ marginTop: "0.75rem", display: "grid", gap: "0.55rem" }}>
+                {!searchQuery.trim() && (
+                  <div className="palette-quick-actions" aria-label="Quick Actions">
+                    <div className="muted-copy" style={{ fontSize: "0.75rem", marginBottom: "0.15rem" }}>
+                      Quick jump &amp; desk shortcuts
+                    </div>
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: "0.4rem" }}>
+                      {FRIENDS_CATALOG.map((f, idx) => (
+                        <button
+                          key={f.id}
+                          type="button"
+                          className="btn-secondary"
+                          style={{ padding: "0.35rem 0.65rem", fontSize: "0.78rem" }}
+                          onClick={() => {
+                            setSearchOpen(false);
+                            openFriendChat(f.id);
+                          }}
+                        >
+                          {f.name} <kbd className="keycap">⌘{idx + 1}</kbd>
+                        </button>
+                      ))}
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        style={{ padding: "0.35rem 0.65rem", fontSize: "0.78rem" }}
+                        onClick={() => {
+                          setSearchOpen(false);
+                          setVaultInitialCreate(true);
+                          setView("vault");
+                        }}
+                      >
+                        New Vault Note
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        style={{ padding: "0.35rem 0.65rem", fontSize: "0.78rem" }}
+                        onClick={() => {
+                          setSearchOpen(false);
+                          toggleLightDarkTheme();
+                        }}
+                      >
+                        Toggle Light / Dark Theme
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        style={{ padding: "0.35rem 0.65rem", fontSize: "0.78rem" }}
+                        onClick={() => {
+                          setSearchOpen(false);
+                          void saveUiPrefs({
+                            ...uiPrefs,
+                            workspace_layout: uiPrefs.workspace_layout === "tabs" ? "split" : "tabs",
+                          });
+                          setView("workspace");
+                        }}
+                      >
+                        Switch Workspace {uiPrefs.workspace_layout === "tabs" ? "Split" : "Tabs"}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 {searchResults.length === 0 ? (
                   <p className="muted-copy" style={{ margin: 0 }}>
                     {searchQuery.trim()
