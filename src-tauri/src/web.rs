@@ -6,19 +6,8 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 const MAX_WEB_HTML_BYTES: usize = 2 * 1024 * 1024;
+const MAX_WEB_REDIRECT_HOPS: usize = 5;
 static WEB_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-
-fn safe_redirect_policy() -> reqwest::redirect::Policy {
-    reqwest::redirect::Policy::custom(|attempt| {
-        if attempt.previous().len() >= 5 {
-            attempt.error("Too many redirects")
-        } else if validate_public_web_url(attempt.url().as_str()).is_err() {
-            attempt.error("Redirect to private or invalid URL blocked")
-        } else {
-            attempt.follow()
-        }
-    })
-}
 
 fn shared_web_client() -> Option<&'static reqwest::Client> {
     if let Some(c) = WEB_HTTP_CLIENT.get() {
@@ -30,11 +19,18 @@ fn shared_web_client() -> Option<&'static reqwest::Client> {
         .pool_idle_timeout(Duration::from_secs(90))
         .pool_max_idle_per_host(6)
         .tcp_keepalive(Duration::from_secs(30))
-        .redirect(safe_redirect_policy())
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .ok()?;
     let _ = WEB_HTTP_CLIENT.set(built);
     WEB_HTTP_CLIENT.get()
+}
+
+pub fn resolve_redirect_location(base: &reqwest::Url, location: &str) -> Result<reqwest::Url, String> {
+    let target = base
+        .join(location.trim())
+        .map_err(|e| format!("Invalid redirect URL: {e}"))?;
+    validate_public_web_url(target.as_str())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -509,7 +505,86 @@ fn url_encode_component(s: &str) -> String {
     out
 }
 
-async fn fetch_web_search_citations(client: &reqwest::Client, query: &str) -> Vec<Citation> {
+pub fn parse_brave_search_results(json: &Value, max_results: usize) -> Vec<Citation> {
+    let mut out = Vec::new();
+    let Some(rows) = json
+        .get("web")
+        .and_then(|w| w.get("results"))
+        .and_then(|r| r.as_array())
+    else {
+        return out;
+    };
+    let now = now_unix();
+    for item in rows {
+        if out.len() >= max_results {
+            break;
+        }
+        let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let url = item.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let desc = item
+            .get("description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if title.is_empty() || validate_public_web_url(url).is_err() {
+            continue;
+        }
+        let idx = out.len();
+        out.push(Citation {
+            citation_id: format!("W{}", idx + 1),
+            doc_id: 0,
+            doc_title: title.to_string(),
+            path_or_ref: url.to_string(),
+            source_kind: "web-search".into(),
+            heading: "Web Result".into(),
+            start_line: 1,
+            end_line: 1,
+            snippet: strip_tags(desc).chars().take(360).collect(),
+            score: 0.94 - (idx as f64 * 0.08),
+            updated_at: now,
+        });
+    }
+    out
+}
+
+async fn fetch_brave_search_citations(
+    client: &reqwest::Client,
+    query: &str,
+    api_key: &str,
+) -> Vec<Citation> {
+    let url = format!(
+        "https://api.search.brave.com/res/v1/web/search?q={}&count=4",
+        url_encode_component(query)
+    );
+    let Ok(resp) = client
+        .get(url)
+        .header("Accept", "application/json")
+        .header("X-Subscription-Token", api_key)
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(json) = resp.json::<Value>().await else {
+        return Vec::new();
+    };
+    parse_brave_search_results(&json, 3)
+}
+
+async fn fetch_web_search_citations(
+    client: &reqwest::Client,
+    query: &str,
+    brave_api_key: Option<&str>,
+) -> Vec<Citation> {
+    if let Some(key) = brave_api_key.map(str::trim).filter(|k| !k.is_empty()) {
+        let brave_hits = fetch_brave_search_citations(client, query, key).await;
+        if !brave_hits.is_empty() {
+            return brave_hits;
+        }
+    }
     let ddg_url = format!(
         "https://html.duckduckgo.com/html/?q={}",
         url_encode_component(query)
@@ -586,27 +661,51 @@ async fn fetch_web_search_citations(client: &reqwest::Client, query: &str) -> Ve
 }
 
 async fn fetch_url_citation(_client: &reqwest::Client, raw_url: &str) -> Vec<Citation> {
-    let Ok((url, addrs)) = resolve_and_validate_public_url(raw_url).await else {
-        return Vec::new();
-    };
-    let Some(host) = url.host_str() else {
-        return Vec::new();
-    };
-    let Ok(pinned_client) = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(4))
-        .timeout(Duration::from_secs(8))
-        .redirect(safe_redirect_policy())
-        .resolve_to_addrs(host, &addrs)
-        .build()
-    else {
-        return Vec::new();
-    };
-    let Ok(mut resp) = pinned_client
-        .get(url.clone())
-        .header("User-Agent", "SAKU-Desktop/0.1")
-        .send()
-        .await
-    else {
+    let mut current_target = raw_url.to_string();
+    let mut final_url = None;
+    let mut final_resp = None;
+
+    // Resolve and pin DNS at every redirect hop so an attacker cannot 302 to 127.0.0.1/LAN.
+    for _hop in 0..=MAX_WEB_REDIRECT_HOPS {
+        let Ok((url, addrs)) = resolve_and_validate_public_url(&current_target).await else {
+            return Vec::new();
+        };
+        let Some(host) = url.host_str() else {
+            return Vec::new();
+        };
+        let Ok(pinned_client) = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(4))
+            .timeout(Duration::from_secs(8))
+            .redirect(reqwest::redirect::Policy::none())
+            .resolve_to_addrs(host, &addrs)
+            .build()
+        else {
+            return Vec::new();
+        };
+        let Ok(resp) = pinned_client
+            .get(url.clone())
+            .header("User-Agent", "SAKU-Desktop/0.1")
+            .send()
+            .await
+        else {
+            return Vec::new();
+        };
+        if resp.status().is_redirection() {
+            let Some(loc) = resp.headers().get(reqwest::header::LOCATION).and_then(|h| h.to_str().ok()) else {
+                return Vec::new();
+            };
+            let Ok(next_url) = resolve_redirect_location(&url, loc) else {
+                return Vec::new();
+            };
+            current_target = next_url.to_string();
+            continue;
+        }
+        final_url = Some(url);
+        final_resp = Some(resp);
+        break;
+    }
+
+    let (Some(url), Some(mut resp)) = (final_url, final_resp) else {
         return Vec::new();
     };
     if resp.content_length().is_some_and(|len| len as usize > MAX_WEB_HTML_BYTES) {
@@ -642,7 +741,11 @@ async fn fetch_url_citation(_client: &reqwest::Client, raw_url: &str) -> Vec<Cit
     }]
 }
 
-pub async fn gather_web_citations(prompt: &str, mode: &str) -> Vec<Citation> {
+pub async fn gather_web_citations_with_key(
+    prompt: &str,
+    mode: &str,
+    brave_api_key: Option<&str>,
+) -> Vec<Citation> {
     let intent = detect_web_intent(prompt, mode);
     if intent == WebIntent::None {
         return Vec::new();
@@ -654,8 +757,12 @@ pub async fn gather_web_citations(prompt: &str, mode: &str) -> Vec<Citation> {
         WebIntent::None => Vec::new(),
         WebIntent::Weather { location } => fetch_open_meteo_weather(client, &location).await,
         WebIntent::UrlFetch { url } => fetch_url_citation(client, &url).await,
-        WebIntent::Search { query } => fetch_web_search_citations(client, &query).await,
+        WebIntent::Search { query } => fetch_web_search_citations(client, &query, brave_api_key).await,
     }
+}
+
+pub async fn gather_web_citations(prompt: &str, mode: &str) -> Vec<Citation> {
+    gather_web_citations_with_key(prompt, mode, None).await
 }
 
 #[cfg(test)]
@@ -774,5 +881,47 @@ mod tests {
         assert!(!title.is_empty());
         assert!(body.contains("SQLite WAL format"));
         assert!(!body.contains("window.__secret"));
+    }
+
+    #[test]
+    fn parse_brave_search_results_extracts_public_citations_and_blocks_private_urls() {
+        let payload = serde_json::json!({
+            "web": {
+                "results": [
+                    {
+                        "title": "Rust 1.92 Release Notes",
+                        "url": "https://blog.rust-lang.org/2026/release",
+                        "description": "Compiler speedups and standard library improvements."
+                    },
+                    {
+                        "title": "Internal Router Admin",
+                        "url": "http://127.0.0.1:8080/admin",
+                        "description": "Should be filtered out."
+                    },
+                    {
+                        "title": "Local-First Architecture",
+                        "url": "https://example.org/local-first",
+                        "description": "CRDTs and SQLite on desktop."
+                    }
+                ]
+            }
+        });
+        let cites = parse_brave_search_results(&payload, 3);
+        assert_eq!(cites.len(), 2);
+        assert_eq!(cites[0].citation_id, "W1");
+        assert_eq!(cites[0].source_kind, "web-search");
+        assert_eq!(cites[0].path_or_ref, "https://blog.rust-lang.org/2026/release");
+        assert_eq!(cites[1].citation_id, "W2");
+        assert_eq!(cites[1].path_or_ref, "https://example.org/local-first");
+    }
+
+    #[test]
+    fn resolve_redirect_target_joins_relative_and_rejects_private_targets() {
+        let base = reqwest::Url::parse("https://example.com/docs/intro").unwrap();
+        let rel = resolve_redirect_location(&base, "/guide/next").unwrap();
+        assert_eq!(rel.as_str(), "https://example.com/guide/next");
+        assert!(resolve_redirect_location(&base, "http://127.0.0.1:8080/pwn").is_err());
+        assert!(resolve_redirect_location(&base, "http://169.254.169.254/latest").is_err());
+        assert!(resolve_redirect_location(&base, "file:///etc/passwd").is_err());
     }
 }

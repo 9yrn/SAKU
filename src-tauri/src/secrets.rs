@@ -181,4 +181,22 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn brave_api_key_round_trips_and_appears_in_status_list() {
+        let dir = std::env::temp_dir().join(format!("saku_secret_brave_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let conn = open_db(&dir.join("sec.db")).unwrap();
+
+        set_secret(&conn, "api_key:brave", "BSA_test_brave_key_123456").unwrap();
+        let statuses = crate::db::get_api_key_statuses(&conn).unwrap();
+        let brave = statuses
+            .iter()
+            .find(|s| s.provider == "brave")
+            .expect("brave status present");
+        assert!(brave.configured);
+        assert!(brave.hint.contains("BSA"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

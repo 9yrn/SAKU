@@ -4,6 +4,7 @@ use crate::db::{
 use crate::search::{embed_text, encode_f32_blob};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -28,6 +29,180 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     format!("{:x}", hasher.finalize())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ClipboardSanitizeResult {
+    pub text: String,
+    pub blocked: bool,
+    pub redacted_count: usize,
+    pub truncated: bool,
+    pub reason: Option<String>,
+}
+
+const MAX_CLIPBOARD_CHARS: usize = 4000;
+
+fn redact_token_prefix(input: &str, prefix: &str, min_tail_len: usize) -> (String, usize) {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    let mut count = 0usize;
+    while let Some(pos) = rest.find(prefix) {
+        let before = &rest[..pos];
+        let after = &rest[pos + prefix.len()..];
+        let prev_ok = before
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
+        let tail_len = after
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            .count();
+        if prev_ok && tail_len >= min_tail_len {
+            out.push_str(before);
+            out.push_str("[REDACTED]");
+            rest = &after[tail_len..];
+            count += 1;
+        } else {
+            out.push_str(&rest[..pos + prefix.len()]);
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    (out, count)
+}
+
+fn redact_jwt_tokens(input: &str) -> (String, usize) {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    let mut count = 0usize;
+    while let Some(pos) = rest.find("eyJ") {
+        let before = &rest[..pos];
+        let prev_ok = before
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
+        let cand_end = rest[pos..]
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            .count();
+        let cand = &rest[pos..pos + cand_end];
+        let parts: Vec<&str> = cand.split('.').collect();
+        if prev_ok && parts.len() == 3 && parts.iter().all(|p| p.len() >= 6) {
+            out.push_str(before);
+            out.push_str("[REDACTED]");
+            rest = &rest[pos + cand_end..];
+            count += 1;
+        } else {
+            out.push_str(&rest[..pos + 3]);
+            rest = &rest[pos + 3..];
+        }
+    }
+    out.push_str(rest);
+    (out, count)
+}
+
+pub fn sanitize_clipboard_text(raw: &str, blocklist: &[String]) -> ClipboardSanitizeResult {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return ClipboardSanitizeResult {
+            text: String::new(),
+            blocked: true,
+            redacted_count: 0,
+            truncated: false,
+            reason: Some("Clipboard is empty or has no text.".into()),
+        };
+    }
+
+    if trimmed.contains("-----BEGIN ") && trimmed.contains("PRIVATE KEY-----") {
+        return ClipboardSanitizeResult {
+            text: String::new(),
+            blocked: true,
+            redacted_count: 0,
+            truncated: false,
+            reason: Some("Clipboard contains a private key block and was blocked for safety.".into()),
+        };
+    }
+
+    let preview: String = trimmed.chars().take(2048).collect();
+    if is_blocked("clipboard://paste", &preview, blocklist) {
+        return ClipboardSanitizeResult {
+            text: String::new(),
+            blocked: true,
+            redacted_count: 0,
+            truncated: false,
+            reason: Some("Clipboard matched your local privacy blocklist (e.g. OTP code).".into()),
+        };
+    }
+
+    let mut clean = trimmed.to_string();
+    let mut redacted_count = 0usize;
+    for (prefix, min_tail) in [
+        ("sk-proj-", 14),
+        ("sk-ant-", 14),
+        ("sk-", 18),
+        ("AIza", 16),
+        ("ghp_", 14),
+        ("gho_", 14),
+        ("github_pat_", 14),
+        ("xoxb-", 12),
+        ("xoxp-", 12),
+    ] {
+        let (next, c) = redact_token_prefix(&clean, prefix, min_tail);
+        clean = next;
+        redacted_count += c;
+    }
+    let (next, jwt_c) = redact_jwt_tokens(&clean);
+    clean = next;
+    redacted_count += jwt_c;
+
+    let char_count = clean.chars().count();
+    let truncated = char_count > MAX_CLIPBOARD_CHARS;
+    if truncated {
+        let head: String = clean.chars().take(MAX_CLIPBOARD_CHARS).collect();
+        clean = format!("{head}\n...[truncated]");
+    }
+
+    ClipboardSanitizeResult {
+        text: clean,
+        blocked: false,
+        redacted_count,
+        truncated,
+        reason: None,
+    }
+}
+
+pub fn read_os_clipboard_fallback() -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("pbpaste")
+            .output()
+            .map_err(|e| format!("Failed to read macOS clipboard: {e}"))?;
+        if !out.status.success() {
+            return Err("Clipboard read failed.".into());
+        }
+        return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", "Get-Clipboard"])
+            .output()
+            .map_err(|e| format!("Failed to read Windows clipboard: {e}"))?;
+        return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        if let Ok(out) = std::process::Command::new("wl-paste").arg("--no-newline").output() {
+            if out.status.success() {
+                return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+            }
+        }
+        let out = std::process::Command::new("xclip")
+            .args(["-o", "-selection", "clipboard"])
+            .output()
+            .map_err(|e| format!("Failed to read Linux clipboard: {e}"))?;
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
 }
 
 pub fn is_blocked(path_or_ref: &str, content_preview: &str, patterns: &[String]) -> bool {
@@ -899,5 +1074,43 @@ mod tests {
         assert_eq!(title, "b");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sanitize_clipboard_text_redacts_secrets_and_blocks_otps() {
+        let patterns = vec!["otp".to_string(), "*.pem".to_string()];
+
+        let clean = sanitize_clipboard_text("Meeting notes: launch beta Friday", &patterns);
+        assert!(!clean.blocked);
+        assert_eq!(clean.redacted_count, 0);
+        assert!(clean.text.contains("launch beta Friday"));
+
+        let with_secrets = sanitize_clipboard_text(
+            "Token sk-proj-abc1234567890123456789 and AIzaSyD_1234567890abcdefg and ghp_1234567890abcdefghij and jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature123",
+            &patterns,
+        );
+        assert!(!with_secrets.blocked);
+        assert!(with_secrets.redacted_count >= 4);
+        assert!(!with_secrets.text.contains("sk-proj-"));
+        assert!(!with_secrets.text.contains("AIzaSy"));
+        assert!(!with_secrets.text.contains("ghp_"));
+        assert!(!with_secrets.text.contains("eyJhbGciOiJIUzI1NiJ9"));
+        assert!(with_secrets.text.contains("[REDACTED]"));
+
+        let otp = sanitize_clipboard_text("Your verification code is 492817 for login.", &patterns);
+        assert!(otp.blocked);
+        assert!(otp.reason.is_some());
+
+        let pem = sanitize_clipboard_text(
+            "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----",
+            &patterns,
+        );
+        assert!(pem.blocked);
+        assert!(pem.reason.is_some());
+
+        let huge = "a".repeat(5000);
+        let capped = sanitize_clipboard_text(&huge, &patterns);
+        assert!(capped.truncated);
+        assert!(capped.text.chars().count() < 4100);
     }
 }

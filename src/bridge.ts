@@ -9,6 +9,7 @@ import type {
   BootstrapState,
   ChatMessage,
   Citation,
+  ClipboardSanitizeResult,
   ConsolidationReport,
   ContextScope,
   ConversationSummary,
@@ -43,6 +44,8 @@ export const api = {
     invoke<SyncResult>("ingest_dropbox_file", { filePath }),
   ingestDropboxBytes: (title: string, ext: string, bytes: number[]) =>
     invoke<SyncResult>("ingest_dropbox_bytes", { title, ext, bytes }),
+  sanitizeClipboardContext: (text?: string) =>
+    invoke<ClipboardSanitizeResult>("sanitize_clipboard_context", { text: text ?? null }),
   deleteDocument: (docId: number) => invoke<SyncResult>("delete_document", { docId }),
   updateBlocklist: (patterns: string[]) => invoke<string[]>("update_blocklist", { patterns }),
   saveSettings: (payload: {

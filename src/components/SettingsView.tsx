@@ -7,6 +7,7 @@ import {
   Eye,
   EyeOff,
   Gauge,
+  Globe,
   KeyRound,
   Palette,
   RefreshCw,
@@ -17,6 +18,7 @@ import {
   Upload,
   Users,
 } from "lucide-react";
+import { api } from "../bridge";
 import {
   BUILTIN_THEMES,
   FONT_PRESET_OPTIONS,
@@ -117,7 +119,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [benchReport, setBenchReport] = useState<BenchmarkReport | null>(null);
   const [benchBusy, setBenchBusy] = useState(false);
   const [benchError, setBenchError] = useState<string | null>(null);
+  const [braveKeyInput, setBraveKeyInput] = useState("");
+  const [braveStatusHint, setBraveStatusHint] = useState<string | null>(null);
+  const [braveConfigured, setBraveConfigured] = useState(false);
+  const [showBraveKey, setShowBraveKey] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
+
+  useEffect(() => {
+    const b = apiKeys.find((k) => k.provider === "brave");
+    setBraveConfigured(Boolean(b?.configured));
+    setBraveStatusHint(b?.hint || null);
+  }, [apiKeys]);
 
   useEffect(() => {
     setDraftRouting(routing);
@@ -478,6 +490,84 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </section>
             );
           })}
+
+          <section className="bento-card span-12">
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: "0.5rem" }}>
+              <div>
+                <h2 className="section-title" style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <Globe size={15} /> Web Search (Optional Brave API)
+                </h2>
+                <p className="muted-copy" style={{ margin: "0.2rem 0 0", fontSize: "0.8rem" }}>
+                  Free fallback (Open-Meteo weather + DuckDuckGo/Wikipedia) works with zero key. Add a Brave Search key for faster, cleaner results.
+                </p>
+              </div>
+              <span className="pill">
+                {braveConfigured ? `Configured (${braveStatusHint || "keychain"})` : "Zero-key fallback"}
+              </span>
+            </div>
+            <div style={{ display: "flex", gap: "0.5rem", alignItems: "center", flexWrap: "wrap", marginTop: "0.55rem" }}>
+              <div className="key-input-wrap" style={{ flex: 1, minWidth: 220 }}>
+                <input
+                  type={showBraveKey ? "text" : "password"}
+                  className="field-input"
+                  autoComplete="off"
+                  spellCheck={false}
+                  placeholder={
+                    braveConfigured
+                      ? `Configured (${braveStatusHint || "saved"}) — enter new key to replace`
+                      : "Enter Brave Search API key (optional)"
+                  }
+                  value={braveKeyInput}
+                  onChange={(e) => setBraveKeyInput(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="btn-ghost key-toggle-btn"
+                  aria-label="Toggle Brave Search API key visibility"
+                  onClick={() => setShowBraveKey((prev) => !prev)}
+                >
+                  {showBraveKey ? <EyeOff size={15} /> : <Eye size={15} />}
+                </button>
+              </div>
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={!braveKeyInput.trim()}
+                onClick={async () => {
+                  try {
+                    const updated = await api.saveApiKey("brave", braveKeyInput.trim());
+                    const row = updated.find((k) => k.provider === "brave");
+                    setBraveConfigured(Boolean(row?.configured));
+                    setBraveStatusHint(row?.hint || null);
+                    setBraveKeyInput("");
+                    setStatus("Saved Brave Search API key securely in OS Keychain.");
+                  } catch (err) {
+                    setStatus(err instanceof Error ? err.message : String(err));
+                  }
+                }}
+              >
+                Save Search Key
+              </button>
+              {braveConfigured && (
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  onClick={async () => {
+                    try {
+                      await api.saveApiKey("brave", "");
+                      setBraveConfigured(false);
+                      setBraveStatusHint(null);
+                      setStatus("Cleared Brave Search API key (using free web fallback).");
+                    } catch (err) {
+                      setStatus(err instanceof Error ? err.message : String(err));
+                    }
+                  }}
+                >
+                  Clear Key
+                </button>
+              )}
+            </div>
+          </section>
         </>
       )}
 

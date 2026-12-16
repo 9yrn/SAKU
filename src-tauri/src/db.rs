@@ -582,7 +582,7 @@ pub fn mask_secret(secret: &str) -> String {
 }
 
 pub fn get_api_key_statuses(conn: &Connection) -> Result<Vec<ApiKeyStatus>, String> {
-    let providers = ["openai", "anthropic", "gemini"];
+    let providers = ["openai", "anthropic", "gemini", "brave"];
     let mut out = Vec::with_capacity(providers.len());
     for p in providers {
         let key = crate::secrets::get_secret(conn, &format!("api_key:{p}"))?;

@@ -110,9 +110,17 @@ export interface RoutingConfig {
 }
 
 export interface ApiKeyStatus {
-  provider: ProviderId;
+  provider: ProviderId | "brave";
   configured: boolean;
   hint: string;
+}
+
+export interface ClipboardSanitizeResult {
+  text: string;
+  blocked: boolean;
+  redacted_count: number;
+  truncated: boolean;
+  reason: string | null;
 }
 
 export interface VerifyProviderResult {

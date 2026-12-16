@@ -24,8 +24,9 @@ use db::{
     ConversationSummary, DocumentSummary, IndexStats, RoutingConfig, VaultActionRecord,
 };
 use ingest::{
-    extract_docx_text, extract_pdf_text, read_supported_bytes_text, read_supported_file_text,
-    spawn_folder_watcher, sync_folder, upsert_document, MAX_INGEST_BYTES,
+    extract_docx_text, extract_pdf_text, read_os_clipboard_fallback, read_supported_bytes_text,
+    read_supported_file_text, sanitize_clipboard_text, spawn_folder_watcher, sync_folder,
+    upsert_document, ClipboardSanitizeResult, MAX_INGEST_BYTES,
 };
 use llm::{
     fetch_provider_models, load_persona_markdown, run_llm_completion,
@@ -479,12 +480,30 @@ fn save_api_key(
     api_key: String,
 ) -> Result<Vec<ApiKeyStatus>, String> {
     let clean_provider = provider.trim().to_ascii_lowercase();
-    if !matches!(clean_provider.as_str(), "openai" | "anthropic" | "gemini") {
+    if !matches!(
+        clean_provider.as_str(),
+        "openai" | "anthropic" | "gemini" | "brave"
+    ) {
         return Err(format!("Unknown provider: {provider}"));
     }
     let conn = open_db(&state.db_path)?;
     crate::secrets::set_secret(&conn, &format!("api_key:{clean_provider}"), api_key.trim())?;
     get_api_key_statuses(&conn)
+}
+
+#[tauri::command]
+fn sanitize_clipboard_context(
+    state: State<AppState>,
+    text: Option<String>,
+) -> Result<ClipboardSanitizeResult, String> {
+    let raw = match text {
+        Some(t) => t,
+        None => read_os_clipboard_fallback()?,
+    };
+    state.with_db(|conn| {
+        let blocklist = db::get_blocklist(conn)?;
+        Ok(sanitize_clipboard_text(&raw, &blocklist))
+    })
 }
 
 #[tauri::command]
@@ -1641,10 +1660,18 @@ async fn send_chat_message(
         );
     }
 
-    let has_ollama_chunks = if skip_retrieval {
-        false
+    let (has_ollama_chunks, brave_key) = if skip_retrieval {
+        (false, None)
     } else {
-        state.with_db(|conn| Ok(search::db_has_ollama_embeddings(conn)))?
+        state.with_db(|conn| {
+            let has_ol = search::db_has_ollama_embeddings(conn);
+            let brave = if want_web {
+                crate::secrets::get_secret(conn, "api_key:brave")?
+            } else {
+                None
+            };
+            Ok((has_ol, brave))
+        })?
     };
 
     let (local_embed_res, web_citations) = if skip_retrieval {
@@ -1654,7 +1681,12 @@ async fn send_chat_message(
             search::embed_query_for_db(has_ollama_chunks, clean_prompt, Some(&routing.ollama_url)),
             async {
                 if want_web {
-                    web::gather_web_citations(clean_prompt, eff_web_mode).await
+                    web::gather_web_citations_with_key(
+                        clean_prompt,
+                        eff_web_mode,
+                        brave_key.as_deref(),
+                    )
+                    .await
                 } else {
                     Vec::new()
                 }
@@ -2143,6 +2175,7 @@ pub fn run() {
             ingest_dropbox_text,
             ingest_dropbox_file,
             ingest_dropbox_bytes,
+            sanitize_clipboard_context,
             delete_document,
             update_blocklist,
             save_settings,

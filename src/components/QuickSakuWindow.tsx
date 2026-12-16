@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { MotionConfig } from "motion/react";
-import { ArrowUpRight, Compass, FolderPlus, SendHorizontal, Users } from "lucide-react";
+import { ArrowUpRight, ClipboardPaste, Compass, FolderPlus, SendHorizontal, Users, X } from "lucide-react";
 import { api } from "../bridge";
 import {
   FRIENDS_CATALOG,
@@ -49,6 +49,8 @@ export const QuickSakuWindow: React.FC = () => {
   const [collabTurns, setCollabTurns] = useState<CollaborationTurn[]>([]);
   const [lastMessage, setLastMessage] = useState<ChatMessage | null>(null);
   const [statusNote, setStatusNote] = useState<string | null>(null);
+  const [clipboardText, setClipboardText] = useState<string | null>(null);
+  const [clipboardMeta, setClipboardMeta] = useState<{ redacted: number; truncated: boolean } | null>(null);
   const convIdRef = useRef(`quick-${crypto.randomUUID()}`);
 
   useEffect(() => {
@@ -126,10 +128,37 @@ export const QuickSakuWindow: React.FC = () => {
     targetMode === "auto" ? (assignedId ?? uiPrefs.default_avatar) : targetMode;
   const activeFriend = getFriendProfile(activeAvatar);
 
+  const attachClipboard = async () => {
+    setStatusNote(null);
+    let raw: string | undefined;
+    try {
+      raw = await navigator.clipboard?.readText();
+    } catch {
+      raw = undefined;
+    }
+    try {
+      const res = await api.sanitizeClipboardContext(raw);
+      if (res.blocked) {
+        setClipboardText(null);
+        setClipboardMeta(null);
+        setStatusNote(res.reason || "Clipboard blocked by your privacy rules.");
+        return;
+      }
+      setClipboardText(res.text);
+      setClipboardMeta({ redacted: res.redacted_count, truncated: res.truncated });
+    } catch (err) {
+      setStatusNote(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const sendQuick = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = prompt.trim();
     if (!trimmed || sending) return;
+    const attached = clipboardText;
+    const composedPrompt = attached
+      ? `[Clipboard Context]\n${attached}\n\n${trimmed}`
+      : trimmed;
     setSending(true);
     setStreamText("");
     setAssignedId(null);
@@ -137,6 +166,8 @@ export const QuickSakuWindow: React.FC = () => {
     setCollabTurns([]);
     setLastMessage(null);
     setStatusNote(null);
+    setClipboardText(null);
+    setClipboardMeta(null);
     setPrompt("");
 
     const isAuto = targetMode === "auto";
@@ -145,7 +176,7 @@ export const QuickSakuWindow: React.FC = () => {
     const mod = (prov ? routing?.selected_models[prov] : undefined) || routing?.default_model;
 
     try {
-      const saved = await api.sendChatMessage(convIdRef.current, trimmed, effBehavior, {
+      const saved = await api.sendChatMessage(convIdRef.current, composedPrompt, effBehavior, {
         providerOverride: prov,
         modelOverride: mod,
         autoRoute: isAuto,
@@ -218,6 +249,17 @@ export const QuickSakuWindow: React.FC = () => {
             onChange={(e) => setPrompt(e.target.value)}
           />
           <button
+            type="button"
+            className="btn-ghost"
+            aria-label="Attach Clipboard"
+            title="Attach sanitized clipboard text"
+            disabled={sending}
+            onClick={() => void attachClipboard()}
+            style={{ padding: "0.35rem 0.55rem", fontSize: "0.75rem" }}
+          >
+            <ClipboardPaste size={14} /> Attach Clipboard
+          </button>
+          <button
             type="submit"
             className="btn-primary"
             aria-label="Send Quick Prompt"
@@ -227,6 +269,40 @@ export const QuickSakuWindow: React.FC = () => {
             <SendHorizontal size={15} />
           </button>
         </form>
+
+        {clipboardText && (
+          <div
+            className="pill"
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: "0.4rem",
+              fontSize: "0.75rem",
+              marginBottom: "0.45rem",
+            }}
+          >
+            <span>
+              Clipboard attached ({clipboardText.length} chars
+              {clipboardMeta && clipboardMeta.redacted > 0
+                ? `, ${clipboardMeta.redacted} secret${clipboardMeta.redacted === 1 ? "" : "s"} redacted`
+                : ""}
+              )
+            </span>
+            <button
+              type="button"
+              className="btn-ghost"
+              aria-label="Clear Attached Clipboard"
+              onClick={() => {
+                setClipboardText(null);
+                setClipboardMeta(null);
+              }}
+              style={{ padding: "0.1rem 0.25rem" }}
+            >
+              <X size={12} />
+            </button>
+          </div>
+        )}
 
         <div className="quick-window-body">
           {assignedId && targetMode === "auto" && (

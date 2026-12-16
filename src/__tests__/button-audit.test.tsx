@@ -15,6 +15,13 @@ const { mockApi } = vi.hoisted(() => ({
     ingestDropboxText: vi.fn(),
     ingestDropboxFile: vi.fn(),
     ingestDropboxBytes: vi.fn(),
+    sanitizeClipboardContext: vi.fn().mockResolvedValue({
+      text: "Sample clipboard text",
+      blocked: false,
+      redacted_count: 0,
+      truncated: false,
+      reason: null,
+    }),
     deleteDocument: vi.fn(),
     updateBlocklist: vi.fn(),
     getConversationMessages: vi.fn(),
