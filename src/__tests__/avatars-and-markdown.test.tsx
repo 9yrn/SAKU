@@ -108,7 +108,7 @@ describe("Apple HIG Themes & Mode-Reactive Contrast", () => {
       target: { value: "Product Designer" },
     });
     fireEvent.change(screen.getByPlaceholderText(/e\.g\. Tokyo/i), {
-      target: { value: "Colombo" },
+      target: { value: "Seattle" },
     });
     fireEvent.change(screen.getByLabelText(/Age \(optional\)/i), { target: { value: "27" } });
     fireEvent.change(screen.getByPlaceholderText(/e\.g\. AI, music/i), {
@@ -124,7 +124,7 @@ describe("Apple HIG Themes & Mode-Reactive Contrast", () => {
       expect(onSaveProfileContext).toHaveBeenCalledWith(
         {
           profession: "Product Designer",
-          location: "Colombo",
+          location: "Seattle",
           age: "27",
           interests: "Synth pop, architecture",
         },
@@ -135,7 +135,7 @@ describe("Apple HIG Themes & Mode-Reactive Contrast", () => {
           user_name: "Aria",
           user_profile: {
             profession: "Product Designer",
-            location: "Colombo",
+            location: "Seattle",
             age: "27",
             interests: "Synth pop, architecture",
           },

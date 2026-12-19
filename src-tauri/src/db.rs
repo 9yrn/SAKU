@@ -1755,7 +1755,7 @@ mod tests {
         .unwrap();
         conn.execute(
             "INSERT INTO messages(conversation_id, role, content, citations_json, created_at, agent_id)
-             VALUES('legacy-weather', 'assistant', 'Clear skies in Colombo, 29C with a light breeze [W1].', '[]', 1700000105, 'kumo')",
+             VALUES('legacy-weather', 'assistant', 'Clear skies in Seattle, 29C with a light breeze [W1].', '[]', 1700000105, 'kumo')",
             [],
         )
         .unwrap();
@@ -1784,7 +1784,7 @@ mod tests {
         let listed = list_conversations(&conn).unwrap();
         let weather = listed.iter().find(|c| c.id == "legacy-weather").unwrap();
         assert_eq!(weather.title, "Whats the weather like today");
-        assert!(weather.summary.contains("Clear skies in Colombo"));
+        assert!(weather.summary.contains("Clear skies in Seattle"));
         assert!(!weather.summary.contains("[W1]"));
         assert_eq!(weather.message_count, 2);
         assert_eq!(weather.agent_id.as_deref(), Some("kumo"));

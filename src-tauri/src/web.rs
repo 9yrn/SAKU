@@ -774,8 +774,8 @@ mod tests {
         assert_eq!(detect_web_intent("What is the weather in Tokyo?", "off"), WebIntent::None);
 
         assert_eq!(
-            detect_web_intent("What's the weather in Colombo today?", "auto"),
-            WebIntent::Weather { location: "Colombo".into() }
+            detect_web_intent("What's the weather in Seattle today?", "auto"),
+            WebIntent::Weather { location: "Seattle".into() }
         );
         assert_eq!(
             detect_web_intent("Summarize https://example.com/post for me", "auto"),
@@ -822,9 +822,9 @@ mod tests {
                 "temperature_2m_min": [24.0]
             }
         });
-        let cite = parse_open_meteo_forecast("Colombo, Sri Lanka", &payload).unwrap();
+        let cite = parse_open_meteo_forecast("Seattle, US", &payload).unwrap();
         assert_eq!(cite.citation_id, "W1");
-        assert!(cite.doc_title.contains("Colombo"));
+        assert!(cite.doc_title.contains("Seattle"));
         assert!(cite.snippet.contains("28.4"));
         assert!(cite.snippet.contains("30.1"));
     }

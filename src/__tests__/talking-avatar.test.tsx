@@ -77,7 +77,7 @@ function makeBootstrap(): BootstrapState {
       rail_expanded: true,
       mode_reactive_accent: true,
       reduced_motion: false,
-      user_name: "Earan",
+      user_name: "Alex",
       onboarding_completed: true,
       font_preset: "rounded",
       default_avatar: "saku",
@@ -133,7 +133,7 @@ describe("Talking Mouth Pixel Avatar Animation", () => {
     );
 
     const { container } = render(<App />);
-    await waitFor(() => expect(screen.getByText(/Earan's Desk/i)).toBeTruthy());
+    await waitFor(() => expect(screen.getByText(/Alex's Desk/i)).toBeTruthy());
 
     fireEvent.click(screen.getByRole("button", { name: /^Workspace$/i }));
     const pane = await screen.findByRole("region", { name: /Saku agent pane/i });

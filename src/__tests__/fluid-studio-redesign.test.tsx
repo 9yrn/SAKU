@@ -62,7 +62,7 @@ function makeBootstrap(): BootstrapState {
       {
         id: "c-1",
         title: "Whats the weather like today",
-        summary: "Clear skies in Colombo, 29C.",
+        summary: "Clear skies in Seattle, 18C.",
         message_count: 4,
         mode: "think",
         agent_id: "saku",
@@ -79,8 +79,8 @@ function makeBootstrap(): BootstrapState {
       {
         id: 1,
         source_kind: "note",
-        path_or_ref: "/vault/Sri Lanka Notes.md",
-        title: "Sri Lanka Notes.md",
+        path_or_ref: "/vault/Project Notes.md",
+        title: "Project Notes.md",
         updated_at: Math.floor(Date.now() / 1000) - 100,
         byte_len: 320,
         chunk_count: 3,
@@ -114,7 +114,7 @@ function makeBootstrap(): BootstrapState {
     },
     ui_prefs: {
       ...DEFAULT_UI_PREFS,
-      user_name: "Earan",
+      user_name: "Alex",
       onboarding_completed: true,
     },
     api_keys: [],
@@ -225,7 +225,7 @@ describe("Fluid Studio Redesign, Motion Primitives & Responsive Bounds", () => {
     expect(screen.getByText(/Quick Actions/i)).toBeTruthy();
     expect(screen.getByText(/Vault Overview/i)).toBeTruthy();
     expect(screen.getByText(/Connected Providers/i)).toBeTruthy();
-    expect(screen.getByText(/Sri Lanka Notes\.md/i)).toBeTruthy();
+    expect(screen.getByText(/Project Notes\.md/i)).toBeTruthy();
     expect(screen.getByPlaceholderText(/Search sessions/i)).toBeTruthy();
     expect(screen.queryByText(/Local Context Tray/i)).toBeNull();
 

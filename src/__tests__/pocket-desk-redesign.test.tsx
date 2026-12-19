@@ -94,7 +94,7 @@ function makeBootstrap(): BootstrapState {
       rail_expanded: true,
       mode_reactive_accent: true,
       reduced_motion: false,
-      user_name: "Earan",
+      user_name: "Alex",
       onboarding_completed: true,
       font_preset: "rounded",
       default_avatar: "saku",
@@ -116,7 +116,7 @@ describe("SAKU Pocket Desk Studio Redesign", () => {
 
   it("renders bottom studio dock with squad quick-launch, 1-click theme flip, and global friend hotkeys", async () => {
     const { container } = render(<App />);
-    await waitFor(() => expect(screen.getByText(/Earan's Desk/i)).toBeTruthy());
+    await waitFor(() => expect(screen.getByText(/Alex's Desk/i)).toBeTruthy());
 
     expect(container.querySelector(".top-strip")).toBeTruthy();
     expect(container.querySelector(".studio-dock")).toBeTruthy();
@@ -307,7 +307,7 @@ describe("SAKU Pocket Desk Studio Redesign", () => {
     });
 
     render(<App />);
-    await waitFor(() => expect(screen.getByText(/Earan's Desk/i)).toBeTruthy());
+    await waitFor(() => expect(screen.getByText(/Alex's Desk/i)).toBeTruthy());
 
     // Direct WorkspaceView test via dynamic import keeps wiring clean
     const { WorkspaceView } = await import("../components/WorkspaceView");
