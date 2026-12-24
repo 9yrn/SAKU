@@ -1,7 +1,9 @@
 use crate::db::{
-    delete_document_by_path, get_blocklist, list_watched_folders, now_unix, open_db,
+    delete_document_by_path, get_blocklist, list_watched_folders, now_unix, open_db_fast,
 };
-use crate::search::{embed_text, encode_f32_blob};
+#[cfg(test)]
+use crate::db::open_db;
+use crate::search::{embed_for_ingest, encode_f32_blob};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -537,7 +539,7 @@ pub async fn upsert_document(
 
     let hash = sha256_hex(text.as_bytes());
     {
-        let conn = open_db(db_path)?;
+        let conn = open_db_fast(db_path)?;
         let patterns = get_blocklist(&conn)?;
         let preview: String = text.chars().take(2048).collect();
         if is_blocked(path_or_ref, &preview, &patterns) {
@@ -560,11 +562,11 @@ pub async fn upsert_document(
     let chunks = chunk_text(text);
     let mut embedded = Vec::with_capacity(chunks.len());
     for chunk in chunks {
-        let (vec, backend) = embed_text(&chunk.content, ollama_url).await;
+        let (vec, backend) = embed_for_ingest(&chunk.content, ollama_url).await;
         embedded.push((chunk, encode_f32_blob(&vec), backend));
     }
 
-    let conn = open_db(db_path)?;
+    let conn = open_db_fast(db_path)?;
     let now = now_unix();
     let tx = conn
         .unchecked_transaction()
@@ -579,30 +581,45 @@ pub async fn upsert_document(
         .optional()
         .map_err(|e| format!("lookup old doc: {e}"))?;
 
-    if let Some(doc_id) = old_doc_id {
+    let doc_id = if let Some(existing_id) = old_doc_id {
         tx.execute(
             "DELETE FROM chunks_fts WHERE chunk_id IN (SELECT id FROM chunks WHERE doc_id = ?1)",
-            params![doc_id],
+            params![existing_id],
         )
         .map_err(|e| format!("delete old chunks_fts: {e}"))?;
-        tx.execute("DELETE FROM documents WHERE id = ?1", params![doc_id])
-            .map_err(|e| format!("delete old doc: {e}"))?;
-    }
-
-    tx.execute(
-        "INSERT INTO documents(source_kind, path_or_ref, title, sha256, updated_at, byte_len)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
-        params![
-            source_kind,
-            path_or_ref,
-            title,
-            hash,
-            now,
-            text.len() as i64
-        ],
-    )
-    .map_err(|e| format!("insert doc: {e}"))?;
-    let doc_id = tx.last_insert_rowid();
+        tx.execute("DELETE FROM chunks WHERE doc_id = ?1", params![existing_id])
+            .map_err(|e| format!("delete old chunks: {e}"))?;
+        tx.execute(
+            "UPDATE documents
+             SET source_kind = ?1, title = ?2, sha256 = ?3, updated_at = ?4, byte_len = ?5
+             WHERE id = ?6",
+            params![
+                source_kind,
+                title,
+                hash,
+                now,
+                text.len() as i64,
+                existing_id
+            ],
+        )
+        .map_err(|e| format!("update doc: {e}"))?;
+        existing_id
+    } else {
+        tx.execute(
+            "INSERT INTO documents(source_kind, path_or_ref, title, sha256, updated_at, byte_len)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                source_kind,
+                path_or_ref,
+                title,
+                hash,
+                now,
+                text.len() as i64
+            ],
+        )
+        .map_err(|e| format!("insert doc: {e}"))?;
+        tx.last_insert_rowid()
+    };
 
     for (idx, (chunk, blob, backend)) in embedded.into_iter().enumerate() {
         tx.execute(
@@ -725,7 +742,8 @@ pub async fn sync_single_file(
 ) -> Result<bool, String> {
     let path_str = file_path.to_string_lossy().to_string();
     if !file_path.exists() {
-        let conn = open_db(db_path)?;
+        let conn = open_db_fast(db_path)?;
+        let mut removed_any = false;
         let existed = conn
             .query_row(
                 "SELECT 1 FROM documents WHERE path_or_ref = ?1",
@@ -737,8 +755,15 @@ pub async fn sync_single_file(
             .is_some();
         if existed {
             delete_document_by_path(&conn, &path_str)?;
+            removed_any = true;
         }
-        return Ok(existed);
+        // When a subfolder is deleted or renamed, notify reports the folder path itself.
+        let dir_prefix = format!("{}/", path_str.trim_end_matches('/'));
+        for child in list_note_paths_under(&conn, &dir_prefix)? {
+            delete_document_by_path(&conn, &child)?;
+            removed_any = true;
+        }
+        return Ok(removed_any);
     }
     if file_path.is_dir() || !is_supported_note_file(file_path) {
         return Ok(false);
@@ -748,11 +773,11 @@ pub async fn sync_single_file(
         matches!(c, std::path::Component::Normal(os) if os.to_string_lossy().starts_with('.'))
     });
     let patterns = {
-        let conn = open_db(db_path)?;
+        let conn = open_db_fast(db_path)?;
         get_blocklist(&conn)?
     };
     if is_hidden_component || is_blocked(&path_str, "", &patterns) {
-        let conn = open_db(db_path)?;
+        let conn = open_db_fast(db_path)?;
         delete_document_by_path(&conn, &path_str)?;
         return Ok(false);
     }
@@ -779,7 +804,7 @@ pub async fn sync_folder(
         return Err(format!("Not a directory: {}", folder_path.display()));
     }
     let patterns = {
-        let conn = open_db(db_path)?;
+        let conn = open_db_fast(db_path)?;
         get_blocklist(&conn)?
     };
 
@@ -791,6 +816,9 @@ pub async fn sync_folder(
     let mut skipped = 0usize;
 
     for file in files {
+        let path_str = file.to_string_lossy().to_string();
+        // Record presence before reading so a transient lock never prunes a live doc.
+        seen_paths.insert(path_str.clone());
         let text = match read_supported_file_text(&file) {
             Ok(t) => t,
             Err(_) => {
@@ -798,8 +826,6 @@ pub async fn sync_folder(
                 continue;
             }
         };
-        let path_str = file.to_string_lossy().to_string();
-        seen_paths.insert(path_str.clone());
         let title = file
             .file_stem()
             .and_then(|s| s.to_str())
@@ -814,7 +840,7 @@ pub async fn sync_folder(
 
     // Prune deleted or newly blocked files under this folder prefix
     let folder_prefix = format!("{}/", folder_path.to_string_lossy().trim_end_matches('/'));
-    let conn = open_db(db_path)?;
+    let conn = open_db_fast(db_path)?;
     let existing = list_note_paths_under(&conn, &folder_prefix)?;
     for p in existing {
         if !seen_paths.contains(&p) {
@@ -840,7 +866,7 @@ fn list_note_paths_under(conn: &Connection, prefix: &str) -> Result<Vec<String>,
 
 pub fn spawn_folder_watcher(db_path: PathBuf, ollama_url: Option<String>) -> Option<RecommendedWatcher> {
     let folders = {
-        let conn = open_db(&db_path).ok()?;
+        let conn = open_db_fast(&db_path).ok()?;
         list_watched_folders(&conn).ok()?
     };
     if folders.is_empty() {
@@ -887,22 +913,26 @@ pub fn spawn_folder_watcher(db_path: PathBuf, ollama_url: Option<String>) -> Opt
             if !changed_paths.is_empty() && changed_paths.len() <= 64 {
                 for path in changed_paths {
                     if path.is_dir() {
-                        let _ = rt.block_on(sync_folder(
+                        if let Err(e) = rt.block_on(sync_folder(
                             &db_path,
                             &path,
                             ollama_url.as_deref(),
-                        ));
-                    } else {
-                        let _ = rt.block_on(sync_single_file(&db_path, &path, ollama));
+                        )) {
+                            eprintln!("[SAKU watcher] sync_folder failed for {}: {e}", path.display());
+                        }
+                    } else if let Err(e) = rt.block_on(sync_single_file(&db_path, &path, ollama)) {
+                        eprintln!("[SAKU watcher] sync_single_file failed for {}: {e}", path.display());
                     }
                 }
             } else {
                 for folder in &folders {
-                    let _ = rt.block_on(sync_folder(
+                    if let Err(e) = rt.block_on(sync_folder(
                         &db_path,
                         Path::new(folder),
                         ollama_url.as_deref(),
-                    ));
+                    )) {
+                        eprintln!("[SAKU watcher] resync failed for {folder}: {e}");
+                    }
                 }
             }
         }
@@ -1112,5 +1142,50 @@ mod tests {
         let capped = sanitize_clipboard_text(&huge, &patterns);
         assert!(capped.truncated);
         assert!(capped.text.chars().count() < 4100);
+    }
+
+    #[test]
+    fn upsert_preserves_doc_id_and_sync_single_file_prunes_deleted_subfolder() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = std::env::temp_dir().join(format!("saku_ingest_m3_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let db_path = dir.join("saku.db");
+        let _init = open_db(&db_path).unwrap();
+
+        let note = dir.join("sub/spec.md");
+        std::fs::write(&note, "# Spec\nInitial version").unwrap();
+        let note_str = note.to_string_lossy().to_string();
+
+        rt.block_on(upsert_document(&db_path, "note", &note_str, "Spec", "# Spec\nInitial version", None))
+            .unwrap();
+        let conn = open_db_fast(&db_path).unwrap();
+        let id_before: i64 = conn
+            .query_row("SELECT id FROM documents WHERE path_or_ref = ?1", params![note_str], |r| r.get(0))
+            .unwrap();
+        drop(conn);
+
+        std::fs::write(&note, "# Spec\nUpdated version").unwrap();
+        rt.block_on(upsert_document(&db_path, "note", &note_str, "Spec", "# Spec\nUpdated version", None))
+            .unwrap();
+        let conn = open_db_fast(&db_path).unwrap();
+        let id_after: i64 = conn
+            .query_row("SELECT id FROM documents WHERE path_or_ref = ?1", params![note_str], |r| r.get(0))
+            .unwrap();
+        assert_eq!(id_before, id_after, "editing a document must preserve doc_id");
+        drop(conn);
+
+        // Removing the entire subfolder and passing the folder path to sync_single_file prunes children
+        let sub_dir = dir.join("sub");
+        std::fs::remove_dir_all(&sub_dir).unwrap();
+        let pruned = rt.block_on(sync_single_file(&db_path, &sub_dir, "")).unwrap();
+        assert!(pruned);
+        let conn = open_db_fast(&db_path).unwrap();
+        let remaining: i64 = conn
+            .query_row("SELECT COUNT(*) FROM documents", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -405,6 +405,18 @@ pub fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
+/// Opens an already-initialized SQLite DB with connection pragmas only (no DDL, chmod, or backfill).
+pub fn open_db_fast(path: &Path) -> Result<Connection, String> {
+    let conn = Connection::open(path).map_err(|e| format!("open sqlite: {e}"))?;
+    conn.execute_batch(
+        "PRAGMA synchronous = NORMAL;
+         PRAGMA foreign_keys = ON;
+         PRAGMA busy_timeout = 5000;",
+    )
+    .map_err(|e| format!("sqlite pragmas: {e}"))?;
+    Ok(conn)
+}
+
 pub fn open_db(path: &Path) -> Result<Connection, String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("create db dir: {e}"))?;
@@ -453,6 +465,7 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
             embedding_backend TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_chunks_doc_id ON chunks(doc_id);
+        CREATE INDEX IF NOT EXISTS idx_documents_updated_at ON documents(updated_at DESC);
         CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
             chunk_id UNINDEXED,
             title,
@@ -1799,5 +1812,23 @@ mod tests {
         // Turkish capital dotted I and Kelvin sign change UTF-8 byte length under `.to_lowercase()`
         assert_eq!(strip_filler_prefixes("İ test"), "İ test");
         assert_eq!(strip_filler_prefixes("300K"), "300K");
+    }
+
+    #[test]
+    fn open_db_fast_reuses_initialized_schema_and_has_updated_at_index() {
+        let dir = std::env::temp_dir().join(format!("saku_fast_db_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db_path = dir.join("saku.db");
+        let _init = open_db(&db_path).unwrap();
+        let fast = open_db_fast(&db_path).unwrap();
+        let idx_count: i64 = fast
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_documents_updated_at'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(idx_count, 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

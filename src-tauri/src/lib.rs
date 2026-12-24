@@ -22,7 +22,7 @@ use connectors::{
 use db::{
     append_message, append_message_full, delete_agent_memory, delete_document_by_id,
     delete_document_by_path, get_agent_growth, get_all_agent_growth, get_api_key_statuses,
-    get_bootstrap_state_with_vault, get_index_stats, get_json_or_default, get_messages,
+    get_bootstrap_state_with_vault, get_index_stats, get_json_or_default, get_messages, open_db_fast,
     list_documents, list_watched_folders, normalize_avatar_id, now_unix, open_db,
     record_agent_interaction, set_setting, teach_agent_memory, AgentGrowth, ApiKeyStatus,
     BehaviorConfig, BootstrapState, ChatMessage, Citation, CollaborationTurn, ContextScope,
@@ -208,7 +208,7 @@ pub struct PersonaDoc {
 }
 
 fn reload_watcher(state: &AppState) {
-    let ollama_url = open_db(&state.db_path)
+    let ollama_url = open_db_fast(&state.db_path)
         .ok()
         .and_then(|c| get_json_or_default::<RoutingConfig>(&c, "routing").ok())
         .map(|r| r.ollama_url);
@@ -220,7 +220,7 @@ fn reload_watcher(state: &AppState) {
 
 #[tauri::command]
 fn get_bootstrap(state: State<AppState>) -> Result<BootstrapState, String> {
-    let conn = open_db(&state.db_path)?;
+    let conn = open_db_fast(&state.db_path)?;
     let vault_str = state.vault_path.to_string_lossy().to_string();
     get_bootstrap_state_with_vault(&conn, &vault_str)
 }
@@ -241,7 +241,7 @@ async fn add_watched_folder(
     let canonical_str = canonical.to_string_lossy().to_string();
 
     let ollama_url = {
-        let conn = open_db(&state.db_path)?;
+        let conn = open_db_fast(&state.db_path)?;
         conn.execute(
             "INSERT OR IGNORE INTO watched_folders(path, added_at) VALUES(?1, ?2)",
             params![canonical_str, now_unix()],
@@ -254,7 +254,7 @@ async fn add_watched_folder(
     let (indexed, skipped) = sync_folder(&state.db_path, &canonical, Some(&ollama_url)).await?;
     reload_watcher(&state);
 
-    let conn = open_db(&state.db_path)?;
+    let conn = open_db_fast(&state.db_path)?;
     Ok(SyncResult {
         indexed,
         skipped,
@@ -268,7 +268,7 @@ fn remove_watched_folder(
     state: State<AppState>,
     folder_path: String,
 ) -> Result<SyncResult, String> {
-    let conn = open_db(&state.db_path)?;
+    let conn = open_db_fast(&state.db_path)?;
     conn.execute(
         "DELETE FROM watched_folders WHERE path = ?1",
         params![folder_path],
@@ -310,7 +310,7 @@ fn remove_watched_folder(
 #[tauri::command]
 async fn resync_sources(state: State<'_, AppState>) -> Result<SyncResult, String> {
     let (folders, ollama_url) = {
-        let conn = open_db(&state.db_path)?;
+        let conn = open_db_fast(&state.db_path)?;
         let folders = list_watched_folders(&conn)?;
         let routing: RoutingConfig = get_json_or_default(&conn, "routing")?;
         (folders, routing.ollama_url)
@@ -327,7 +327,7 @@ async fn resync_sources(state: State<'_, AppState>) -> Result<SyncResult, String
         }
     }
 
-    let conn = open_db(&state.db_path)?;
+    let conn = open_db_fast(&state.db_path)?;
     Ok(SyncResult {
         indexed: total_indexed,
         skipped: total_skipped,
@@ -358,7 +358,7 @@ async fn ingest_dropbox_text(
     let seq = DROP_SEQ.fetch_add(1, Ordering::Relaxed);
     let ref_id = format!("dropbox://note/{nanos}-{seq}");
     let ollama_url = {
-        let conn = open_db(&state.db_path)?;
+        let conn = open_db_fast(&state.db_path)?;
         get_json_or_default::<RoutingConfig>(&conn, "routing")?.ollama_url
     };
 
@@ -372,7 +372,7 @@ async fn ingest_dropbox_text(
     )
     .await?;
 
-    let conn = open_db(&state.db_path)?;
+    let conn = open_db_fast(&state.db_path)?;
     Ok(SyncResult {
         indexed: usize::from(indexed),
         skipped: usize::from(!indexed),
@@ -399,7 +399,7 @@ async fn ingest_dropbox_file(
         .to_string();
     let path_str = path.to_string_lossy().to_string();
     let ollama_url = {
-        let conn = open_db(&state.db_path)?;
+        let conn = open_db_fast(&state.db_path)?;
         get_json_or_default::<RoutingConfig>(&conn, "routing")?.ollama_url
     };
 
@@ -413,7 +413,7 @@ async fn ingest_dropbox_file(
     )
     .await?;
 
-    let conn = open_db(&state.db_path)?;
+    let conn = open_db_fast(&state.db_path)?;
     Ok(SyncResult {
         indexed: usize::from(indexed),
         skipped: usize::from(!indexed),
@@ -424,7 +424,7 @@ async fn ingest_dropbox_file(
 
 #[tauri::command]
 fn delete_document(state: State<AppState>, doc_id: i64) -> Result<SyncResult, String> {
-    let conn = open_db(&state.db_path)?;
+    let conn = open_db_fast(&state.db_path)?;
     delete_document_by_id(&conn, doc_id)?;
     Ok(SyncResult {
         indexed: 0,
@@ -436,7 +436,7 @@ fn delete_document(state: State<AppState>, doc_id: i64) -> Result<SyncResult, St
 
 #[tauri::command]
 fn update_blocklist(state: State<AppState>, patterns: Vec<String>) -> Result<Vec<String>, String> {
-    let conn = open_db(&state.db_path)?;
+    let conn = open_db_fast(&state.db_path)?;
     let tx = conn
         .unchecked_transaction()
         .map_err(|e| format!("begin blocklist tx: {e}"))?;
@@ -464,7 +464,7 @@ fn save_settings(
     routing: Option<RoutingConfig>,
     ui_prefs: Option<serde_json::Value>,
 ) -> Result<(), String> {
-    let conn = open_db(&state.db_path)?;
+    let conn = open_db_fast(&state.db_path)?;
     if let Some(b) = behavior {
         let json = serde_json::to_string(&b).map_err(|e| format!("encode behavior: {e}"))?;
         set_setting(&conn, "behavior", &json)?;
@@ -493,7 +493,7 @@ fn save_api_key(
     ) {
         return Err(format!("Unknown provider: {provider}"));
     }
-    let conn = open_db(&state.db_path)?;
+    let conn = open_db_fast(&state.db_path)?;
     crate::secrets::set_secret(&conn, &format!("api_key:{clean_provider}"), api_key.trim())?;
     get_api_key_statuses(&conn)
 }
@@ -986,7 +986,7 @@ async fn verify_provider(
     }
 
     let (mut routing, stored_key) = {
-        let conn = open_db(&state.db_path)?;
+        let conn = open_db_fast(&state.db_path)?;
         let routing: RoutingConfig = get_json_or_default(&conn, "routing")?;
         let stored_key = if clean_provider == "ollama" {
             None
@@ -1020,7 +1020,7 @@ async fn verify_provider(
     )
     .await?;
 
-    let conn = open_db(&state.db_path)?;
+    let conn = open_db_fast(&state.db_path)?;
     if clean_provider != "ollama" {
         if let Some(k) = supplied_key {
             crate::secrets::set_secret(&conn, &format!("api_key:{clean_provider}"), &k)?;
@@ -1073,7 +1073,7 @@ fn disable_provider(
     clear_key: bool,
 ) -> Result<BootstrapState, String> {
     let clean_provider = provider.trim().to_ascii_lowercase();
-    let conn = open_db(&state.db_path)?;
+    let conn = open_db_fast(&state.db_path)?;
     let mut routing: RoutingConfig = get_json_or_default(&conn, "routing")?;
     routing.enabled_providers.retain(|p| p != &clean_provider);
     routing.provider_models.remove(&clean_provider);
@@ -1117,7 +1117,7 @@ async fn ingest_dropbox_bytes(
     let seq = DROP_SEQ.fetch_add(1, Ordering::Relaxed);
     let ref_id = format!("dropbox://file/{nanos}-{seq}/{}", clean_title);
     let ollama_url = {
-        let conn = open_db(&state.db_path)?;
+        let conn = open_db_fast(&state.db_path)?;
         get_json_or_default::<RoutingConfig>(&conn, "routing")?.ollama_url
     };
     let indexed = upsert_document(
@@ -1129,7 +1129,7 @@ async fn ingest_dropbox_bytes(
         Some(&ollama_url),
     )
     .await?;
-    let conn = open_db(&state.db_path)?;
+    let conn = open_db_fast(&state.db_path)?;
     Ok(SyncResult {
         indexed: usize::from(indexed),
         skipped: usize::from(!indexed),
@@ -1143,7 +1143,7 @@ fn get_conversation_messages(
     state: State<AppState>,
     conversation_id: String,
 ) -> Result<Vec<ChatMessage>, String> {
-    let conn = open_db(&state.db_path)?;
+    let conn = open_db_fast(&state.db_path)?;
     get_messages(&conn, &conversation_id)
 }
 
@@ -1152,7 +1152,7 @@ fn delete_conversation(
     state: State<AppState>,
     conversation_id: String,
 ) -> Result<Vec<ConversationSummary>, String> {
-    let conn = open_db(&state.db_path)?;
+    let conn = open_db_fast(&state.db_path)?;
     conn.execute(
         "DELETE FROM conversations WHERE id = ?1",
         params![conversation_id],
@@ -1166,7 +1166,7 @@ fn summarize_conversation_session(
     state: State<AppState>,
     conversation_id: String,
 ) -> Result<ConversationSummary, String> {
-    let conn = open_db(&state.db_path)?;
+    let conn = open_db_fast(&state.db_path)?;
     db::summarize_conversation(&conn, &conversation_id)
 }
 
@@ -1181,11 +1181,11 @@ async fn global_search(
         return Ok(Vec::new());
     }
     let ollama_url = {
-        let conn = open_db(&state.db_path)?;
+        let conn = open_db_fast(&state.db_path)?;
         get_json_or_default::<RoutingConfig>(&conn, "routing")?.ollama_url
     };
     let (qvec, backend) = search::embed_text(trimmed, Some(&ollama_url)).await;
-    let conn = open_db(&state.db_path)?;
+    let conn = open_db_fast(&state.db_path)?;
     let shield_vault = {
         let mut session = state
             .vault_auth
@@ -1231,7 +1231,7 @@ fn teach_friend_memory(
     avatar_id: String,
     note: String,
 ) -> Result<Vec<AgentGrowth>, String> {
-    let conn = open_db(&state.db_path)?;
+    let conn = open_db_fast(&state.db_path)?;
     let updated = teach_agent_memory(&conn, &avatar_id, &note)?;
     let _ = sync_growth_markdown(&state.vault_path, &updated);
     get_all_agent_growth(&conn)
@@ -1243,7 +1243,7 @@ fn delete_friend_memory(
     avatar_id: String,
     memory_id: String,
 ) -> Result<Vec<AgentGrowth>, String> {
-    let conn = open_db(&state.db_path)?;
+    let conn = open_db_fast(&state.db_path)?;
     let updated = delete_agent_memory(&conn, &avatar_id, &memory_id)?;
     let _ = sync_growth_markdown(&state.vault_path, &updated);
     get_all_agent_growth(&conn)
@@ -1276,7 +1276,7 @@ async fn connect_web_url(state: State<'_, AppState>, url: String) -> Result<Sync
     let _ = rebuild_vault_index(&state.vault_path);
 
     let ollama_url = {
-        let conn = open_db(&state.db_path)?;
+        let conn = open_db_fast(&state.db_path)?;
         get_json_or_default::<RoutingConfig>(&conn, "routing")?.ollama_url
     };
     let path_str = file_path.to_string_lossy().to_string();
@@ -1289,7 +1289,7 @@ async fn connect_web_url(state: State<'_, AppState>, url: String) -> Result<Sync
         Some(&ollama_url),
     )
     .await?;
-    let conn = open_db(&state.db_path)?;
+    let conn = open_db_fast(&state.db_path)?;
     Ok(SyncResult {
         indexed: usize::from(indexed),
         skipped: usize::from(!indexed),
@@ -1326,12 +1326,12 @@ async fn import_app_context_file(
     let app_kind_norm = app_kind.trim().to_ascii_lowercase();
     if app_kind_norm == "email" || matches!(ext.as_str(), "eml" | "emlx" | "mbox") {
         let routing = {
-            let conn = open_db(&state.db_path)?;
+            let conn = open_db_fast(&state.db_path)?;
             get_json_or_default::<RoutingConfig>(&conn, "routing")?
         };
         let (indexed, _) =
             import_and_index_email_file(&state.db_path, &state.vault_path, &src, &routing).await?;
-        let conn = open_db(&state.db_path)?;
+        let conn = open_db_fast(&state.db_path)?;
         return Ok(SyncResult {
             indexed,
             skipped: 0,
@@ -1381,7 +1381,7 @@ async fn import_app_context_file(
     let _ = rebuild_vault_index(&state.vault_path);
 
     let ollama_url = {
-        let conn = open_db(&state.db_path)?;
+        let conn = open_db_fast(&state.db_path)?;
         get_json_or_default::<RoutingConfig>(&conn, "routing")?.ollama_url
     };
     let dest_str = dest.to_string_lossy().to_string();
@@ -1394,7 +1394,7 @@ async fn import_app_context_file(
         Some(&ollama_url),
     )
     .await?;
-    let conn = open_db(&state.db_path)?;
+    let conn = open_db_fast(&state.db_path)?;
     Ok(SyncResult {
         indexed: usize::from(indexed),
         skipped: usize::from(!indexed),
@@ -1412,7 +1412,7 @@ async fn connect_code_project(
     let (repo_name, out_path) = import_code_repo_context(&repo_dir, &state.vault_path)?;
     let md = std::fs::read_to_string(&out_path).map_err(|e| format!("read project md: {e}"))?;
     let ollama_url = {
-        let conn = open_db(&state.db_path)?;
+        let conn = open_db_fast(&state.db_path)?;
         get_json_or_default::<RoutingConfig>(&conn, "routing")?.ollama_url
     };
     let out_str = out_path.to_string_lossy().to_string();
@@ -1425,7 +1425,7 @@ async fn connect_code_project(
         Some(&ollama_url),
     )
     .await?;
-    let conn = open_db(&state.db_path)?;
+    let conn = open_db_fast(&state.db_path)?;
     Ok(SyncResult {
         indexed: usize::from(indexed),
         skipped: usize::from(!indexed),
@@ -1463,7 +1463,7 @@ async fn capture_daily_note(
     let _ = rebuild_vault_index(&state.vault_path);
 
     let ollama_url = {
-        let conn = open_db(&state.db_path)?;
+        let conn = open_db_fast(&state.db_path)?;
         get_json_or_default::<RoutingConfig>(&conn, "routing")?.ollama_url
     };
     let dest_str = dest.to_string_lossy().to_string();
@@ -1476,7 +1476,7 @@ async fn capture_daily_note(
         Some(&ollama_url),
     )
     .await?;
-    let conn = open_db(&state.db_path)?;
+    let conn = open_db_fast(&state.db_path)?;
     Ok(SyncResult {
         indexed: usize::from(indexed),
         skipped: usize::from(!indexed),
@@ -1486,7 +1486,7 @@ async fn capture_daily_note(
 }
 
 fn ensure_vault_gate(state: &State<'_, AppState>) -> Result<(), String> {
-    let conn = open_db(&state.db_path)?;
+    let conn = open_db_fast(&state.db_path)?;
     let mut session = state
         .vault_auth
         .lock()
@@ -1496,7 +1496,7 @@ fn ensure_vault_gate(state: &State<'_, AppState>) -> Result<(), String> {
 
 #[tauri::command]
 fn vault_auth_status(state: State<AppState>) -> Result<VaultAuthStatus, String> {
-    let conn = open_db(&state.db_path)?;
+    let conn = open_db_fast(&state.db_path)?;
     let cfg = load_auth_config(&conn)?;
     let mut session = state
         .vault_auth
@@ -1512,7 +1512,7 @@ fn vault_auth_setup(
     auto_lock_minutes: u32,
     shield_ai_when_locked: bool,
 ) -> Result<VaultAuthStatus, String> {
-    let conn = open_db(&state.db_path)?;
+    let conn = open_db_fast(&state.db_path)?;
     let mut session = state
         .vault_auth
         .lock()
@@ -1529,7 +1529,7 @@ fn vault_auth_setup(
 
 #[tauri::command]
 fn vault_auth_unlock(state: State<AppState>, passcode: String) -> Result<VaultAuthStatus, String> {
-    let conn = open_db(&state.db_path)?;
+    let conn = open_db_fast(&state.db_path)?;
     let mut session = state
         .vault_auth
         .lock()
@@ -1539,7 +1539,7 @@ fn vault_auth_unlock(state: State<AppState>, passcode: String) -> Result<VaultAu
 
 #[tauri::command]
 fn vault_auth_lock(state: State<AppState>) -> Result<VaultAuthStatus, String> {
-    let conn = open_db(&state.db_path)?;
+    let conn = open_db_fast(&state.db_path)?;
     let cfg = load_auth_config(&conn)?;
     let mut session = state
         .vault_auth
@@ -1555,7 +1555,7 @@ fn vault_auth_update_policy(
     auto_lock_minutes: u32,
     shield_ai_when_locked: bool,
 ) -> Result<VaultAuthStatus, String> {
-    let conn = open_db(&state.db_path)?;
+    let conn = open_db_fast(&state.db_path)?;
     let mut session = state
         .vault_auth
         .lock()
@@ -1574,7 +1574,7 @@ fn vault_auth_disable(
     state: State<AppState>,
     current_passcode: String,
 ) -> Result<VaultAuthStatus, String> {
-    let conn = open_db(&state.db_path)?;
+    let conn = open_db_fast(&state.db_path)?;
     let mut session = state
         .vault_auth
         .lock()
@@ -1603,7 +1603,7 @@ async fn vault_write_file(
     ensure_vault_gate(&state)?;
     let abs = write_vault_file(&state.vault_path, &rel_path, &content)?;
     let ollama_url = {
-        let conn = open_db(&state.db_path)?;
+        let conn = open_db_fast(&state.db_path)?;
         get_json_or_default::<RoutingConfig>(&conn, "routing")?.ollama_url
     };
     let title = abs
@@ -1635,7 +1635,7 @@ async fn vault_create_file(
     let (rel_path, abs, full_md) =
         create_structured_vault_file(&state.vault_path, &folder_rel, &title, &body)?;
     let ollama_url = {
-        let conn = open_db(&state.db_path)?;
+        let conn = open_db_fast(&state.db_path)?;
         get_json_or_default::<RoutingConfig>(&conn, "routing")?.ollama_url
     };
     let abs_str = abs.to_string_lossy().to_string();
@@ -1666,7 +1666,7 @@ async fn vault_move_file(
         move_vault_file(&state.vault_path, &from_rel, &to_folder_rel, new_name.as_deref())?;
     let content = std::fs::read_to_string(&new_abs).unwrap_or_default();
     let ollama_url = {
-        let conn = open_db(&state.db_path)?;
+        let conn = open_db_fast(&state.db_path)?;
         let _ = delete_document_by_path(&conn, &old_str);
         get_json_or_default::<RoutingConfig>(&conn, "routing")?.ollama_url
     };
@@ -1696,7 +1696,7 @@ fn vault_delete_file(
 ) -> Result<Vec<VaultTreeNode>, String> {
     ensure_vault_gate(&state)?;
     let abs = delete_vault_file(&state.vault_path, &rel_path)?;
-    let conn = open_db(&state.db_path)?;
+    let conn = open_db_fast(&state.db_path)?;
     let _ = delete_document_by_path(&conn, &abs.to_string_lossy());
     list_vault_tree(&state.vault_path)
 }
@@ -1724,7 +1724,7 @@ async fn vault_restore_file(
     let content = read_supported_file_text(&abs)
         .unwrap_or_else(|_| std::fs::read_to_string(&abs).unwrap_or_default());
     let ollama_url = {
-        let conn = open_db(&state.db_path)?;
+        let conn = open_db_fast(&state.db_path)?;
         get_json_or_default::<RoutingConfig>(&conn, "routing")?.ollama_url
     };
     let title = abs
@@ -1778,7 +1778,7 @@ async fn vault_upload_bytes(
     let content = read_supported_file_text(&abs)
         .unwrap_or_else(|_| std::fs::read_to_string(&abs).unwrap_or_default());
     let ollama_url = {
-        let conn = open_db(&state.db_path)?;
+        let conn = open_db_fast(&state.db_path)?;
         get_json_or_default::<RoutingConfig>(&conn, "routing")?.ollama_url
     };
     let title = abs
@@ -1809,7 +1809,7 @@ pub struct EmailSyncResponse {
 
 #[tauri::command]
 fn list_email_accounts(state: State<AppState>) -> Result<Vec<EmailAccountSummary>, String> {
-    let conn = open_db(&state.db_path)?;
+    let conn = open_db_fast(&state.db_path)?;
     list_stored_email_accounts(&conn)
 }
 
@@ -1818,7 +1818,7 @@ fn save_email_account(
     state: State<AppState>,
     account: EmailAccountInput,
 ) -> Result<Vec<EmailAccountSummary>, String> {
-    let conn = open_db(&state.db_path)?;
+    let conn = open_db_fast(&state.db_path)?;
     save_email_account_to_db(&conn, account)?;
     list_stored_email_accounts(&conn)
 }
@@ -1828,7 +1828,7 @@ fn delete_email_account(
     state: State<AppState>,
     account_id: String,
 ) -> Result<Vec<EmailAccountSummary>, String> {
-    let conn = open_db(&state.db_path)?;
+    let conn = open_db_fast(&state.db_path)?;
     delete_email_account_from_db(&conn, &account_id)
 }
 
@@ -1838,13 +1838,13 @@ async fn sync_email_account(
     account_id: String,
 ) -> Result<EmailSyncResponse, String> {
     let routing = {
-        let conn = open_db(&state.db_path)?;
+        let conn = open_db_fast(&state.db_path)?;
         get_json_or_default::<RoutingConfig>(&conn, "routing")?
     };
     let (synced_count, skipped_blocked) =
         sync_imap_account_into_vault(&state.db_path, &state.vault_path, &account_id, &routing)
             .await?;
-    let conn = open_db(&state.db_path)?;
+    let conn = open_db_fast(&state.db_path)?;
     let accounts = list_stored_email_accounts(&conn)?;
     let sync = SyncResult {
         indexed: synced_count,
@@ -1873,7 +1873,7 @@ async fn connect_rss_feed(state: State<'_, AppState>, url: String) -> Result<Syn
     let (_, abs, full) =
         create_structured_vault_file(&state.vault_path, "04-apps/feeds", &title, &md)?;
     let ollama_url = {
-        let conn = open_db(&state.db_path)?;
+        let conn = open_db_fast(&state.db_path)?;
         get_json_or_default::<RoutingConfig>(&conn, "routing")?.ollama_url
     };
     let indexed = upsert_document(
@@ -1885,7 +1885,7 @@ async fn connect_rss_feed(state: State<'_, AppState>, url: String) -> Result<Syn
         Some(&ollama_url),
     )
     .await?;
-    let conn = open_db(&state.db_path)?;
+    let conn = open_db_fast(&state.db_path)?;
     Ok(SyncResult {
         indexed: usize::from(indexed),
         skipped: usize::from(!indexed),
@@ -1899,7 +1899,7 @@ fn get_learning_state(
     state: State<AppState>,
     avatar_id: String,
 ) -> Result<AgentLearningState, String> {
-    let conn = open_db(&state.db_path)?;
+    let conn = open_db_fast(&state.db_path)?;
     fetch_agent_learning_state(&conn, &avatar_id)
 }
 
@@ -1938,7 +1938,7 @@ fn delete_playbook_rule(
     avatar_id: String,
     rule_id: String,
 ) -> Result<AgentLearningState, String> {
-    let conn = open_db(&state.db_path)?;
+    let conn = open_db_fast(&state.db_path)?;
     let updated = remove_playbook_rule(&conn, &avatar_id, &rule_id)?;
     let _ = sync_playbook_markdown(&state.vault_path, &updated);
     Ok(updated)
@@ -1949,7 +1949,7 @@ fn consolidate_agent_playbook(
     state: State<AppState>,
     avatar_id: String,
 ) -> Result<(ConsolidationReport, AgentLearningState), String> {
-    let conn = open_db(&state.db_path)?;
+    let conn = open_db_fast(&state.db_path)?;
     let (report, updated) = consolidate_playbook(&conn, &avatar_id)?;
     let _ = sync_playbook_markdown(&state.vault_path, &updated);
     let _ = rebuild_vault_index(&state.vault_path);
@@ -2125,15 +2125,15 @@ async fn send_chat_message(
     let (has_ollama_chunks, brave_key) = if skip_retrieval {
         (false, None)
     } else {
-        state.with_db(|conn| {
-            let has_ol = search::db_has_ollama_embeddings(conn);
-            let brave = if want_web {
-                crate::secrets::get_secret(conn, "api_key:brave")?
-            } else {
-                None
-            };
-            Ok((has_ol, brave))
-        })?
+        let has_ol = state.with_db(|conn| Ok(search::db_has_ollama_embeddings(conn)))?;
+        // Read Keychain outside AppState.db mutex so an OS prompt never stalls other panes.
+        let brave = if want_web {
+            let conn = open_db_fast(&state.db_path)?;
+            crate::secrets::get_secret(&conn, "api_key:brave")?
+        } else {
+            None
+        };
+        (has_ol, brave)
     };
 
     let (local_embed_res, web_citations) = if skip_retrieval {
@@ -2417,6 +2417,11 @@ async fn send_chat_message(
         let mut extra_msgs: Vec<(String, String)> = Vec::new();
         let mut hop = 0usize;
         loop {
+            let hop_tools: &[tools::ToolSpec] = if tools::run_bounded_tool_loop_check(hop) {
+                &available_tools
+            } else {
+                &[]
+            };
             let turn_res = run_llm_turn_with_tools(
                 &app,
                 &conversation_id,
@@ -2436,7 +2441,7 @@ async fn send_chat_message(
                 &exemplars,
                 budget.max_snippet_chars,
                 budget.max_memories,
-                &available_tools,
+                hop_tools,
                 &extra_msgs,
             )
             .await;
@@ -2445,7 +2450,12 @@ async fn send_chat_message(
                 Err(e) => break Err(e),
                 Ok(outcome) => {
                     if outcome.tool_calls.is_empty() || !tools::run_bounded_tool_loop_check(hop) {
-                        break Ok(outcome.text);
+                        let final_text = if outcome.text.trim().is_empty() {
+                            "I ran the requested checks but did not generate a final summary. Please try rephrasing your question.".to_string()
+                        } else {
+                            outcome.text
+                        };
+                        break Ok(final_text);
                     }
                     hop += 1;
                     let mut tool_summary_lines = Vec::new();

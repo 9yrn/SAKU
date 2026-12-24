@@ -1,5 +1,7 @@
 use crate::db::{now_unix, Citation, ContextScope};
-use rusqlite::{params, Connection};
+use rusqlite::Connection;
+#[cfg(test)]
+use rusqlite::params;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -142,34 +144,14 @@ fn normalize_cache_key(text: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// Embeds queries using cached vectors, bypassing Ollama HTTP whenever the vault has no Ollama vectors or is in cooldown.
-pub async fn embed_query_for_db(
+async fn resolve_embedding(
     has_ollama_chunks: bool,
     text: &str,
     ollama_url: Option<&str>,
 ) -> (Vec<f32>, String) {
-    let semantic_loaded = crate::embeddings::active_semantic_model_dim().is_some();
-    let cache_key = format!(
-        "{}:{}",
-        if semantic_loaded {
-            "s"
-        } else if has_ollama_chunks {
-            "o"
-        } else {
-            "h"
-        },
-        normalize_cache_key(text)
-    );
-    let cache = QUERY_EMBED_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock() {
-        if let Some(hit) = guard.get(&cache_key) {
-            return hit.clone();
-        }
-    }
-
     let now = now_unix();
     let in_cooldown = now < OLLAMA_EMBED_COOLDOWN_UNTIL.load(Ordering::Relaxed);
-    let res = if let Some(sem_vec) = crate::embeddings::try_semantic_embed(text) {
+    if let Some(sem_vec) = crate::embeddings::try_semantic_embed(text) {
         (sem_vec, "local-semantic".to_string())
     } else if !has_ollama_chunks || in_cooldown {
         (hash_embed(text), "local-hash".to_string())
@@ -206,7 +188,35 @@ pub async fn embed_query_for_db(
         }
     } else {
         (hash_embed(text), "local-hash".to_string())
-    };
+    }
+}
+
+/// Embeds queries using cached vectors, bypassing Ollama HTTP whenever the vault has no Ollama vectors or is in cooldown.
+pub async fn embed_query_for_db(
+    has_ollama_chunks: bool,
+    text: &str,
+    ollama_url: Option<&str>,
+) -> (Vec<f32>, String) {
+    let semantic_loaded = crate::embeddings::active_semantic_model_dim().is_some();
+    let cache_key = format!(
+        "{}:{}",
+        if semantic_loaded {
+            "s"
+        } else if has_ollama_chunks {
+            "o"
+        } else {
+            "h"
+        },
+        normalize_cache_key(text)
+    );
+    let cache = QUERY_EMBED_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(&cache_key) {
+            return hit.clone();
+        }
+    }
+
+    let res = resolve_embedding(has_ollama_chunks, text, ollama_url).await;
 
     if let Ok(mut guard) = cache.lock() {
         if guard.len() >= 64 {
@@ -217,6 +227,11 @@ pub async fn embed_query_for_db(
         guard.insert(cache_key, res.clone());
     }
     res
+}
+
+/// Embeds document chunks during ingestion without polluting QUERY_EMBED_CACHE.
+pub async fn embed_for_ingest(text: &str, ollama_url: Option<&str>) -> (Vec<f32>, String) {
+    resolve_embedding(true, text, ollama_url).await
 }
 
 /// Attempts local Ollama embeddings with a short timeout; falls back cleanly to deterministic local-hash embeddings.
@@ -319,22 +334,69 @@ pub fn hybrid_search_scoped(
     let mut rows_by_id: HashMap<i64, CandidateRow> = HashMap::new();
     let mut fts_ranks: HashMap<i64, usize> = HashMap::new();
 
+    let build_scope_clause = |allowed_ids: Option<&HashSet<i64>>,
+                              allowed_folders: Option<&Vec<String>>|
+     -> (String, Vec<rusqlite::types::Value>) {
+        let mut clauses = Vec::new();
+        let mut binds: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(ids) = allowed_ids {
+            if !ids.is_empty() {
+                let marks = vec!["?"; ids.len()].join(",");
+                clauses.push(format!("d.id IN ({marks})"));
+                for &id in ids {
+                    binds.push(rusqlite::types::Value::Integer(id));
+                }
+            }
+        }
+        if let Some(folders) = allowed_folders {
+            let folder_parts: Vec<String> = folders
+                .iter()
+                .filter_map(|f| {
+                    let clean = f.trim().trim_end_matches('/');
+                    if clean.is_empty() {
+                        return None;
+                    }
+                    binds.push(rusqlite::types::Value::Text(format!("{clean}/%")));
+                    binds.push(rusqlite::types::Value::Text(clean.to_string()));
+                    Some("(d.path_or_ref LIKE ? OR d.path_or_ref = ?)".to_string())
+                })
+                .collect();
+            if !folder_parts.is_empty() {
+                clauses.push(format!("({})", folder_parts.join(" OR ")));
+            }
+        }
+        if clauses.is_empty() {
+            (String::new(), binds)
+        } else {
+            (format!(" AND {}", clauses.join(" AND ")), binds)
+        }
+    };
+    let (scope_sql, scope_binds) =
+        build_scope_clause(allowed_ids.as_ref(), allowed_folders.as_ref());
+    let has_scope = !scope_sql.is_empty();
+
     if let Some(fts_query) = sanitize_fts_query(query) {
+        let fts_sql = format!(
+            "SELECT c.id, d.id, d.title, d.path_or_ref, d.source_kind,
+                    c.heading, c.content, c.start_line, c.end_line, d.updated_at
+             FROM chunks_fts f
+             JOIN chunks c ON c.id = f.chunk_id
+             JOIN documents d ON d.id = c.doc_id
+             WHERE chunks_fts MATCH ?{scope_sql}
+             ORDER BY bm25(chunks_fts) ASC
+             LIMIT 80"
+        );
+        let mut fts_params: Vec<rusqlite::types::Value> =
+            Vec::with_capacity(1 + scope_binds.len());
+        fts_params.push(rusqlite::types::Value::Text(fts_query));
+        fts_params.extend(scope_binds.iter().cloned());
+
         let mut stmt = conn
-            .prepare(
-                "SELECT c.id, d.id, d.title, d.path_or_ref, d.source_kind,
-                        c.heading, c.content, c.start_line, c.end_line, d.updated_at
-                 FROM chunks_fts f
-                 JOIN chunks c ON c.id = f.chunk_id
-                 JOIN documents d ON d.id = c.doc_id
-                 WHERE chunks_fts MATCH ?1
-                 ORDER BY bm25(chunks_fts) ASC
-                 LIMIT 80",
-            )
+            .prepare(&fts_sql)
             .map_err(|e| format!("prepare fts search: {e}"))?;
 
         let mapped = stmt
-            .query_map(params![fts_query], |r| {
+            .query_map(rusqlite::params_from_iter(fts_params), |r| {
                 Ok(CandidateRow {
                     chunk_id: r.get(0)?,
                     doc_id: r.get(1)?,
@@ -370,7 +432,9 @@ pub fn hybrid_search_scoped(
         }
     }
 
-    // Two-stage vector rescore: full zero-alloc scan up to 2,000 chunks, or FTS5 + 400 recent chunks above threshold.
+    // Two-stage vector rescore:
+    // - Scoped or `local-semantic` queries scan all matching chunks up to 50k so older synonyms/pinned docs are never dropped.
+    // - shortcut: unscoped `local-hash` >2,000 chunks scans 400 newest via idx_documents_updated_at; add ANN index above 50k chunks.
     let total_chunks: i64 = conn
         .query_row("SELECT COUNT(*) FROM chunks", [], |r| r.get(0))
         .unwrap_or(0);
@@ -381,16 +445,29 @@ pub fn hybrid_search_scoped(
         None
     };
 
-    let sql = if total_chunks > TWO_STAGE_SCAN_THRESHOLD && !fts_ranks.is_empty() {
-        "SELECT DISTINCT c.id, c.embedding, c.embedding_backend, d.id, d.path_or_ref
+    let use_recent_cutoff =
+        !has_scope && query_backend == "local-hash" && total_chunks > TWO_STAGE_SCAN_THRESHOLD && !fts_ranks.is_empty();
+    let sql = if use_recent_cutoff {
+        "SELECT c.id, c.embedding, c.embedding_backend, d.id, d.path_or_ref
          FROM chunks c
          JOIN documents d ON d.id = c.doc_id
          ORDER BY d.updated_at DESC
          LIMIT 400"
+            .to_string()
+    } else if has_scope {
+        format!(
+            "SELECT c.id, c.embedding, c.embedding_backend, d.id, d.path_or_ref
+             FROM chunks c
+             JOIN documents d ON d.id = c.doc_id
+             WHERE 1=1{scope_sql}
+             LIMIT 50000"
+        )
     } else {
         "SELECT c.id, c.embedding, c.embedding_backend, d.id, d.path_or_ref
          FROM chunks c
-         JOIN documents d ON d.id = c.doc_id"
+         JOIN documents d ON d.id = c.doc_id
+         LIMIT 50000"
+            .to_string()
     };
 
     let mut seen_scan_ids: HashSet<i64> = HashSet::new();
@@ -426,66 +503,53 @@ pub fn hybrid_search_scoped(
     };
 
     let mut stmt = conn
-        .prepare(sql)
+        .prepare(&sql)
         .map_err(|e| format!("prepare vector scan: {e}"))?;
-    let scan_rows = stmt
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, Vec<u8>>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, String>(4)?,
-            ))
-        })
+    let scan_params: Vec<rusqlite::types::Value> = if use_recent_cutoff || !has_scope {
+        Vec::new()
+    } else {
+        scope_binds.clone()
+    };
+    let mut rows = stmt
+        .query(rusqlite::params_from_iter(scan_params))
         .map_err(|e| format!("query vector scan: {e}"))?;
-    for row in scan_rows {
-        let (chunk_id, blob, backend, doc_id, path_or_ref) =
-            row.map_err(|e| format!("read vector row: {e}"))?;
-        score_chunk_row(
-            chunk_id,
-            &blob,
-            &backend,
-            doc_id,
-            &path_or_ref,
-            &mut seen_scan_ids,
-            &mut vec_scored,
-        );
+    while let Some(r) = rows.next().map_err(|e| format!("read vector row: {e}"))? {
+        let chunk_id: i64 = r.get(0).map_err(|e| format!("read chunk id: {e}"))?;
+        let blob = r.get_ref(1).map_err(|e| format!("read embedding ref: {e}"))?.as_blob().unwrap_or(&[]);
+        let backend = r.get_ref(2).map_err(|e| format!("read backend ref: {e}"))?.as_str().unwrap_or("");
+        let doc_id: i64 = r.get(3).map_err(|e| format!("read doc id: {e}"))?;
+        let path_or_ref = r.get_ref(4).map_err(|e| format!("read path ref: {e}"))?.as_str().unwrap_or("");
+        score_chunk_row(chunk_id, blob, backend, doc_id, path_or_ref, &mut seen_scan_ids, &mut vec_scored);
     }
 
-    if total_chunks > TWO_STAGE_SCAN_THRESHOLD && !fts_ranks.is_empty() {
-        let mut by_id_stmt = conn
-            .prepare(
+    if use_recent_cutoff {
+        let missing_fts: Vec<i64> = fts_ranks
+            .keys()
+            .copied()
+            .filter(|cid| !seen_scan_ids.contains(cid))
+            .collect();
+        if !missing_fts.is_empty() {
+            let marks = vec!["?"; missing_fts.len()].join(",");
+            let batch_sql = format!(
                 "SELECT c.id, c.embedding, c.embedding_backend, d.id, d.path_or_ref
                  FROM chunks c JOIN documents d ON d.id = c.doc_id
-                 WHERE c.id = ?1",
-            )
-            .map_err(|e| format!("prepare fts vector rescore: {e}"))?;
-        for &cid in fts_ranks.keys() {
-            if seen_scan_ids.contains(&cid) {
-                continue;
-            }
-            if let Ok((chunk_id, blob, backend, doc_id, path_or_ref)) = by_id_stmt.query_row(
-                params![cid],
-                |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, Vec<u8>>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, i64>(3)?,
-                        r.get::<_, String>(4)?,
-                    ))
-                },
-            ) {
-                score_chunk_row(
-                    chunk_id,
-                    &blob,
-                    &backend,
-                    doc_id,
-                    &path_or_ref,
-                    &mut seen_scan_ids,
-                    &mut vec_scored,
-                );
+                 WHERE c.id IN ({marks})"
+            );
+            let mut by_id_stmt = conn
+                .prepare(&batch_sql)
+                .map_err(|e| format!("prepare fts vector rescore: {e}"))?;
+            let mut mrows = by_id_stmt
+                .query(rusqlite::params_from_iter(
+                    missing_fts.into_iter().map(rusqlite::types::Value::Integer),
+                ))
+                .map_err(|e| format!("query fts vector rescore: {e}"))?;
+            while let Some(r) = mrows.next().map_err(|e| format!("read fts vec row: {e}"))? {
+                let chunk_id: i64 = r.get(0).map_err(|e| format!("read chunk id: {e}"))?;
+                let blob = r.get_ref(1).map_err(|e| format!("read embedding ref: {e}"))?.as_blob().unwrap_or(&[]);
+                let backend = r.get_ref(2).map_err(|e| format!("read backend ref: {e}"))?.as_str().unwrap_or("");
+                let doc_id: i64 = r.get(3).map_err(|e| format!("read doc id: {e}"))?;
+                let path_or_ref = r.get_ref(4).map_err(|e| format!("read path ref: {e}"))?.as_str().unwrap_or("");
+                score_chunk_row(chunk_id, blob, backend, doc_id, path_or_ref, &mut seen_scan_ids, &mut vec_scored);
             }
         }
     }
@@ -494,15 +558,29 @@ pub fn hybrid_search_scoped(
     vec_scored.truncate(40);
 
     let mut vec_ranks: HashMap<i64, usize> = HashMap::new();
+    let mut missing_row_ids: Vec<i64> = Vec::new();
     for (rank, (chunk_id, _)) in vec_scored.iter().enumerate() {
         vec_ranks.insert(*chunk_id, rank + 1);
         if !rows_by_id.contains_key(chunk_id) {
-            if let Ok(item) = conn.query_row(
-                "SELECT c.id, d.id, d.title, d.path_or_ref, d.source_kind,
-                        c.heading, c.content, c.start_line, c.end_line, d.updated_at
-                 FROM chunks c JOIN documents d ON d.id = c.doc_id
-                 WHERE c.id = ?1",
-                params![chunk_id],
+            missing_row_ids.push(*chunk_id);
+        }
+    }
+    if !missing_row_ids.is_empty() {
+        let marks = vec!["?"; missing_row_ids.len()].join(",");
+        let batch_sql = format!(
+            "SELECT c.id, d.id, d.title, d.path_or_ref, d.source_kind,
+                    c.heading, c.content, c.start_line, c.end_line, d.updated_at
+             FROM chunks c JOIN documents d ON d.id = c.doc_id
+             WHERE c.id IN ({marks})"
+        );
+        let mut stmt = conn
+            .prepare(&batch_sql)
+            .map_err(|e| format!("prepare batch candidate fetch: {e}"))?;
+        let mapped = stmt
+            .query_map(
+                rusqlite::params_from_iter(
+                    missing_row_ids.into_iter().map(rusqlite::types::Value::Integer),
+                ),
                 |r| {
                     Ok(CandidateRow {
                         chunk_id: r.get(0)?,
@@ -517,9 +595,10 @@ pub fn hybrid_search_scoped(
                         updated_at: r.get(9)?,
                     })
                 },
-            ) {
-                rows_by_id.insert(*chunk_id, item);
-            }
+            )
+            .map_err(|e| format!("query batch candidate fetch: {e}"))?;
+        for item in mapped.flatten() {
+            rows_by_id.insert(item.chunk_id, item);
         }
     }
 
@@ -1071,5 +1150,129 @@ mod tests {
         assert_eq!(cosine_sim(&a, &b), 0.0);
         assert_eq!(cosine_sim_bytes(&a, &encode_f32_blob(&b)), 0.0);
         assert!(db_has_semantic_embeddings(&open_db(&temp_db_path("no_sem")).unwrap()) == false);
+    }
+
+    #[test]
+    fn scoped_search_pushes_doc_id_filter_before_limit_over_100_matching_docs() {
+        let path = temp_db_path("scope_pushdown");
+        let _ = std::fs::remove_file(&path);
+        let mut conn = open_db(&path).unwrap();
+        let now = now_unix();
+        let vec_blob = encode_f32_blob(&hash_embed("roadmap launch checklist"));
+
+        let tx = conn.transaction().unwrap();
+        // 1 older pinned target doc
+        tx.execute(
+            "INSERT INTO documents(source_kind, path_or_ref, title, sha256, updated_at, byte_len)
+             VALUES('note', '/vault/pinned.md', 'Pinned Doc', 'pin', ?1, 200)",
+            params![now - 10_000],
+        ).unwrap();
+        let pinned_id = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO chunks(doc_id, chunk_index, heading, content, start_line, end_line, embedding, embedding_backend)
+             VALUES(?1, 0, 'Plan', 'roadmap launch checklist pinned alpha', 1, 2, ?2, 'local-hash')",
+            params![pinned_id, &vec_blob],
+        ).unwrap();
+        let pcid = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO chunks_fts(chunk_id, title, heading, content) VALUES(?1, 'Pinned Doc', 'Plan', 'roadmap launch checklist pinned alpha')",
+            params![pcid],
+        ).unwrap();
+
+        // 100 newer docs that all match FTS more strongly by repetition
+        for i in 0..100 {
+            tx.execute(
+                "INSERT INTO documents(source_kind, path_or_ref, title, sha256, updated_at, byte_len)
+                 VALUES('note', ?1, 'Newer Noise', ?2, ?3, 200)",
+                params![format!("/vault/noise_{i}.md"), format!("h{i}"), now + i],
+            ).unwrap();
+            let did = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO chunks(doc_id, chunk_index, heading, content, start_line, end_line, embedding, embedding_backend)
+                 VALUES(?1, 0, 'H', 'roadmap launch checklist roadmap launch checklist', 1, 2, ?2, 'local-hash')",
+                params![did, &vec_blob],
+            ).unwrap();
+            let cid = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO chunks_fts(chunk_id, title, heading, content) VALUES(?1, 'Newer Noise', 'H', 'roadmap launch checklist roadmap launch checklist')",
+                params![cid],
+            ).unwrap();
+        }
+        tx.commit().unwrap();
+
+        let scope = ContextScope {
+            doc_ids: Some(vec![pinned_id]),
+            folders: None,
+            shared_notes: vec![],
+        };
+        let qv = hash_embed("roadmap launch checklist");
+        let hits = hybrid_search_scoped(&conn, "roadmap launch checklist", &qv, "local-hash", 50, 4, Some(&scope)).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].doc_id, pinned_id);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn semantic_search_finds_older_synonym_match_over_2100_chunks() {
+        let path = temp_db_path("sem_2100");
+        let _ = std::fs::remove_file(&path);
+        let mut conn = open_db(&path).unwrap();
+        let now = now_unix();
+        let noise_blob = encode_f32_blob(&[1.0, 0.0, 0.0, 0.0]);
+        let target_blob = encode_f32_blob(&[0.0, 1.0, 0.0, 0.0]);
+
+        let tx = conn.transaction().unwrap();
+        // Old semantic match that shares NO keyword with the query
+        tx.execute(
+            "INSERT INTO documents(source_kind, path_or_ref, title, sha256, updated_at, byte_len)
+             VALUES('note', '/vault/old_sem.md', 'Old Semantic', 'os', ?1, 200)",
+            params![now - 50_000],
+        ).unwrap();
+        let old_id = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO chunks(doc_id, chunk_index, heading, content, start_line, end_line, embedding, embedding_backend)
+             VALUES(?1, 0, 'Sec', 'completely unrelated vocabulary target_42', 1, 2, ?2, 'local-semantic')",
+            params![old_id, &target_blob],
+        ).unwrap();
+        let old_cid = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO chunks_fts(chunk_id, title, heading, content) VALUES(?1, 'Old Semantic', 'Sec', 'completely unrelated vocabulary target_42')",
+            params![old_cid],
+        ).unwrap();
+
+        // 2,100 newer chunks, one matching keyword FTS so fts_ranks is non-empty
+        for i in 0..2100 {
+            tx.execute(
+                "INSERT INTO documents(source_kind, path_or_ref, title, sha256, updated_at, byte_len)
+                 VALUES('note', ?1, 'Filler', ?2, ?3, 100)",
+                params![format!("/vault/f_{i}.md"), format!("f{i}"), now + i],
+            ).unwrap();
+            let did = tx.last_insert_rowid();
+            let content = if i == 500 {
+                "alpha query keyword appears here"
+            } else {
+                "filler background line"
+            };
+            tx.execute(
+                "INSERT INTO chunks(doc_id, chunk_index, heading, content, start_line, end_line, embedding, embedding_backend)
+                 VALUES(?1, 0, 'Sec', ?2, 1, 2, ?3, 'local-semantic')",
+                params![did, content, &noise_blob],
+            ).unwrap();
+            let cid = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO chunks_fts(chunk_id, title, heading, content) VALUES(?1, 'Filler', 'Sec', ?2)",
+                params![cid, content],
+            ).unwrap();
+        }
+        tx.commit().unwrap();
+
+        let qv = vec![0.0_f32, 1.0, 0.0, 0.0];
+        let hits = hybrid_search_scoped(&conn, "alpha query", &qv, "local-semantic", 0, 5, None).unwrap();
+        assert!(
+            hits.iter().any(|h| h.snippet.contains("target_42")),
+            "expected older semantic chunk past 400-row cutoff, got: {:?}",
+            hits.iter().map(|h| &h.doc_title).collect::<Vec<_>>()
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }
