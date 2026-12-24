@@ -170,6 +170,18 @@ pub struct VaultTreeNode {
     pub files: Vec<VaultFsEntry>,
 }
 
+pub fn is_safe_trash_filename(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.contains(['/', '\\', '\0']) {
+        return false;
+    }
+    let mut comps = Path::new(trimmed).components();
+    matches!(
+        (comps.next(), comps.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    )
+}
+
 pub fn resolve_vault_rel_path(vault_root: &Path, rel_path: &str) -> Result<PathBuf, String> {
     let trimmed = rel_path.trim().replace('\\', "/");
     if trimmed.is_empty() || trimmed.contains('\0') {
@@ -179,28 +191,46 @@ pub fn resolve_vault_rel_path(vault_root: &Path, rel_path: &str) -> Result<PathB
         return Err("Absolute or drive-prefixed paths are not allowed inside Vault.".into());
     }
     let rel = Path::new(&trimmed);
+    let mut first = true;
     for comp in rel.components() {
         match comp {
-            std::path::Component::Normal(_) => {}
+            std::path::Component::Normal(seg) => {
+                if first && seg.to_string_lossy().starts_with('.') {
+                    return Err("Hidden internal vault paths cannot be accessed directly.".into());
+                }
+                first = false;
+            }
             _ => return Err("Path traversal segments are not allowed inside Vault.".into()),
         }
     }
     let canon_root = std::fs::canonicalize(vault_root)
         .unwrap_or_else(|_| vault_root.to_path_buf());
     let candidate = vault_root.join(rel);
-    if candidate.exists() {
-        let canon = std::fs::canonicalize(&candidate)
+
+    // Reject symlinks anywhere along the path (including dangling leaf symlinks).
+    let mut cur = vault_root.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                return Err("Symlinks are not allowed inside Vault.".into());
+            }
+        }
+    }
+
+    // Canonicalize the deepest existing ancestor so symlinked parents + new subdirs cannot escape.
+    let mut ancestor = candidate.as_path();
+    while !ancestor.exists() {
+        match ancestor.parent() {
+            Some(p) => ancestor = p,
+            None => break,
+        }
+    }
+    if ancestor.exists() {
+        let canon = std::fs::canonicalize(ancestor)
             .map_err(|e| format!("resolve vault path: {e}"))?;
         if !canon.starts_with(&canon_root) {
             return Err("Path escapes vault boundary.".into());
-        }
-    } else if let Some(parent) = candidate.parent() {
-        if parent.exists() {
-            let canon_parent = std::fs::canonicalize(parent)
-                .map_err(|e| format!("resolve vault parent: {e}"))?;
-            if !canon_parent.starts_with(&canon_root) {
-                return Err("Target folder escapes vault boundary.".into());
-            }
         }
     }
     Ok(candidate)
@@ -387,7 +417,7 @@ pub fn prune_expired_trash(vault_dir: &Path, now_ts: i64) -> Result<usize, Strin
     let dir = trash_dir(vault_dir);
     items.retain(|item| {
         if item.expires_at <= now_ts {
-            if !item.trash_filename.is_empty() {
+            if is_safe_trash_filename(&item.trash_filename) {
                 let _ = std::fs::remove_file(dir.join(&item.trash_filename));
             }
             false
@@ -417,6 +447,9 @@ pub fn restore_vault_file(vault_dir: &Path, trash_id: &str) -> Result<(String, P
         .position(|i| i.id == trash_id)
         .ok_or_else(|| "Trash item not found.".to_string())?;
     let item = items.remove(idx);
+    if !is_safe_trash_filename(&item.trash_filename) {
+        return Err("Invalid trash entry filename.".into());
+    }
     let src = trash_dir(vault_dir).join(&item.trash_filename);
     if !src.is_file() {
         save_trash_manifest(vault_dir, &items)?;
@@ -458,7 +491,7 @@ pub fn purge_vault_trash_item(vault_dir: &Path, trash_id: &str) -> Result<Vec<Va
         .position(|i| i.id == trash_id)
         .ok_or_else(|| "Trash item not found.".to_string())?;
     let item = items.remove(idx);
-    if !item.trash_filename.is_empty() {
+    if is_safe_trash_filename(&item.trash_filename) {
         let _ = std::fs::remove_file(trash_dir(vault_dir).join(&item.trash_filename));
     }
     save_trash_manifest(vault_dir, &items)?;
@@ -475,7 +508,7 @@ pub fn empty_vault_trash(vault_dir: &Path) -> Result<Vec<VaultTrashItem>, String
     let items = load_trash_manifest(vault_dir);
     let dir = trash_dir(vault_dir);
     for item in &items {
-        if !item.trash_filename.is_empty() {
+        if is_safe_trash_filename(&item.trash_filename) {
             let _ = std::fs::remove_file(dir.join(&item.trash_filename));
         }
     }
@@ -667,8 +700,20 @@ pub fn create_structured_vault_file(
     let mut candidate_rel = format!("{bucket}/{base_slug}.md");
     let mut abs = resolve_vault_rel_path(vault_dir, &candidate_rel)?;
     if abs.exists() {
-        candidate_rel = format!("{bucket}/{base_slug}-{}.md", now_unix());
-        abs = resolve_vault_rel_path(vault_dir, &candidate_rel)?;
+        let ts = now_unix();
+        let mut suffix = 0usize;
+        loop {
+            candidate_rel = if suffix == 0 {
+                format!("{bucket}/{base_slug}-{ts}.md")
+            } else {
+                format!("{bucket}/{base_slug}-{ts}-{suffix}.md")
+            };
+            abs = resolve_vault_rel_path(vault_dir, &candidate_rel)?;
+            if !abs.exists() {
+                break;
+            }
+            suffix += 1;
+        }
     }
     if let Some(parent) = abs.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("create vault folder: {e}"))?;
@@ -710,7 +755,7 @@ pub fn read_vault_file(vault_dir: &Path, rel_path: &str) -> Result<String, Strin
 }
 
 pub fn write_vault_file(vault_dir: &Path, rel_path: &str, content: &str) -> Result<PathBuf, String> {
-    if rel_path.trim() == "INDEX.md" {
+    if rel_path.trim().eq_ignore_ascii_case("INDEX.md") {
         return Err("INDEX.md is auto-maintained; edit notes instead.".into());
     }
     let abs = resolve_vault_rel_path(vault_dir, rel_path)?;
@@ -737,7 +782,7 @@ pub fn move_vault_file(
     to_folder_rel: &str,
     new_name: Option<&str>,
 ) -> Result<(String, PathBuf), String> {
-    if from_rel.trim() == "INDEX.md" {
+    if from_rel.trim().eq_ignore_ascii_case("INDEX.md") {
         return Err("Cannot move INDEX.md.".into());
     }
     let from_abs = resolve_vault_rel_path(vault_dir, from_rel)?;
@@ -771,7 +816,7 @@ pub fn move_vault_file(
 }
 
 pub fn delete_vault_file(vault_dir: &Path, rel_path: &str) -> Result<PathBuf, String> {
-    if rel_path.trim() == "INDEX.md" {
+    if rel_path.trim().eq_ignore_ascii_case("INDEX.md") {
         return Err("INDEX.md cannot be deleted.".into());
     }
     let abs = resolve_vault_rel_path(vault_dir, rel_path)?;
@@ -794,9 +839,17 @@ pub fn delete_vault_file(vault_dir: &Path, rel_path: &str) -> Result<PathBuf, St
     std::fs::create_dir_all(&dir).map_err(|e| format!("create trash dir: {e}"))?;
     let ts = now_unix();
     let mut items = load_trash_manifest(vault_dir);
-    let id = format!("trash-{ts}-{}", items.len() + 1);
-    let trash_filename = format!("{id}__{name}");
-    std::fs::rename(&abs, dir.join(&trash_filename))
+    let mut seq = items.len() + 1;
+    let (id, trash_filename) = loop {
+        let cand_id = format!("trash-{ts}-{seq}");
+        let cand_name = format!("{cand_id}__{name}");
+        if !items.iter().any(|i| i.id == cand_id) && !dir.join(&cand_name).exists() {
+            break (cand_id, cand_name);
+        }
+        seq += 1;
+    };
+    let trash_path = dir.join(&trash_filename);
+    std::fs::rename(&abs, &trash_path)
         .map_err(|e| format!("move vault file to trash: {e}"))?;
 
     items.insert(
@@ -813,7 +866,10 @@ pub fn delete_vault_file(vault_dir: &Path, rel_path: &str) -> Result<PathBuf, St
             trash_filename,
         },
     );
-    save_trash_manifest(vault_dir, &items)?;
+    if let Err(e) = save_trash_manifest(vault_dir, &items) {
+        let _ = std::fs::rename(&trash_path, &abs);
+        return Err(e);
+    }
     let _ = rebuild_vault_index(vault_dir);
     append_vault_activity(
         vault_dir,
@@ -1785,5 +1841,55 @@ mod tests {
         assert!(k.size_bytes > 0);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vault_blocks_symlinks_trash_manifest_writes_and_same_second_collisions() {
+        let pid = std::process::id();
+        let tmp_dir = std::env::temp_dir().join(format!("saku_vault_sec_{pid}"));
+        let outside_dir = std::env::temp_dir().join(format!("saku_vault_outside_{pid}"));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let _ = std::fs::remove_dir_all(&outside_dir);
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let vault = scaffold_organized_vault(&tmp_dir).unwrap();
+
+        // Symlinked directory + non-existent child subdir must be rejected
+        std::os::unix::fs::symlink(&outside_dir, vault.join("link")).unwrap();
+        assert!(resolve_vault_rel_path(&vault, "link/newdir/pwn.md").is_err());
+
+        // Dangling symlink must be rejected
+        std::os::unix::fs::symlink(outside_dir.join("ghost.md"), vault.join("00-inbox/d.md")).unwrap();
+        assert!(resolve_vault_rel_path(&vault, "00-inbox/d.md").is_err());
+
+        // Direct writes/reads under .trash or case-insensitive index.md must be rejected
+        assert!(resolve_vault_rel_path(&vault, ".trash/manifest.json").is_err());
+        assert!(write_vault_file(&vault, "index.md", "tampered").is_err());
+        assert!(!is_safe_trash_filename("../../victim.txt"));
+        assert!(!is_safe_trash_filename("sub/file.md"));
+        assert!(is_safe_trash_filename("trash-1-1__note.md"));
+
+        // 3 rapid creates with identical title produce 3 distinct files (no overwrite)
+        let (r1, _, _) = create_structured_vault_file(&vault, "00-inbox", "Same Title", "one").unwrap();
+        let (r2, _, _) = create_structured_vault_file(&vault, "00-inbox", "Same Title", "two").unwrap();
+        let (r3, _, _) = create_structured_vault_file(&vault, "00-inbox", "Same Title", "three").unwrap();
+        assert_ne!(r1, r2);
+        assert_ne!(r2, r3);
+        assert_ne!(r1, r3);
+
+        // Delete, purge one, delete again in same second -> distinct trash IDs
+        delete_vault_file(&vault, &r1).unwrap();
+        delete_vault_file(&vault, &r2).unwrap();
+        let t1 = list_vault_trash(&vault).unwrap();
+        assert_eq!(t1.len(), 2);
+        purge_vault_trash_item(&vault, &t1[0].id).unwrap();
+        delete_vault_file(&vault, &r3).unwrap();
+        let t2 = list_vault_trash(&vault).unwrap();
+        assert_eq!(t2.len(), 2);
+        assert_ne!(t2[0].id, t2[1].id);
+        assert_ne!(t2[0].trash_filename, t2[1].trash_filename);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let _ = std::fs::remove_dir_all(&outside_dir);
     }
 }

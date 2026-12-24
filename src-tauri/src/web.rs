@@ -49,12 +49,18 @@ fn is_disallowed_ip(ip: IpAddr) -> bool {
                 || v4.is_link_local()
                 || v4.is_broadcast()
                 || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.octets()[0] == 0
                 || v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 64 // CGNAT 100.64.0.0/10
         }
         IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_disallowed_ip(IpAddr::V4(v4));
+            }
             let seg0 = v6.segments()[0];
             v6.is_loopback()
                 || v6.is_unspecified()
+                || v6.is_multicast()
                 || (seg0 & 0xfe00) == 0xfc00 // unique local fc00::/7
                 || (seg0 & 0xffc0) == 0xfe80 // link-local fe80::/10
         }
@@ -360,45 +366,48 @@ fn resolve_ddg_href(raw_href: &str) -> String {
     raw_href.to_string()
 }
 
+fn extract_ddg_entry(chunk: &str, href_limit: Option<usize>) -> Option<(String, String, String)> {
+    let href = chunk
+        .find("href=\"")
+        .filter(|&i| href_limit.is_none_or(|lim| i < lim))
+        .map(|h_idx| {
+            let s = &chunk[h_idx + 6..];
+            s.find('"').map(|e| &s[..e]).unwrap_or("")
+        })
+        .unwrap_or("");
+    let after_gt = &chunk[chunk.find('>')? + 1..];
+    let title = strip_tags(&after_gt[..after_gt.find("</a>")?]);
+    let snip = after_gt
+        .find("result__snippet")
+        .and_then(|sp| {
+            let s_blk = &after_gt[sp..];
+            let s_body = &s_blk[s_blk.find('>')? + 1..];
+            let raw_snip = match s_body.find("</") {
+                Some(end) => &s_body[..end],
+                None => {
+                    let end = s_body.char_indices().nth(320).map(|(i, _)| i).unwrap_or(s_body.len());
+                    &s_body[..end]
+                }
+            };
+            Some(strip_tags(raw_snip))
+        })
+        .unwrap_or_default();
+    let url = resolve_ddg_href(href);
+    if !title.is_empty() && url.starts_with("http") {
+        Some((title, url, snip))
+    } else {
+        None
+    }
+}
+
 pub fn parse_ddg_html_results(html: &str, limit: usize) -> Vec<(String, String, String)> {
     let mut results = Vec::new();
     for block in html.split("result__a").skip(1) {
         if results.len() >= limit {
             break;
         }
-        let header_back_search_start = block.find("href=\"");
-        // In split("result__a"), href usually precedes "result__a" OR follows it on the same <a> tag; handle both
-        let href = if let Some(h_idx) = header_back_search_start.filter(|&i| i < 120) {
-            let s = &block[h_idx + 6..];
-            s.find('"').map(|e| &s[..e]).unwrap_or("")
-        } else {
-            ""
-        };
-        let gt = match block.find('>') {
-            Some(pos) => pos,
-            None => continue,
-        };
-        let after_gt = &block[gt + 1..];
-        let a_end = match after_gt.find("</a>") {
-            Some(pos) => pos,
-            None => continue,
-        };
-        let title = strip_tags(&after_gt[..a_end]);
-        let snip = if let Some(sp) = after_gt.find("result__snippet") {
-            let s_blk = &after_gt[sp..];
-            if let Some(sgt) = s_blk.find('>') {
-                let s_body = &s_blk[sgt + 1..];
-                let s_end = s_body.find("</").unwrap_or(s_body.len().min(320));
-                strip_tags(&s_body[..s_end])
-            } else {
-                String::new()
-            }
-        } else {
-            String::new()
-        };
-        let url = resolve_ddg_href(href);
-        if !title.is_empty() && url.starts_with("http") {
-            results.push((title, url, snip));
+        if let Some(entry) = extract_ddg_entry(block, Some(120)) {
+            results.push(entry);
         }
     }
     // Also support <a class="result__a" href="..."> where href appeared BEFORE "result__a"
@@ -407,40 +416,10 @@ pub fn parse_ddg_html_results(html: &str, limit: usize) -> Vec<(String, String, 
             if results.len() >= limit {
                 break;
             }
-            if !chunk.contains("result__a") {
-                continue;
-            }
-            let href = if let Some(h_idx) = chunk.find("href=\"") {
-                let s = &chunk[h_idx + 6..];
-                s.find('"').map(|e| &s[..e]).unwrap_or("")
-            } else {
-                ""
-            };
-            let gt = match chunk.find('>') {
-                Some(p) => p,
-                None => continue,
-            };
-            let after_gt = &chunk[gt + 1..];
-            let a_end = match after_gt.find("</a>") {
-                Some(p) => p,
-                None => continue,
-            };
-            let title = strip_tags(&after_gt[..a_end]);
-            let snip = if let Some(sp) = after_gt.find("result__snippet") {
-                let s_blk = &after_gt[sp..];
-                if let Some(sgt) = s_blk.find('>') {
-                    let s_body = &s_blk[sgt + 1..];
-                    let s_end = s_body.find("</").unwrap_or(s_body.len().min(320));
-                    strip_tags(&s_body[..s_end])
-                } else {
-                    String::new()
+            if chunk.contains("result__a") {
+                if let Some(entry) = extract_ddg_entry(chunk, None) {
+                    results.push(entry);
                 }
-            } else {
-                String::new()
-            };
-            let url = resolve_ddg_href(href);
-            if !title.is_empty() && url.starts_with("http") {
-                results.push((title, url, snip));
             }
         }
     }
@@ -660,45 +639,46 @@ async fn fetch_web_search_citations(
     citations
 }
 
-async fn fetch_url_citation(_client: &reqwest::Client, raw_url: &str) -> Vec<Citation> {
-    let mut current_target = raw_url.to_string();
+pub async fn fetch_public_text_capped(
+    raw_url: &str,
+    max_bytes: usize,
+    timeout_secs: u64,
+    user_agent: &str,
+) -> Result<(reqwest::Url, String), String> {
+    let mut current_target = raw_url.trim().to_string();
     let mut final_url = None;
     let mut final_resp = None;
 
     // Resolve and pin DNS at every redirect hop so an attacker cannot 302 to 127.0.0.1/LAN.
     for _hop in 0..=MAX_WEB_REDIRECT_HOPS {
-        let Ok((url, addrs)) = resolve_and_validate_public_url(&current_target).await else {
-            return Vec::new();
-        };
-        let Some(host) = url.host_str() else {
-            return Vec::new();
-        };
-        let Ok(pinned_client) = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(4))
-            .timeout(Duration::from_secs(8))
+        let (url, addrs) = resolve_and_validate_public_url(&current_target).await?;
+        let host = url
+            .host_str()
+            .ok_or_else(|| "URL must contain a valid hostname.".to_string())?;
+        let pinned_client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(timeout_secs))
             .redirect(reqwest::redirect::Policy::none())
             .resolve_to_addrs(host, &addrs)
             .build()
-        else {
-            return Vec::new();
-        };
-        let Ok(resp) = pinned_client
+            .map_err(|e| format!("HTTP client error: {e}"))?;
+        let resp = pinned_client
             .get(url.clone())
-            .header("User-Agent", "SAKU-Desktop/0.1")
+            .header("User-Agent", user_agent)
             .send()
             .await
-        else {
-            return Vec::new();
-        };
+            .map_err(|e| format!("Could not fetch URL: {e}"))?;
         if resp.status().is_redirection() {
-            let Some(loc) = resp.headers().get(reqwest::header::LOCATION).and_then(|h| h.to_str().ok()) else {
-                return Vec::new();
-            };
-            let Ok(next_url) = resolve_redirect_location(&url, loc) else {
-                return Vec::new();
-            };
-            current_target = next_url.to_string();
+            let loc = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|h| h.to_str().ok())
+                .ok_or_else(|| "Redirect response missing Location header.".to_string())?;
+            current_target = resolve_redirect_location(&url, loc)?.to_string();
             continue;
+        }
+        if !resp.status().is_success() {
+            return Err(format!("URL returned HTTP {}", resp.status()));
         }
         final_url = Some(url);
         final_resp = Some(resp);
@@ -706,21 +686,29 @@ async fn fetch_url_citation(_client: &reqwest::Client, raw_url: &str) -> Vec<Cit
     }
 
     let (Some(url), Some(mut resp)) = (final_url, final_resp) else {
-        return Vec::new();
+        return Err("Too many redirects while fetching URL.".into());
     };
-    if resp.content_length().is_some_and(|len| len as usize > MAX_WEB_HTML_BYTES) {
-        return Vec::new();
+    if resp.content_length().is_some_and(|len| len as usize > max_bytes) {
+        return Err("Remote response exceeded safety size limit.".into());
     }
     let mut raw_bytes = Vec::new();
-    while let Ok(Some(chunk)) = resp.chunk().await {
-        if raw_bytes.len() + chunk.len() > MAX_WEB_HTML_BYTES {
-            let take = MAX_WEB_HTML_BYTES - raw_bytes.len();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("Read response error: {e}"))? {
+        if raw_bytes.len() + chunk.len() > max_bytes {
+            let take = max_bytes - raw_bytes.len();
             raw_bytes.extend_from_slice(&chunk[..take]);
             break;
         }
         raw_bytes.extend_from_slice(&chunk);
     }
-    let html = String::from_utf8_lossy(&raw_bytes);
+    Ok((url, String::from_utf8_lossy(&raw_bytes).into_owned()))
+}
+
+async fn fetch_url_citation(_client: &reqwest::Client, raw_url: &str) -> Vec<Citation> {
+    let Ok((url, html)) =
+        fetch_public_text_capped(raw_url, MAX_WEB_HTML_BYTES, 8, "SAKU-Desktop/0.1").await
+    else {
+        return Vec::new();
+    };
     let (title, md) = extract_readable_web_text(url.as_str(), &html);
     let snippet: String = md.chars().take(700).collect();
     if snippet.trim().is_empty() {
@@ -923,5 +911,21 @@ mod tests {
         assert!(resolve_redirect_location(&base, "http://127.0.0.1:8080/pwn").is_err());
         assert!(resolve_redirect_location(&base, "http://169.254.169.254/latest").is_err());
         assert!(resolve_redirect_location(&base, "file:///etc/passwd").is_err());
+    }
+
+    #[test]
+    fn blocks_ipv4_mapped_ipv6_and_unspecified_and_handles_utf8_ddg_snippets() {
+        assert!(validate_public_web_url("http://[::ffff:127.0.0.1]:8080/admin").is_err());
+        assert!(validate_public_web_url("http://[::ffff:169.254.169.254]/latest").is_err());
+        assert!(validate_public_web_url("http://0.0.0.0/").is_err());
+
+        // >320 bytes of multi-byte UTF-8 with no closing `</` inside the snippet
+        let utf8_snip = "é—日".repeat(90);
+        let html = format!(
+            r#"<a class="result__a" href="https://example.org/u">Title</a><div class="result__snippet">{utf8_snip}"#
+        );
+        let parsed = parse_ddg_html_results(&html, 5);
+        assert_eq!(parsed.len(), 1);
+        assert!(!parsed[0].2.is_empty());
     }
 }

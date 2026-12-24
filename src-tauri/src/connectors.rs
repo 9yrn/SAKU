@@ -402,7 +402,7 @@ pub fn extract_imap_literal_bodies(response: &[u8]) -> Vec<Vec<u8>> {
                             None
                         };
                         if let Some(start) = body_start {
-                            let end = (start + byte_len).min(response.len());
+                            let end = start.saturating_add(byte_len).min(response.len());
                             if end > start {
                                 out.push(response[start..end].to_vec());
                             }
@@ -418,9 +418,68 @@ pub fn extract_imap_literal_bodies(response: &[u8]) -> Vec<Vec<u8>> {
     out
 }
 
-fn quote_imap_string(s: &str) -> String {
+fn quote_imap_string(s: &str) -> Result<String, String> {
+    if s.contains(['\r', '\n', '\0']) {
+        return Err("IMAP field cannot contain newline or null characters.".into());
+    }
     let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
-    format!("\"{escaped}\"")
+    Ok(format!("\"{escaped}\""))
+}
+
+/// Scans an IMAP response while skipping `{len}\r\n<len bytes>` literal bodies so spoofed
+/// tags inside email content never terminate or fail `read_until_tag`.
+pub fn find_imap_terminal_tag(response: &[u8], tag: &str) -> Option<bool> {
+    let ok_prefix = format!("{tag} OK");
+    let no_prefix = format!("{tag} NO");
+    let bad_prefix = format!("{tag} BAD");
+    let mut i = 0usize;
+    let mut at_line_start = true;
+    while i < response.len() {
+        if at_line_start {
+            let line_end = response[i..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map(|p| i + p)
+                .unwrap_or(response.len());
+            let line = &response[i..line_end];
+            let trimmed = String::from_utf8_lossy(line);
+            let t = trimmed.trim_start();
+            if t.starts_with(&ok_prefix) {
+                return Some(true);
+            }
+            if t.starts_with(&no_prefix) || t.starts_with(&bad_prefix) {
+                return Some(false);
+            }
+            at_line_start = false;
+        }
+        if response[i] == b'{' {
+            if let Some(rel_close) = response[i + 1..].iter().position(|&b| b == b'}') {
+                if let Ok(len_str) = std::str::from_utf8(&response[i + 1..i + 1 + rel_close]) {
+                    if let Ok(byte_len) = len_str.trim().parse::<usize>() {
+                        let after_brace = i + 1 + rel_close + 1;
+                        let body_start = if response[after_brace..].starts_with(b"\r\n") {
+                            Some(after_brace + 2)
+                        } else if response[after_brace..].starts_with(b"\n") {
+                            Some(after_brace + 1)
+                        } else {
+                            None
+                        };
+                        if let Some(start) = body_start {
+                            let end = start.saturating_add(byte_len).min(response.len());
+                            i = end;
+                            at_line_start = false;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        if response[i] == b'\n' {
+            at_line_start = true;
+        }
+        i += 1;
+    }
+    None
 }
 
 async fn read_until_tag(
@@ -429,9 +488,7 @@ async fn read_until_tag(
 ) -> Result<Vec<u8>, String> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
-    let ok_marker = format!("{tag} OK");
-    let no_marker = format!("{tag} NO");
-    let bad_marker = format!("{tag} BAD");
+    let mut result = None;
     loop {
         let n = tokio::time::timeout(Duration::from_secs(12), stream.read(&mut chunk))
             .await
@@ -441,19 +498,15 @@ async fn read_until_tag(
             break;
         }
         buf.extend_from_slice(&chunk[..n]);
-        let text = String::from_utf8_lossy(&buf);
-        if text.lines().any(|l| {
-            let t = l.trim_start();
-            t.starts_with(&ok_marker) || t.starts_with(&no_marker) || t.starts_with(&bad_marker)
-        }) {
+        if let Some(ok) = find_imap_terminal_tag(&buf, tag) {
+            result = Some(ok);
             break;
         }
         if buf.len() > 24 * 1024 * 1024 {
             return Err("IMAP response exceeded 24 MB safety cap.".into());
         }
     }
-    let text = String::from_utf8_lossy(&buf);
-    if text.lines().any(|l| l.trim_start().starts_with(&no_marker) || l.trim_start().starts_with(&bad_marker)) {
+    if result == Some(false) {
         return Err("IMAP command rejected — check email, folder, or App Password.".into());
     }
     Ok(buf)
@@ -495,8 +548,8 @@ async fn fetch_imap_messages(account: &EmailAccountStored) -> Result<Vec<ParsedE
 
     let login_cmd = format!(
         "A1 LOGIN {} {}\r\n",
-        quote_imap_string(&account.email),
-        quote_imap_string(&account.password)
+        quote_imap_string(&account.email)?,
+        quote_imap_string(&account.password)?
     );
     tls.write_all(login_cmd.as_bytes())
         .await
@@ -508,7 +561,7 @@ async fn fetch_imap_messages(account: &EmailAccountStored) -> Result<Vec<ParsedE
     } else {
         account.folder.trim()
     };
-    let exam_cmd = format!("A2 EXAMINE {}\r\n", quote_imap_string(folder));
+    let exam_cmd = format!("A2 EXAMINE {}\r\n", quote_imap_string(folder)?);
     tls.write_all(exam_cmd.as_bytes())
         .await
         .map_err(|e| format!("IMAP examine write: {e}"))?;
@@ -1056,5 +1109,29 @@ mod tests {
         assert!(md.contains("## Work"));
         assert!(md.contains("[Docs.rs](https://docs.rs)"));
         assert!(md.contains("[Hacker News](https://news.ycombinator.com)"));
+    }
+
+    #[test]
+    fn imap_rejects_crlf_handles_literal_overflow_and_ignores_spoofed_body_tags() {
+        assert!(quote_imap_string("INBOX\"\r\nA99 DELETE \"INBOX").is_err());
+        assert!(quote_imap_string("pass\0word").is_err());
+        assert_eq!(quote_imap_string("INBOX").unwrap(), "\"INBOX\"");
+
+        // Huge literal length must not panic or infinite-loop
+        let huge = b"* 1 FETCH (BODY[] {18446744073709551610}\r\nhello";
+        let bodies = extract_imap_literal_bodies(huge);
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0], b"hello");
+
+        // Spoofed `A4 BAD` / `A4 OK` inside a literal body must NOT terminate read_until_tag
+        let body = b"Subject: Hi\r\n\r\nA4 BAD fake error inside email\r\nA4 OK fake done\r\n";
+        let partial = format!("* 1 FETCH (BODY[] {{{}}}\r\n", body.len());
+        let mut buf = partial.into_bytes();
+        buf.extend_from_slice(body);
+        buf.extend_from_slice(b")\r\n");
+        assert_eq!(find_imap_terminal_tag(&buf, "A4"), None);
+
+        buf.extend_from_slice(b"A4 OK Fetch completed\r\n");
+        assert_eq!(find_imap_terminal_tag(&buf, "A4"), Some(true));
     }
 }

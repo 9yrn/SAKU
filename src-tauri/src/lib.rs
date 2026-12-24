@@ -1256,28 +1256,14 @@ fn detect_everyday_sources() -> Vec<DetectedAppSource> {
 
 #[tauri::command]
 async fn connect_web_url(state: State<'_, AppState>, url: String) -> Result<SyncResult, String> {
-    let clean_url = url.trim();
-    if !clean_url.starts_with("http://") && !clean_url.starts_with("https://") {
-        return Err("Enter a valid http:// or https:// URL.".into());
-    }
-    let client = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(5))
-        .timeout(std::time::Duration::from_secs(10))
-        .user_agent("SAKU-Local-Clipper/0.1")
-        .build()
-        .map_err(|e| format!("HTTP client error: {e}"))?;
-    let resp = client
-        .get(clean_url)
-        .send()
-        .await
-        .map_err(|e| format!("Could not fetch URL: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("Webpage returned HTTP {}", resp.status()));
-    }
-    let html = resp
-        .text()
-        .await
-        .map_err(|e| format!("Read webpage error: {e}"))?;
+    let (fetched_url, html) = web::fetch_public_text_capped(
+        &url,
+        ingest::MAX_INGEST_BYTES,
+        10,
+        "SAKU-Local-Clipper/0.1",
+    )
+    .await?;
+    let clean_url = fetched_url.as_str();
     let (title, md) = html_to_clean_markdown(clean_url, &html);
     let slug = sanitize_filename(&title);
     let file_path = state
@@ -1876,22 +1862,13 @@ async fn sync_email_account(
 
 #[tauri::command]
 async fn connect_rss_feed(state: State<'_, AppState>, url: String) -> Result<SyncResult, String> {
-    let parsed_url = web::validate_public_web_url(&url)?;
-    let client = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(6))
-        .timeout(std::time::Duration::from_secs(12))
-        .user_agent("SAKU-Feed-Reader/0.1")
-        .build()
-        .map_err(|e| format!("HTTP client error: {e}"))?;
-    let resp = client
-        .get(parsed_url.clone())
-        .send()
-        .await
-        .map_err(|e| format!("Could not fetch feed: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("Feed returned HTTP {}", resp.status()));
-    }
-    let xml = resp.text().await.map_err(|e| format!("Read feed error: {e}"))?;
+    let (parsed_url, xml) = web::fetch_public_text_capped(
+        &url,
+        ingest::MAX_INGEST_BYTES,
+        12,
+        "SAKU-Feed-Reader/0.1",
+    )
+    .await?;
     let (title, md) = parse_feed_to_markdown(&xml, parsed_url.as_str())?;
     let (_, abs, full) =
         create_structured_vault_file(&state.vault_path, "04-apps/feeds", &title, &md)?;

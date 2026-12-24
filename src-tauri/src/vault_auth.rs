@@ -216,8 +216,11 @@ pub fn setup_passcode(
     shield_ai_when_locked: bool,
     now: i64,
 ) -> Result<VaultAuthStatus, String> {
+    if load_auth_config(conn)?.is_some_and(|c| c.enabled) {
+        require_vault_unlocked(conn, session, now)?;
+    }
     let trimmed = passcode.trim();
-    if trimmed.len() < 4 {
+    if trimmed.chars().count() < 4 {
         return Err("Passcode must be at least 4 characters.".into());
     }
     let salt = random_salt_16();
@@ -238,32 +241,24 @@ pub fn setup_passcode(
     Ok(compute_auth_status(Some(&cfg), session, now))
 }
 
-pub fn unlock_with_passcode(
-    conn: &Connection,
+fn verify_passcode_with_lockout(
+    c: &VaultAuthConfig,
     session: &mut VaultAuthSession,
     passcode: &str,
     now: i64,
-) -> Result<VaultAuthStatus, String> {
-    let cfg = load_auth_config(conn)?;
-    let Some(c) = cfg.as_ref().filter(|c| c.enabled) else {
-        return Ok(compute_auth_status(cfg.as_ref(), session, now));
-    };
-
+) -> Result<(), String> {
     if session.locked_until_unix > now {
         let wait = session.locked_until_unix - now;
         return Err(format!("Too many wrong passcodes. Try again in {wait}s."));
     }
-
     let salt = from_hex(&c.salt_hex).ok_or_else(|| "Corrupted vault salt.".to_string())?;
     let expected = from_hex(&c.hash_hex).ok_or_else(|| "Corrupted vault hash.".to_string())?;
     let candidate = pbkdf2_hmac_sha256(passcode.trim().as_bytes(), &salt, c.iterations);
 
     if constant_time_eq(&candidate, &expected) {
-        session.unlocked = true;
-        session.last_activity_unix = now;
         session.failed_attempts = 0;
         session.locked_until_unix = 0;
-        Ok(compute_auth_status(Some(c), session, now))
+        Ok(())
     } else {
         session.unlocked = false;
         session.failed_attempts = session.failed_attempts.saturating_add(1);
@@ -280,6 +275,22 @@ pub fn unlock_with_passcode(
             if left == 1 { "" } else { "s" }
         ))
     }
+}
+
+pub fn unlock_with_passcode(
+    conn: &Connection,
+    session: &mut VaultAuthSession,
+    passcode: &str,
+    now: i64,
+) -> Result<VaultAuthStatus, String> {
+    let cfg = load_auth_config(conn)?;
+    let Some(c) = cfg.as_ref().filter(|c| c.enabled) else {
+        return Ok(compute_auth_status(cfg.as_ref(), session, now));
+    };
+    verify_passcode_with_lockout(c, session, passcode, now)?;
+    session.unlocked = true;
+    session.last_activity_unix = now;
+    Ok(compute_auth_status(Some(c), session, now))
 }
 
 pub fn lock_session(session: &mut VaultAuthSession) {
@@ -311,13 +322,7 @@ pub fn disable_passcode(
 ) -> Result<VaultAuthStatus, String> {
     let cfg = load_auth_config(conn)?;
     if let Some(c) = cfg.as_ref().filter(|c| c.enabled) {
-        let salt = from_hex(&c.salt_hex).ok_or_else(|| "Corrupted vault salt.".to_string())?;
-        let expected = from_hex(&c.hash_hex).ok_or_else(|| "Corrupted vault hash.".to_string())?;
-        let candidate =
-            pbkdf2_hmac_sha256(current_passcode.trim().as_bytes(), &salt, c.iterations);
-        if !constant_time_eq(&candidate, &expected) {
-            return Err("Current passcode is incorrect.".into());
-        }
+        verify_passcode_with_lockout(c, session, current_passcode, now)?;
     }
     let cleared = VaultAuthConfig::default();
     save_auth_config(conn, &cleared)?;
@@ -347,7 +352,7 @@ pub fn should_shield_ai_vault(
     now: i64,
 ) -> bool {
     let Ok(cfg) = load_auth_config(conn) else {
-        return false;
+        return true;
     };
     let status = compute_auth_status(cfg.as_ref(), session, now);
     status.configured && status.shield_ai_when_locked && !status.unlocked
@@ -400,6 +405,37 @@ mod tests {
         assert!(disable_passcode(&conn, &mut session, "bad-pass", 1401).is_err());
         let disabled = disable_passcode(&conn, &mut session, "saku-pass-9", 1402).unwrap();
         assert!(!disabled.configured && disabled.unlocked);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn setup_requires_unlock_disable_enforces_lockout_and_rejects_short_emoji() {
+        let tmp_dir = std::env::temp_dir().join(format!("saku_vault_auth_sec_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let conn = open_db(&tmp_dir.join("auth.db")).unwrap();
+        let mut session = VaultAuthSession::default();
+
+        // Single 4-byte emoji has only 1 character -> rejected
+        assert!(setup_passcode(&conn, &mut session, "🔑", 15, true, 1000).is_err());
+
+        // Set valid passcode and lock
+        setup_passcode(&conn, &mut session, "saku-pass-9", 15, true, 1000).unwrap();
+        lock_session(&mut session);
+
+        // Overwriting passcode while locked MUST fail
+        assert!(setup_passcode(&conn, &mut session, "1234", 15, false, 1001).is_err());
+        assert!(require_vault_unlocked(&conn, &mut session, 1002).is_err());
+
+        // disable_passcode enforces MAX_FAILED_ATTEMPTS lockout
+        for i in 0..MAX_FAILED_ATTEMPTS {
+            assert!(disable_passcode(&conn, &mut session, "wrong", 1003 + i as i64).is_err());
+        }
+        assert!(disable_passcode(&conn, &mut session, "saku-pass-9", 1010).is_err());
+
+        // Valid unlock succeeds after cooldown
+        assert!(unlock_with_passcode(&conn, &mut session, "saku-pass-9", 1045).unwrap().unlocked);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

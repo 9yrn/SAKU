@@ -315,11 +315,22 @@ async fn post_mcp_http_rpc(
     body: Value,
 ) -> Result<Value, String> {
     let valid = validate_mcp_http_url(url)?;
-    let client = reqwest::Client::builder()
+    let parsed = reqwest::Url::parse(&valid).map_err(|e| format!("Invalid MCP URL: {e}"))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "MCP URL missing host.".to_string())?
+        .trim_matches(['[', ']'])
+        .to_string();
+    let is_loopback = matches!(host.to_ascii_lowercase().as_str(), "127.0.0.1" | "localhost" | "::1");
+    let mut builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(MCP_TIMEOUT_SECS))
-        .build()
-        .map_err(|e| format!("mcp http client: {e}"))?;
+        .redirect(reqwest::redirect::Policy::none());
+    if !is_loopback {
+        let (_, addrs) = crate::web::resolve_and_validate_public_url(&valid).await?;
+        builder = builder.resolve_to_addrs(&host, &addrs);
+    }
+    let client = builder.build().map_err(|e| format!("mcp http client: {e}"))?;
     let mut req = client
         .post(&valid)
         .header("Accept", "application/json, text/event-stream")
@@ -327,14 +338,25 @@ async fn post_mcp_http_rpc(
     if let Some(t) = token.map(str::trim).filter(|s| !s.is_empty()) {
         req = req.bearer_auth(t);
     }
-    let resp = req
+    let mut resp = req
         .send()
         .await
         .map_err(|e| format!("MCP HTTP request failed: {e}"))?;
     if !resp.status().is_success() {
         return Err(format!("MCP HTTP error {}", resp.status()));
     }
-    let raw = resp.text().await.map_err(|e| format!("read mcp response: {e}"))?;
+    const MAX_MCP_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+    if resp.content_length().is_some_and(|n| n as usize > MAX_MCP_RESPONSE_BYTES) {
+        return Err("MCP response exceeded 2 MB safety cap.".into());
+    }
+    let mut raw_bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("read mcp response: {e}"))? {
+        if raw_bytes.len() + chunk.len() > MAX_MCP_RESPONSE_BYTES {
+            return Err("MCP response exceeded 2 MB safety cap.".into());
+        }
+        raw_bytes.extend_from_slice(&chunk);
+    }
+    let raw = String::from_utf8_lossy(&raw_bytes);
     let json_text = raw
         .lines()
         .find_map(|l| l.trim().strip_prefix("data:").map(str::trim))

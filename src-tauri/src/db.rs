@@ -791,7 +791,7 @@ fn strip_filler_prefixes(raw: &str) -> String {
     let mut current = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut saw_greeting = false;
     loop {
-        let lower = current.to_lowercase();
+        let lower = current.to_ascii_lowercase();
         let mut matched_len = None;
         for pat in FILLERS {
             if lower.starts_with(pat) {
@@ -1792,5 +1792,12 @@ mod tests {
         let hi = listed.iter().find(|c| c.id == "legacy-hi").unwrap();
         assert_eq!(hi.message_count, 2);
         assert!(!hi.summary.is_empty());
+    }
+
+    #[test]
+    fn strip_filler_prefixes_handles_unicode_case_length_changes() {
+        // Turkish capital dotted I and Kelvin sign change UTF-8 byte length under `.to_lowercase()`
+        assert_eq!(strip_filler_prefixes("İ test"), "İ test");
+        assert_eq!(strip_filler_prefixes("300K"), "300K");
     }
 }
