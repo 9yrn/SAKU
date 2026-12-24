@@ -152,13 +152,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }).catch(() => {});
     api.getSemanticEmbeddingStatus?.().then(setSemanticStatus).catch(() => {});
     api.listMcpServers?.().then(setMcpServers).catch(() => {});
+    let disposed = false;
     let unlisten: (() => void) | undefined;
     api.onLocalRuntimeProgress?.((ev) => {
-      setLocalProgress(ev);
+      if (!disposed) setLocalProgress(ev);
     }).then((fn) => {
-      unlisten = fn;
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
     }).catch(() => {});
     return () => {
+      disposed = true;
       unlisten?.();
     };
   }, []);

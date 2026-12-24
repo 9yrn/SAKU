@@ -30,7 +30,7 @@ export function useSmoothStream(targetText: string, active: boolean, reducedMoti
   }, [targetText, active, reducedMotion]);
 
   useEffect(() => {
-    if (reducedMotion || !active) {
+    if (reducedMotion || !active || displayedLenRef.current >= targetText.length) {
       return;
     }
 
@@ -65,16 +65,17 @@ export function useSmoothStream(targetText: string, active: boolean, reducedMoti
           displayedLenRef.current = nextLen;
           setDisplayed(target.slice(0, nextLen));
         }
+        if (displayedLenRef.current < target.length) {
+          rafId = window.requestAnimationFrame(tick);
+        }
       }
-
-      rafId = window.requestAnimationFrame(tick);
     };
 
     rafId = window.requestAnimationFrame(tick);
     return () => {
       if (rafId) window.cancelAnimationFrame(rafId);
     };
-  }, [active, reducedMotion]);
+  }, [targetText, active, reducedMotion]);
 
   return reducedMotion || !active ? targetText : displayed;
 }

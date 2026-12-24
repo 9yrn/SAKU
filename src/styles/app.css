@@ -1890,7 +1890,7 @@ select:disabled {
     min-height: 44px;
     padding: 0 8px;
   }
-  .dock-item span {
+  .dock-item .fluid-tab-label {
     display: none;
   }
 }

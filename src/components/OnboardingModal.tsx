@@ -24,6 +24,7 @@ interface OnboardingModalProps {
     baseUrl?: string,
   ) => Promise<VerifyProviderResult>;
   onSelectProviderModel: (provider: ProviderId, model: string) => Promise<void>;
+  onRoutingUpdated?: (next: RoutingConfig) => void;
   onPickFolder: () => Promise<void>;
   onAddStarterNote: () => Promise<void>;
   onSaveProfileContext?: (profile: UserProfileContext, userName: string) => Promise<void>;
@@ -48,6 +49,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
   routing,
   onVerifyProvider,
   onSelectProviderModel,
+  onRoutingUpdated,
   onPickFolder,
   onAddStarterNote,
   onSaveProfileContext,
@@ -359,7 +361,11 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                           try {
                             const res = await api.setupLocalModel(rec);
                             setLocalStatus(res.status);
-                            await onSelectProviderModel("local", rec);
+                            if (onRoutingUpdated && res.routing) {
+                              onRoutingUpdated(res.routing);
+                            } else {
+                              await onSelectProviderModel("local", rec);
+                            }
                             setProviderFeedback({
                               kind: "success",
                               text: `Built-in Local AI ready (${rec}).`,

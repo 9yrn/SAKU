@@ -11,6 +11,7 @@ import {
 import { useSmoothStream } from "../hooks/useSmoothStream";
 import { applyThemeCssVars, resolveTheme } from "../themes/presets";
 import {
+  DEFAULT_AVATAR_CUSTOMIZATIONS,
   DEFAULT_UI_PREFS,
   type AvatarId,
   type BehaviorConfig,
@@ -58,7 +59,16 @@ export const QuickSakuWindow: React.FC = () => {
     api
       .getBootstrap()
       .then((boot) => {
-        const merged: UiPrefs = { ...DEFAULT_UI_PREFS, ...boot.ui_prefs };
+        const rawPrefs = boot.ui_prefs ?? {};
+        const merged: UiPrefs = {
+          ...DEFAULT_UI_PREFS,
+          ...rawPrefs,
+          default_avatar: normalizeAvatarId(rawPrefs.default_avatar ?? DEFAULT_UI_PREFS.default_avatar),
+          avatar_customizations: {
+            ...DEFAULT_AVATAR_CUSTOMIZATIONS,
+            ...(rawPrefs.avatar_customizations ?? {}),
+          },
+        };
         setUiPrefs(merged);
         setBehavior(boot.behavior);
         setRouting(boot.routing);

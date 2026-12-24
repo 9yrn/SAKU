@@ -672,12 +672,16 @@ export const App: React.FC = () => {
     }
   };
 
-  const sendInPane = async (paneId: string, prompt: string) => {
+  const sendInPane = async (
+    paneId: string,
+    prompt: string,
+    overrides?: { behavior?: BehaviorConfig; avatarId?: AvatarId; docIds?: number[] },
+  ) => {
     const isAuto = paneId === "auto";
     const target = isAuto
       ? autoPaneRef.current
       : panesRef.current.find((p) => p.paneId === paneId);
-    if (!target) return;
+    if (!target || target.sending) return;
 
     setView("workspace");
     if (uiPrefs.workspace_layout === "tabs") {
@@ -685,6 +689,7 @@ export const App: React.FC = () => {
     }
 
     const convId = target.conversationId;
+    const effectiveBehavior = overrides?.behavior ?? target.behavior;
     const optimisticUser: ChatMessage = {
       id: Date.now() + Math.floor(Math.random() * 1000),
       conversation_id: convId,
@@ -696,6 +701,8 @@ export const App: React.FC = () => {
 
     updateSingleOrMultiPane(paneId, (p) => ({
       ...p,
+      ...(overrides?.avatarId ? { avatarId: overrides.avatarId } : {}),
+      ...(overrides?.behavior ? { behavior: overrides.behavior } : {}),
       sending: true,
       verifying: false,
       searchingWeb: false,
@@ -708,14 +715,15 @@ export const App: React.FC = () => {
       messages: [...p.messages, optimisticUser],
     }));
 
+    const effectiveDocIds = overrides?.docIds ?? selectedDocIds;
     const contextScope: ContextScope = {
-      doc_ids: selectedDocIds.length > 0 ? selectedDocIds : undefined,
+      doc_ids: effectiveDocIds.length > 0 ? effectiveDocIds : undefined,
       folders: selectedFolders.length > 0 ? selectedFolders : undefined,
       shared_notes: sharedNotes,
     };
 
     try {
-      const saved = await api.sendChatMessage(convId, prompt, target.behavior, {
+      const saved = await api.sendChatMessage(convId, prompt, effectiveBehavior, {
         providerOverride: target.providerOverride || routingRef.current.default_provider,
         modelOverride: target.modelOverride || routingRef.current.default_model,
         contextScope,
@@ -725,19 +733,22 @@ export const App: React.FC = () => {
         verifyPass: target.verifyPass,
         webMode: target.webMode ?? "auto",
       });
-      updateSingleOrMultiPane(paneId, (p) => ({
-        ...p,
-        sending: false,
-        verifying: false,
-        searchingWeb: false,
-        avatarState: "idle",
-        streamingText: "",
-        streamingCitations: [],
-        streamingCollabTurns: [],
-        assignedAgentId: null,
-        assignedReason: null,
-        messages: [...p.messages, saved],
-      }));
+      updateSingleOrMultiPane(paneId, (p) => {
+        if (p.conversationId !== convId) return p;
+        return {
+          ...p,
+          sending: false,
+          verifying: false,
+          searchingWeb: false,
+          avatarState: "idle",
+          streamingText: "",
+          streamingCitations: [],
+          streamingCollabTurns: [],
+          assignedAgentId: null,
+          assignedReason: null,
+          messages: [...p.messages, saved],
+        };
+      });
       const boot = await api.getBootstrap();
       setConversations(boot.conversations);
       setStats(boot.stats);
@@ -745,13 +756,16 @@ export const App: React.FC = () => {
       if (boot.agent_growth) setAgentGrowth(boot.agent_growth);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      updateSingleOrMultiPane(paneId, (p) => ({
-        ...p,
-        sending: false,
-        verifying: false,
-        avatarState: "error",
-        errorMsg: msg,
-      }));
+      updateSingleOrMultiPane(paneId, (p) => {
+        if (p.conversationId !== convId) return p;
+        return {
+          ...p,
+          sending: false,
+          verifying: false,
+          avatarState: "error",
+          errorMsg: msg,
+        };
+      });
     }
   };
 
@@ -808,6 +822,9 @@ export const App: React.FC = () => {
         for (const f of Array.from(files)) {
           const ext = f.name.split(".").pop()?.toLowerCase() ?? "txt";
           if (ext === "pdf") {
+            if (f.size > 10 * 1024 * 1024) {
+              throw new Error(`${f.name} exceeds the 10 MB upload limit.`);
+            }
             const bytes = Array.from(new Uint8Array(await f.arrayBuffer()));
             const res = await api.ingestDropboxBytes(f.name, "pdf", bytes);
             setStats(res.stats);
@@ -1059,14 +1076,14 @@ export const App: React.FC = () => {
                     void sendInPane("auto", prompt);
                   }}
                   onQuickFriendAsk={(avatarId, prompt) => {
-                    if (panes[0]) {
-                      updateSingleOrMultiPane(panes[0].paneId, (p) => ({
-                        ...p,
+                    const targetPane = panesRef.current[0] ?? panes[0];
+                    if (targetPane) {
+                      const nextBehavior = applyFriendToBehavior(targetPane.behavior, avatarId);
+                      setActiveTabId(targetPane.paneId);
+                      void sendInPane(targetPane.paneId, prompt, {
                         avatarId,
-                        behavior: applyFriendToBehavior(p.behavior, avatarId),
-                      }));
-                      setActiveTabId(panes[0].paneId);
-                      void sendInPane(panes[0].paneId, prompt);
+                        behavior: nextBehavior,
+                      });
                     }
                   }}
                   onOpenFriendChat={openFriendChat}
@@ -1166,6 +1183,9 @@ export const App: React.FC = () => {
                   updateSingleOrMultiPane(paneId, (p) => ({
                     ...p,
                     conversationId: crypto.randomUUID(),
+                    sending: false,
+                    verifying: false,
+                    searchingWeb: false,
                     messages: [],
                     streamingText: "",
                     streamingCitations: [],
@@ -1200,6 +1220,12 @@ export const App: React.FC = () => {
                   updateSingleOrMultiPane(paneId, (p) => ({
                     ...p,
                     conversationId: convId,
+                    sending: false,
+                    verifying: false,
+                    searchingWeb: false,
+                    streamingText: "",
+                    streamingCitations: [],
+                    streamingCollabTurns: [],
                     messages: msgs,
                     errorMsg: null,
                   }));
@@ -1532,6 +1558,13 @@ export const App: React.FC = () => {
             uiPrefs={uiPrefs}
             routing={routing}
             onVerifyProvider={handleVerifyProvider}
+            onRoutingUpdated={(next) => {
+              applyRoutingUpdate(
+                next,
+                next.default_provider,
+                next.selected_models?.[next.default_provider] || next.default_model,
+              );
+            }}
             onSelectProviderModel={async (provider, model) => {
               const cur = routingRef.current;
               const next: RoutingConfig = {
@@ -1757,14 +1790,17 @@ export const App: React.FC = () => {
                           style={{ padding: "0.25rem 0.6rem", fontSize: "0.75rem" }}
                           onClick={() => {
                             setSearchOpen(false);
-                            setSelectedDocIds((prev) =>
-                              prev.includes(r.doc_id) ? prev : [...prev, r.doc_id],
-                            );
-                            if (panes[0]) {
-                              setActiveTabId(panes[0].paneId);
+                            const nextDocIds = selectedDocIds.includes(r.doc_id)
+                              ? selectedDocIds
+                              : [...selectedDocIds, r.doc_id];
+                            setSelectedDocIds(nextDocIds);
+                            const targetPane = panesRef.current[0] ?? panes[0];
+                            if (targetPane) {
+                              setActiveTabId(targetPane.paneId);
                               void sendInPane(
-                                panes[0].paneId,
+                                targetPane.paneId,
                                 `Summarize "${r.doc_title}" (${r.heading}) and highlight key takeaways.`,
+                                { docIds: nextDocIds },
                               );
                             }
                           }}

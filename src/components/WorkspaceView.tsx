@@ -1244,6 +1244,7 @@ const PaneStream: React.FC<PaneStreamProps> = ({
   onRateMessage,
   onSendStarter,
 }) => {
+  const streamRef = useRef<HTMLDivElement | null>(null);
   const endRef = useRef<HTMLDivElement | null>(null);
   const smoothText = useSmoothStream(pane.streamingText, pane.sending, reducedMotion);
   const [cycleIdx, setCycleIdx] = useState(0);
@@ -1261,13 +1262,15 @@ const PaneStream: React.FC<PaneStreamProps> = ({
   }, [pane.sending, isAuto, pane.assignedAgentId]);
 
   useEffect(() => {
-    if (typeof endRef.current?.scrollIntoView === "function") {
-      endRef.current.scrollIntoView({ behavior: reducedMotion ? "auto" : "smooth" });
+    const el = streamRef.current;
+    const nearBottom = !el || el.scrollHeight - el.scrollTop - el.clientHeight < 140;
+    if (nearBottom && typeof endRef.current?.scrollIntoView === "function") {
+      endRef.current.scrollIntoView({ behavior: pane.sending || reducedMotion ? "auto" : "smooth" });
     }
-  }, [pane.messages.length, smoothText, reducedMotion]);
+  }, [pane.messages.length, smoothText, pane.sending, reducedMotion]);
 
   return (
-    <div className="chat-stream">
+    <div ref={streamRef} className="chat-stream">
       {pane.messages.length === 0 && !pane.streamingText && (
         <div className="chat-empty">
           {!isAuto && (

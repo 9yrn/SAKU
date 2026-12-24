@@ -51,7 +51,7 @@ function renderInline(
   });
 }
 
-export const MarkdownMessage: React.FC<MarkdownMessageProps> = ({ text, citations }) => {
+export const MarkdownMessage: React.FC<MarkdownMessageProps> = React.memo(({ text, citations }) => {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [copiedBlock, setCopiedBlock] = useState<number | null>(null);
   const byId = new Map(citations.map((c) => [c.citation_id, c]));
@@ -209,4 +209,4 @@ export const MarkdownMessage: React.FC<MarkdownMessageProps> = ({ text, citation
       )}
     </div>
   );
-};
+});

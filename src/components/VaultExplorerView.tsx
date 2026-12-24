@@ -236,6 +236,9 @@ export const VaultExplorerView: React.FC<VaultExplorerViewProps> = ({
     let lastRel = "";
     try {
       for (const file of Array.from(files)) {
+        if (file.size > 10 * 1024 * 1024) {
+          throw new Error(`${file.name} exceeds the 10 MB upload limit.`);
+        }
         const bytes = Array.from(new Uint8Array(await file.arrayBuffer()));
         const [rel] = await api.vaultUploadBytes(targetFolder, file.name, bytes);
         lastRel = rel;
