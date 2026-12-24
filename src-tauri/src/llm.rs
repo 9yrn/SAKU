@@ -1409,38 +1409,6 @@ fn build_ollama_chat_payload(
     payload
 }
 
-pub async fn stream_llm_reply(
-    app: &AppHandle,
-    conversation_id: &str,
-    routing: &RoutingConfig,
-    behavior: &BehaviorConfig,
-    api_key: Option<&str>,
-    history: &[ChatMessage],
-    citations: &[Citation],
-    provider_override: Option<&str>,
-    model_override: Option<&str>,
-    shared_notes: &[SharedNote],
-    growth: Option<&AgentGrowth>,
-) -> Result<String, String> {
-    run_llm_completion(
-        app,
-        conversation_id,
-        routing,
-        behavior,
-        api_key,
-        history,
-        citations,
-        provider_override,
-        model_override,
-        shared_notes,
-        growth,
-        false,
-        &[],
-        true,
-    )
-    .await
-}
-
 pub async fn run_llm_completion(
     app: &AppHandle,
     conversation_id: &str,

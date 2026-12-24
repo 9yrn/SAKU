@@ -254,7 +254,11 @@ async fn add_watched_folder(
     let (indexed, skipped) = sync_folder(&state.db_path, &canonical, Some(&ollama_url)).await?;
     reload_watcher(&state);
 
-    let conn = open_db_fast(&state.db_path)?;
+    sync_result_from_db(&state.db_path, indexed, skipped)
+}
+
+fn sync_result_from_db(db_path: &std::path::Path, indexed: usize, skipped: usize) -> Result<SyncResult, String> {
+    let conn = open_db_fast(db_path)?;
     Ok(SyncResult {
         indexed,
         skipped,

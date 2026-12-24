@@ -1439,10 +1439,6 @@ pub fn delete_agent_memory(
     Ok(current)
 }
 
-pub fn get_bootstrap_state(conn: &Connection) -> Result<BootstrapState, String> {
-    get_bootstrap_state_with_vault(conn, "")
-}
-
 pub fn get_bootstrap_state_with_vault(
     conn: &Connection,
     vault_path: &str,

@@ -1,5 +1,5 @@
 use crate::db::{normalize_avatar_id, now_unix, set_setting};
-use crate::search::{decode_f32_blob, encode_f32_blob, hash_embed};
+use crate::search::{cosine_sim_bytes, encode_f32_blob, hash_embed};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -154,28 +154,6 @@ pub fn token_jaccard(a: &str, b: &str) -> f64 {
     }
 }
 
-fn cosine_sim(a: &[f32], b: &[f32]) -> f64 {
-    if a.len() != b.len() || a.is_empty() {
-        return 0.0;
-    }
-    let mut dot = 0.0f64;
-    let mut na = 0.0f64;
-    let mut nb = 0.0f64;
-    for i in 0..a.len() {
-        let x = a[i] as f64;
-        let y = b[i] as f64;
-        dot += x * y;
-        na += x * x;
-        nb += y * y;
-    }
-    let denom = na.sqrt() * nb.sqrt();
-    if denom == 0.0 {
-        0.0
-    } else {
-        (dot / denom).clamp(0.0, 1.0)
-    }
-}
-
 fn next_id(prefix: &str, now: i64, salt: usize) -> String {
     format!("{prefix}-{now}-{salt}")
 }
@@ -290,8 +268,8 @@ pub fn retrieve_similar_exemplars(
         .query_map(params![norm], |r| {
             let ptxt: String = r.get(2)?;
             let blob: Vec<u8> = r.get(5)?;
-            let vec = decode_f32_blob(&blob);
-            let sim = 0.65 * cosine_sim(&qvec, &vec) + 0.35 * token_jaccard(prompt, &ptxt);
+            let sim = 0.65 * (cosine_sim_bytes(&qvec, &blob).clamp(0.0, 1.0) as f64)
+                + 0.35 * token_jaccard(prompt, &ptxt);
             Ok(SavedExemplar {
                 id: r.get(0)?,
                 avatar_id: r.get(1)?,

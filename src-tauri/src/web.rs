@@ -749,10 +749,6 @@ pub async fn gather_web_citations_with_key(
     }
 }
 
-pub async fn gather_web_citations(prompt: &str, mode: &str) -> Vec<Citation> {
-    gather_web_citations_with_key(prompt, mode, None).await
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

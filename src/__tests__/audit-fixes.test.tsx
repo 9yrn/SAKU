@@ -156,6 +156,7 @@ describe("Audit Fixes — Onboarding, Stale Refs, Streaming Races, Listener Clea
       if (next) fireEvent.click(next);
     }
     fireEvent.click(screen.getByRole("tab", { name: /Built-in Local AI/i }));
+    await screen.findByText(/16 GB RAM detected/i);
     fireEvent.click(screen.getByRole("button", { name: /Install & Enable Built-in AI/i }));
 
     await waitFor(() => expect(mockApi.setupLocalModel).toHaveBeenCalledWith("qwen3-8b-q4"));
