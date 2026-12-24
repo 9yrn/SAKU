@@ -210,13 +210,12 @@ pub fn model_priority_key(provider: &str, id: &str) -> (u8, String) {
 }
 
 fn is_dated_snapshot_duplicate(id: &str, all_ids: &HashSet<&str>) -> bool {
-    // Match trailing -YYYY-MM-DD (11 bytes)
+    // Match trailing ASCII `-YYYY-MM-DD` (11 bytes) before slicing `&str`.
     let bytes = id.as_bytes();
     if bytes.len() <= 11 {
         return false;
     }
-    let tail = &id[bytes.len() - 11..];
-    let t = tail.as_bytes();
+    let t = &bytes[bytes.len() - 11..];
     if t[0] == b'-'
         && t[1..5].iter().all(|b| b.is_ascii_digit())
         && t[5] == b'-'
@@ -1180,6 +1179,21 @@ pub fn select_epoch_history(all_msgs: &[ChatMessage], max_msgs: usize) -> Vec<Ch
     out
 }
 
+/// Merges consecutive same-role messages so strict chat templates (e.g. llama-server / Qwen3)
+/// always receive alternating `user`/`assistant` turns while preserving KV-cache epoch prefixes.
+pub fn coalesce_same_role_turns(turns: Vec<(String, String)>) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::with_capacity(turns.len());
+    for (role, content) in turns {
+        if let Some(prev) = out.last_mut().filter(|(r, _)| r == &role) {
+            prev.1.push_str("\n\n");
+            prev.1.push_str(&content);
+        } else {
+            out.push((role, content));
+        }
+    }
+    out
+}
+
 pub fn build_anthropic_system_blocks(static_prefix: &str, dynamic_context: &str) -> serde_json::Value {
     let mut blocks = vec![serde_json::json!({
         "type": "text",
@@ -1560,6 +1574,7 @@ pub async fn run_llm_turn_with_tools(
     for (role, content) in extra_messages {
         turn_msgs.push((role.clone(), content.clone()));
     }
+    let turn_msgs = coalesce_same_role_turns(turn_msgs);
     let temperature = derived_temperature(behavior);
     let max_tokens = derived_max_tokens(behavior);
 
@@ -1617,7 +1632,7 @@ pub async fn run_llm_turn_with_tools(
             }
 
             let mut stream = resp.bytes_stream();
-            let mut buf = String::new();
+            let mut raw_buf: Vec<u8> = Vec::new();
             let mut handle_ollama_line = |line: &str| -> bool {
                 if let Ok(parsed) = serde_json::from_str::<OllamaChatChunk>(line) {
                     if let Some(msg) = parsed.message {
@@ -1657,17 +1672,25 @@ pub async fn run_llm_turn_with_tools(
             };
             while let Some(chunk) = stream.next().await {
                 let bytes = chunk.map_err(|e| format!("stream error: {e}"))?;
-                buf.push_str(&String::from_utf8_lossy(&bytes));
-                while let Some(pos) = buf.find('\n') {
-                    let line = buf[..pos].trim().to_string();
-                    buf.drain(..=pos);
-                    if !line.is_empty() && handle_ollama_line(&line) {
+                raw_buf.extend_from_slice(&bytes);
+                let mut done = false;
+                for line in drain_utf8_lines(&mut raw_buf) {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() && handle_ollama_line(trimmed) {
+                        done = true;
                         break;
                     }
                 }
+                if done {
+                    break;
+                }
             }
-            if !buf.trim().is_empty() {
-                handle_ollama_line(buf.trim());
+            if !raw_buf.is_empty() {
+                let rem = String::from_utf8_lossy(&raw_buf);
+                let trimmed = rem.trim();
+                if !trimmed.is_empty() {
+                    handle_ollama_line(trimmed);
+                }
             }
         }
         "openai" => {
@@ -1912,6 +1935,50 @@ pub async fn run_llm_turn_with_tools(
     })
 }
 
+fn is_openai_reasoning_model(model: &str) -> bool {
+    let low = model.trim().to_ascii_lowercase();
+    low.starts_with("o1")
+        || low.starts_with("o3")
+        || low.starts_with("o4")
+        || low.starts_with("gpt-5")
+}
+
+pub fn build_openai_chat_body(
+    model: &str,
+    static_prefix: &str,
+    turn_msgs: &[(String, String)],
+    temperature: f32,
+    max_tokens: u32,
+    tools: &[crate::tools::ToolSpec],
+) -> serde_json::Value {
+    let mut msgs = vec![serde_json::json!({ "role": "system", "content": static_prefix })];
+    for (role, content) in turn_msgs {
+        msgs.push(serde_json::json!({ "role": role, "content": content }));
+    }
+    let mut body_json = if is_openai_reasoning_model(model) {
+        serde_json::json!({
+            "model": model,
+            "messages": msgs,
+            "max_completion_tokens": max_tokens,
+            "stream": true
+        })
+    } else {
+        serde_json::json!({
+            "model": model,
+            "messages": msgs,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "stream": true
+        })
+    };
+    if !tools.is_empty() {
+        if let Some(obj) = body_json.as_object_mut() {
+            obj.insert("tools".into(), serde_json::json!(crate::tools::to_openai_tools(tools)));
+        }
+    }
+    body_json
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn stream_openai_compatible(
     client: &reqwest::Client,
@@ -1929,22 +1996,7 @@ async fn stream_openai_compatible(
     tools: &[crate::tools::ToolSpec],
 ) -> Result<LlmTurnOutcome, String> {
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
-    let mut msgs = vec![serde_json::json!({ "role": "system", "content": static_prefix })];
-    for (role, content) in turn_msgs {
-        msgs.push(serde_json::json!({ "role": role, "content": content }));
-    }
-    let mut body_json = serde_json::json!({
-        "model": model,
-        "messages": msgs,
-        "temperature": temperature,
-        "max_tokens": max_tokens,
-        "stream": true
-    });
-    if !tools.is_empty() {
-        if let Some(obj) = body_json.as_object_mut() {
-            obj.insert("tools".into(), serde_json::json!(crate::tools::to_openai_tools(tools)));
-        }
-    }
+    let body_json = build_openai_chat_body(model, static_prefix, turn_msgs, temperature, max_tokens, tools);
     let mut req = client.post(&url);
     if let Some(key) = api_key {
         req = req.bearer_auth(key);
@@ -2029,18 +2081,29 @@ async fn stream_openai_compatible(
     })
 }
 
+/// Buffers raw bytes until `\n` (0x0A never appears inside multi-byte UTF-8) before decoding.
+fn drain_utf8_lines(raw_buf: &mut Vec<u8>) -> Vec<String> {
+    let mut lines = Vec::new();
+    while let Some(pos) = raw_buf.iter().position(|&b| b == b'\n') {
+        let line_bytes: Vec<u8> = raw_buf.drain(..=pos).collect();
+        let trimmed = String::from_utf8_lossy(&line_bytes[..line_bytes.len() - 1])
+            .trim()
+            .to_string();
+        lines.push(trimmed);
+    }
+    lines
+}
+
 async fn stream_sse_lines<F>(resp: reqwest::Response, mut on_data: F) -> Result<(), String>
 where
     F: FnMut(&str),
 {
     let mut stream = resp.bytes_stream();
-    let mut buf = String::new();
+    let mut raw_buf = Vec::new();
     while let Some(chunk) = stream.next().await {
         let bytes = chunk.map_err(|e| format!("SSE stream error: {e}"))?;
-        buf.push_str(&String::from_utf8_lossy(&bytes));
-        while let Some(pos) = buf.find('\n') {
-            let line = buf[..pos].trim().to_string();
-            buf.drain(..=pos);
+        raw_buf.extend_from_slice(&bytes);
+        for line in drain_utf8_lines(&mut raw_buf) {
             if let Some(data) = line.strip_prefix("data:") {
                 let payload = data.trim();
                 if !payload.is_empty() {
@@ -2049,7 +2112,8 @@ where
             }
         }
     }
-    if let Some(data) = buf.trim().strip_prefix("data:") {
+    let tail = String::from_utf8_lossy(&raw_buf);
+    if let Some(data) = tail.trim().strip_prefix("data:") {
         let payload = data.trim();
         if !payload.is_empty() {
             on_data(payload);
@@ -2910,5 +2974,74 @@ mod tests {
             attach_turn_context_to_history_for_agent(&hist, "<voice_anchor>Ren</voice_anchor>", Some("ren"));
         assert!(attached[1].1.contains("[Earlier reply by Nori — different teammate voice]:"));
         assert_eq!(attached[2].1, "Bold hook here.");
+    }
+
+    #[test]
+    fn openai_reasoning_models_use_max_completion_tokens_and_omit_temperature() {
+        let msgs = vec![("user".to_string(), "hi".to_string())];
+        for model in ["o1", "o3-mini", "o4-mini", "gpt-5", "gpt-5-mini"] {
+            let body = build_openai_chat_body(model, "sys", &msgs, 0.45, 512, &[]);
+            assert_eq!(body["max_completion_tokens"], 512, "model {model}");
+            assert!(body.get("max_tokens").is_none(), "model {model}");
+            assert!(body.get("temperature").is_none(), "model {model}");
+        }
+        let body_4o = build_openai_chat_body("gpt-4o-mini", "sys", &msgs, 0.45, 512, &[]);
+        assert_eq!(body_4o["max_tokens"], 512);
+        assert!((body_4o["temperature"].as_f64().unwrap() - 0.45).abs() < 1e-6);
+    }
+
+    #[test]
+    fn drain_utf8_lines_preserves_multibyte_chars_split_across_chunks() {
+        let raw = "data: 🚀—日本語\ndata: done\n";
+        let bytes = raw.as_bytes();
+        let mut buf = Vec::new();
+        let mut out = Vec::new();
+        // Feed 1 byte at a time so every multi-byte UTF-8 sequence splits across chunks
+        for &b in bytes {
+            buf.push(b);
+            out.extend(drain_utf8_lines(&mut buf));
+        }
+        assert_eq!(out, vec!["data: 🚀—日本語", "data: done"]);
+        assert!(out.iter().all(|l| !l.contains('\u{FFFD}')));
+    }
+
+    #[test]
+    fn select_epoch_history_never_emits_consecutive_user_roles() {
+        let mk = |i: usize, role: &str| ChatMessage {
+            id: i as i64,
+            conversation_id: "c1".into(),
+            role: role.into(),
+            content: format!("msg {i}"),
+            citations: vec![],
+            created_at: i as i64,
+            agent_id: None,
+            route_reason: None,
+            collab_turns: vec![],
+            vault_actions: vec![],
+        };
+        for total in [5, 7, 9, 11, 15, 19] {
+            let msgs: Vec<ChatMessage> = (0..total)
+                .map(|i| mk(i, if i % 2 == 0 { "user" } else { "assistant" }))
+                .collect();
+            let selected = select_epoch_history(&msgs, 6);
+            let raw_turns: Vec<(String, String)> =
+                selected.into_iter().map(|m| (m.role, m.content)).collect();
+            let alternated = coalesce_same_role_turns(raw_turns);
+            for w in alternated.windows(2) {
+                assert_ne!(
+                    w[0].0, w[1].0,
+                    "consecutive {} roles for total={total}",
+                    w[0].0
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn is_dated_snapshot_duplicate_handles_non_ascii_without_panicking() {
+        let all: HashSet<&str> = ["model"].into_iter().collect();
+        assert!(!is_dated_snapshot_duplicate("módel-🚀-test", &all));
+        assert!(!is_dated_snapshot_duplicate("abééééé-2025", &all));
+        assert!(is_dated_snapshot_duplicate("model-2025-01-15", &all));
     }
 }

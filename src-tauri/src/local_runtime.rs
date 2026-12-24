@@ -221,11 +221,70 @@ fn platform_asset_keywords() -> &'static [&'static str] {
     }
 }
 
+pub fn validate_archive_basename(name: &str) -> Result<String, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.contains(['/', '\\', '\0']) {
+        return Err(format!("Unsafe archive filename: {name}"));
+    }
+    let mut comps = Path::new(trimmed).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(trimmed.to_string()),
+        _ => Err(format!("Unsafe archive filename: {name}")),
+    }
+}
+
+pub fn parse_sha256_digest(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim().trim_matches('"');
+    let hex = s
+        .strip_prefix("sha256:")
+        .or_else(|| s.strip_prefix("SHA256:"))
+        .unwrap_or(s);
+    if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(hex.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+pub fn extract_zip_safely(archive_path: &Path, stage_dir: &Path, max_total_bytes: u64) -> Result<(), String> {
+    let file = std::fs::File::open(archive_path).map_err(|e| format!("open zip: {e}"))?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("read zip: {e}"))?;
+    let mut total_written = 0_u64;
+    for i in 0..archive.len() {
+        let entry = archive.by_index(i).map_err(|e| format!("zip entry: {e}"))?;
+        let Some(enclosed) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
+            continue;
+        };
+        let target = stage_dir.join(enclosed);
+        if entry.is_dir() {
+            let _ = std::fs::create_dir_all(&target);
+            continue;
+        }
+        if let Some(parent) = target.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let remaining = max_total_bytes.saturating_sub(total_written);
+        let mut f = std::fs::File::create(&target).map_err(|e| format!("create extracted: {e}"))?;
+        let mut limited = entry.take(remaining.saturating_add(1));
+        let n = std::io::copy(&mut limited, &mut f).map_err(|e| format!("extract entry: {e}"))?;
+        total_written = total_written.saturating_add(n);
+        if total_written > max_total_bytes {
+            let _ = std::fs::remove_file(&target);
+            return Err("Archive exceeded maximum decompressed size limit.".into());
+        }
+    }
+    Ok(())
+}
+
 fn find_extracted_file(root: &Path, filename: &str) -> Option<PathBuf> {
     let entries = std::fs::read_dir(root).ok()?;
     for entry in entries.flatten() {
         let p = entry.path();
-        if p.is_dir() {
+        let meta = std::fs::symlink_metadata(&p).ok()?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
             if let Some(found) = find_extracted_file(&p, filename) {
                 return Some(found);
             }
@@ -282,7 +341,7 @@ pub async fn install_llama_server_binary(
         .and_then(|v| v.as_array())
         .ok_or_else(|| "No release assets returned for llama.cpp".to_string())?;
 
-    let mut chosen: Option<(String, String, u64)> = None;
+    let mut chosen: Option<(String, String, u64, Option<String>)> = None;
     for kw in platform_asset_keywords() {
         for asset in assets {
             let name = asset.get("name").and_then(|v| v.as_str()).unwrap_or("");
@@ -291,8 +350,9 @@ pub async fn install_llama_server_binary(
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             let size = asset.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+            let digest = parse_sha256_digest(asset.get("digest").and_then(|v| v.as_str()));
             if name.contains(kw) && (name.ends_with(".zip") || name.ends_with(".tar.gz") || name.ends_with(".tgz")) {
-                chosen = Some((name.to_string(), url.to_string(), size));
+                chosen = Some((validate_archive_basename(name)?, url.to_string(), size, digest));
                 break;
             }
         }
@@ -300,7 +360,7 @@ pub async fn install_llama_server_binary(
             break;
         }
     }
-    let (asset_name, download_url, asset_size) =
+    let (asset_name, download_url, asset_size, expected_sha256) =
         chosen.ok_or_else(|| "No compatible llama-server build found for this OS/CPU.".to_string())?;
 
     let archive_path = runtime_dir.join(&asset_name);
@@ -323,31 +383,23 @@ pub async fn install_llama_server_binary(
         downloaded += bytes.len() as u64;
         emit_progress(app, "runtime", "Downloading local AI engine...", downloaded, total);
     }
+    out.flush().map_err(|e| format!("flush archive: {e}"))?;
     drop(out);
+
+    if let Some(expected) = expected_sha256.as_deref() {
+        emit_progress(app, "verify", "Verifying engine SHA-256 checksum...", downloaded, total.max(downloaded));
+        if let Err(e) = verify_file_sha256(&archive_path, expected) {
+            let _ = std::fs::remove_file(&archive_path);
+            return Err(e);
+        }
+    }
 
     let stage_dir = runtime_dir.join("_extract_tmp");
     let _ = std::fs::remove_dir_all(&stage_dir);
     std::fs::create_dir_all(&stage_dir).map_err(|e| format!("create extract dir: {e}"))?;
 
     if asset_name.ends_with(".zip") {
-        let file = std::fs::File::open(&archive_path).map_err(|e| format!("open zip: {e}"))?;
-        let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("read zip: {e}"))?;
-        for i in 0..archive.len() {
-            let mut entry = archive.by_index(i).map_err(|e| format!("zip entry: {e}"))?;
-            let Some(enclosed) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
-                continue;
-            };
-            let target = stage_dir.join(enclosed);
-            if entry.is_dir() {
-                let _ = std::fs::create_dir_all(&target);
-            } else {
-                if let Some(parent) = target.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let mut f = std::fs::File::create(&target).map_err(|e| format!("create extracted: {e}"))?;
-                std::io::copy(&mut entry, &mut f).map_err(|e| format!("extract entry: {e}"))?;
-            }
-        }
+        extract_zip_safely(&archive_path, &stage_dir, 512 * 1024 * 1024)?;
     } else {
         let status = Command::new("tar")
             .args(["-xzf"])
@@ -364,7 +416,8 @@ pub async fn install_llama_server_binary(
     let bin_src = find_extracted_file(&stage_dir, binary_name())
         .ok_or_else(|| "Extracted archive did not contain llama-server binary.".to_string())?;
     let bin_dest = runtime_dir.join(binary_name());
-    std::fs::copy(&bin_src, &bin_dest).map_err(|e| format!("install binary: {e}"))?;
+    let bin_tmp = runtime_dir.join(format!("{}.tmp", binary_name()));
+    std::fs::copy(&bin_src, &bin_tmp).map_err(|e| format!("install binary: {e}"))?;
     if let Some(parent) = bin_src.parent() {
         copy_companion_libs(parent, runtime_dir);
     }
@@ -372,8 +425,9 @@ pub async fn install_llama_server_binary(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&bin_dest, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::set_permissions(&bin_tmp, std::fs::Permissions::from_mode(0o755));
     }
+    std::fs::rename(&bin_tmp, &bin_dest).map_err(|e| format!("finalize binary: {e}"))?;
 
     let _ = std::fs::remove_file(&archive_path);
     let _ = std::fs::remove_dir_all(&stage_dir);
@@ -392,6 +446,8 @@ pub async fn download_gguf_model(
     std::fs::create_dir_all(models_dir).map_err(|e| format!("create models dir: {e}"))?;
 
     let part_path = models_dir.join(format!("{}.part", spec.filename));
+    let etag_path = models_dir.join(format!("{}.etag", spec.filename));
+    let saved_etag = std::fs::read_to_string(&etag_path).ok().map(|s| s.trim().to_string());
     let mut existing_len = std::fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
 
     let client = reqwest::Client::builder()
@@ -405,6 +461,9 @@ pub async fn download_gguf_model(
         .header("User-Agent", "SAKU-Desktop/1.0");
     if existing_len > 0 {
         req = req.header("Range", format!("bytes={existing_len}-"));
+        if let Some(tag) = saved_etag.as_deref().filter(|s| !s.is_empty()) {
+            req = req.header("If-Range", tag);
+        }
     }
 
     let resp = req
@@ -416,9 +475,23 @@ pub async fn download_gguf_model(
         return Err(format!("Model download failed with HTTP {status}"));
     }
 
-    let resuming = status == reqwest::StatusCode::PARTIAL_CONTENT && existing_len > 0;
+    let remote_etag = resp
+        .headers()
+        .get("x-linked-etag")
+        .or_else(|| resp.headers().get(reqwest::header::ETAG))
+        .and_then(|h| h.to_str().ok())
+        .map(|s| s.trim().to_string());
+    let expected_sha256 = parse_sha256_digest(remote_etag.as_deref());
+    let etag_matches = match (&saved_etag, &remote_etag) {
+        (Some(a), Some(b)) => a == b,
+        _ => saved_etag.is_none(),
+    };
+    let resuming = status == reqwest::StatusCode::PARTIAL_CONTENT && existing_len > 0 && etag_matches;
     if !resuming {
         existing_len = 0;
+        if let Some(tag) = remote_etag.as_deref() {
+            let _ = std::fs::write(&etag_path, tag);
+        }
     }
     let content_len = resp.content_length().unwrap_or(0);
     let total = if content_len > 0 { existing_len + content_len } else { 0 };
@@ -465,13 +538,24 @@ pub async fn download_gguf_model(
         return Err("Downloaded file is not a valid GGUF model.".into());
     }
 
-    emit_progress(app, "verify", "Verifying model SHA-256 checksum...", downloaded, total.max(downloaded));
-    let digest = compute_file_sha256(&part_path)?;
+    let digest = if let Some(expected) = expected_sha256.as_deref() {
+        emit_progress(app, "verify", "Verifying model SHA-256 checksum...", downloaded, total.max(downloaded));
+        if let Err(e) = verify_file_sha256(&part_path, expected) {
+            let _ = std::fs::remove_file(&part_path);
+            let _ = std::fs::remove_file(&etag_path);
+            return Err(e);
+        }
+        expected.to_string()
+    } else {
+        emit_progress(app, "verify", "Recording local model checksum...", downloaded, total.max(downloaded));
+        compute_file_sha256(&part_path)?
+    };
     std::fs::write(
         models_dir.join(format!("{}.sha256", spec.filename)),
         format!("{digest}  {}\n", spec.filename),
     )
     .map_err(|e| format!("write sha256 sidecar: {e}"))?;
+    let _ = std::fs::remove_file(&etag_path);
 
     std::fs::rename(&part_path, &dest).map_err(|e| format!("finalize model file: {e}"))?;
     Ok(dest)
@@ -488,6 +572,7 @@ struct RuntimeInner {
 pub struct LocalRuntimeManager {
     pub app_data_dir: PathBuf,
     inner: Mutex<RuntimeInner>,
+    start_lock: tokio::sync::Mutex<()>,
 }
 
 impl LocalRuntimeManager {
@@ -495,6 +580,7 @@ impl LocalRuntimeManager {
         Self {
             app_data_dir,
             inner: Mutex::new(RuntimeInner::default()),
+            start_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -605,6 +691,7 @@ impl LocalRuntimeManager {
     }
 
     pub async fn ensure_running(&self, model_id: &str) -> Result<String, String> {
+        let _start_guard = self.start_lock.lock().await;
         let spec = find_model_spec(model_id).ok_or_else(|| {
             format!("Unknown local model '{model_id}'. Install it from Built-in Local AI first.")
         })?;
@@ -763,5 +850,37 @@ mod tests {
         assert!(!should_auto_unload(true, 900, 1000, 600));
         assert!(should_auto_unload(true, 400, 1000, 600));
         assert!(should_auto_unload(true, 100, 1000, 600));
+    }
+
+    #[test]
+    fn archive_basename_zip_limit_and_sha256_extraction_reject_unsafe_inputs() {
+        assert!(validate_archive_basename("../llama.zip").is_err());
+        assert!(validate_archive_basename("sub/llama.zip").is_err());
+        assert!(validate_archive_basename("llama\\evil.zip").is_err());
+        assert_eq!(validate_archive_basename("llama-b5000.zip").unwrap(), "llama-b5000.zip");
+
+        assert_eq!(
+            parse_sha256_digest(Some("sha256:AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899")),
+            Some("aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899".to_string())
+        );
+        assert_eq!(parse_sha256_digest(Some("\"abc123\"")), None);
+
+        let dir = std::env::temp_dir().join(format!("saku_zip_cap_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip_path = dir.join("bomb.zip");
+        {
+            let file = std::fs::File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("big.bin", opts).unwrap();
+            std::io::Write::write_all(&mut zw, &vec![b'A'; 4096]).unwrap();
+            zw.finish().unwrap();
+        }
+        let stage = dir.join("stage");
+        std::fs::create_dir_all(&stage).unwrap();
+        assert!(extract_zip_safely(&zip_path, &stage, 1024).is_err());
+        assert!(extract_zip_safely(&zip_path, &stage, 8192).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
