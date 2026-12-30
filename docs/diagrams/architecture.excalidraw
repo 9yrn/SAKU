@@ -43,7 +43,7 @@
    "type": "text",
    "x": 40,
    "y": 42.8,
-   "width": 921.6299999999992,
+   "width": 964.1399999999993,
    "height": 17.25,
    "angle": 0,
    "strokeColor": "#495057",
@@ -63,8 +63,8 @@
    "updated": 1,
    "link": null,
    "locked": false,
-   "text": "Responsive Studio UI  ->  Tauri IPC & Tool Gate  ->  Rust Local AI, RAG, Vault & MCP Engine  ->  On-Device Storage & Subscription CLIs",
-   "originalText": "Responsive Studio UI  ->  Tauri IPC & Tool Gate  ->  Rust Local AI, RAG, Vault & MCP Engine  ->  On-Device Storage & Subscription CLIs",
+   "text": "Responsive Studio UI  ->  Task-Effort Router & Tool Gate  ->  Rust Local AI, RAG, Vault & MCP Pool  ->  On-Device Storage & Subscription CLIs",
+   "originalText": "Responsive Studio UI  ->  Task-Effort Router & Tool Gate  ->  Rust Local AI, RAG, Vault & MCP Pool  ->  On-Device Storage & Subscription CLIs",
    "fontSize": 15,
    "fontFamily": 2,
    "textAlign": "left",
@@ -337,9 +337,9 @@
   {
    "id": "ui_main__label",
    "type": "text",
-   "x": 55.755499999999955,
+   "x": 71.19999999999996,
    "y": 494.45,
-   "width": 248.4890000000001,
+   "width": 217.60000000000008,
    "height": 39.099999999999994,
    "angle": 0,
    "strokeColor": "#1e1e1e",
@@ -359,8 +359,8 @@
    "updated": 1,
    "link": null,
    "locked": false,
-   "text": "Responsive Studio UI\nHome, Split Chat, Vault, Sources",
-   "originalText": "Responsive Studio UI\nHome, Split Chat, Vault, Sources",
+   "text": "Responsive Studio UI\nPicker \u00b7 6 Themes \u00b7 7 Icons",
+   "originalText": "Responsive Studio UI\nPicker \u00b7 6 Themes \u00b7 7 Icons",
    "fontSize": 17,
    "fontFamily": 2,
    "textAlign": "center",
@@ -446,7 +446,7 @@
    "type": "rectangle",
    "x": 600.0,
    "y": 562.0,
-   "width": 280,
+   "width": 340,
    "height": 96,
    "angle": 0,
    "strokeColor": "#8a6d00",
@@ -501,9 +501,9 @@
   {
    "id": "ipc__label",
    "type": "text",
-   "x": 607.4934999999999,
+   "x": 608.7635,
    "y": 590.45,
-   "width": 265.0130000000001,
+   "width": 322.473,
    "height": 39.099999999999994,
    "angle": 0,
    "strokeColor": "#1e1e1e",
@@ -523,8 +523,8 @@
    "updated": 1,
    "link": null,
    "locked": false,
-   "text": "Tauri v2 Orchestrator\nIPC, Parallel RAG+Web, Tool Gate",
-   "originalText": "Tauri v2 Orchestrator\nIPC, Parallel RAG+Web, Tool Gate",
+   "text": "Tauri v2 Orchestrator\nTask-Effort Router \u00b7 Tool Gate \u00b7 0-5 Hops",
+   "originalText": "Tauri v2 Orchestrator\nTask-Effort Router \u00b7 Tool Gate \u00b7 0-5 Hops",
    "fontSize": 17,
    "fontFamily": 2,
    "textAlign": "center",
@@ -536,9 +536,9 @@
   {
    "id": "z_core",
    "type": "rectangle",
-   "x": 1136.0,
+   "x": 1196.0,
    "y": 207.5,
-   "width": 368.0,
+   "width": 398.0,
    "height": 750.55,
    "angle": 0,
    "strokeColor": "#63e6be",
@@ -564,7 +564,7 @@
   {
    "id": "z_core__title",
    "type": "text",
-   "x": 1160.0,
+   "x": 1220.0,
    "y": 223.5,
    "width": 220.0440000000001,
    "height": 25.299999999999997,
@@ -599,7 +599,7 @@
   {
    "id": "z_core__note",
    "type": "text",
-   "x": 1160.0,
+   "x": 1220.0,
    "y": 252.8,
    "width": 265.1250000000001,
    "height": 17.25,
@@ -634,9 +634,9 @@
   {
    "id": "llm",
    "type": "rectangle",
-   "x": 1160.0,
+   "x": 1220.0,
    "y": 286.05,
-   "width": 320,
+   "width": 350,
    "height": 72,
    "angle": 0,
    "strokeColor": "#087f5b",
@@ -679,7 +679,7 @@
   {
    "id": "llm__label",
    "type": "text",
-   "x": 1175.3215,
+   "x": 1250.3215,
    "y": 302.5,
    "width": 289.3570000000001,
    "height": 39.099999999999994,
@@ -714,9 +714,9 @@
   {
    "id": "rag",
    "type": "rectangle",
-   "x": 1160.0,
+   "x": 1220.0,
    "y": 478.04999999999995,
-   "width": 320,
+   "width": 350,
    "height": 72,
    "angle": 0,
    "strokeColor": "#a61e4d",
@@ -755,7 +755,7 @@
   {
    "id": "rag__label",
    "type": "text",
-   "x": 1196.223,
+   "x": 1271.223,
    "y": 494.49999999999994,
    "width": 247.5540000000001,
    "height": 39.099999999999994,
@@ -790,9 +790,9 @@
   {
    "id": "vault",
    "type": "rectangle",
-   "x": 1160.0,
+   "x": 1220.0,
    "y": 670.05,
-   "width": 320,
+   "width": 350,
    "height": 72,
    "angle": 0,
    "strokeColor": "#087f5b",
@@ -835,7 +835,7 @@
   {
    "id": "vault__label",
    "type": "text",
-   "x": 1200.473,
+   "x": 1275.473,
    "y": 686.5,
    "width": 239.054,
    "height": 39.099999999999994,
@@ -870,9 +870,9 @@
   {
    "id": "ingest",
    "type": "rectangle",
-   "x": 1160.0,
+   "x": 1220.0,
    "y": 862.05,
-   "width": 320,
+   "width": 350,
    "height": 72,
    "angle": 0,
    "strokeColor": "#087f5b",
@@ -915,9 +915,9 @@
   {
    "id": "ingest__label",
    "type": "text",
-   "x": 1189.6185,
+   "x": 1227.5585,
    "y": 878.5,
-   "width": 260.7630000000001,
+   "width": 334.883,
    "height": 39.099999999999994,
    "angle": 0,
    "strokeColor": "#1e1e1e",
@@ -937,8 +937,8 @@
    "updated": 1,
    "link": null,
    "locked": false,
-   "text": "Connectors, OS & MCP\nIMAPS, Calendar, saku://clip, Web",
-   "originalText": "Connectors, OS & MCP\nIMAPS, Calendar, saku://clip, Web",
+   "text": "Connectors, OS & MCP Pool\nPersistent MCP \u00b7 IMAPS \u00b7 Calendar \u00b7 Web",
+   "originalText": "Connectors, OS & MCP Pool\nPersistent MCP \u00b7 IMAPS \u00b7 Calendar \u00b7 Web",
    "fontSize": 17,
    "fontFamily": 2,
    "textAlign": "center",
@@ -950,7 +950,7 @@
   {
    "id": "providers",
    "type": "rectangle",
-   "x": 1760.0,
+   "x": 1850.0,
    "y": 286.04999999999995,
    "width": 320,
    "height": 72,
@@ -987,7 +987,7 @@
   {
    "id": "providers__label",
    "type": "text",
-   "x": 1801.6715,
+   "x": 1891.6715,
    "y": 302.49999999999994,
    "width": 236.6570000000001,
    "height": 39.099999999999994,
@@ -1022,7 +1022,7 @@
   {
    "id": "z_store",
    "type": "rectangle",
-   "x": 1736.0,
+   "x": 1826.0,
    "y": 399.49999999999994,
    "width": 368.0,
    "height": 462.55,
@@ -1050,7 +1050,7 @@
   {
    "id": "z_store__title",
    "type": "text",
-   "x": 1760.0,
+   "x": 1850.0,
    "y": 415.49999999999994,
    "width": 135.74,
    "height": 25.299999999999997,
@@ -1085,7 +1085,7 @@
   {
    "id": "z_store__note",
    "type": "text",
-   "x": 1760.0,
+   "x": 1850.0,
    "y": 444.79999999999995,
    "width": 107.55000000000001,
    "height": 17.25,
@@ -1120,7 +1120,7 @@
   {
    "id": "sqlite",
    "type": "rectangle",
-   "x": 1760.0,
+   "x": 1850.0,
    "y": 478.04999999999995,
    "width": 320,
    "height": 72,
@@ -1165,7 +1165,7 @@
   {
    "id": "sqlite__label",
    "type": "text",
-   "x": 1795.764,
+   "x": 1885.764,
    "y": 494.49999999999994,
    "width": 248.47200000000007,
    "height": 39.099999999999994,
@@ -1200,7 +1200,7 @@
   {
    "id": "fs_vault",
    "type": "rectangle",
-   "x": 1760.0,
+   "x": 1850.0,
    "y": 766.05,
    "width": 320,
    "height": 72,
@@ -1241,7 +1241,7 @@
   {
    "id": "fs_vault__label",
    "type": "text",
-   "x": 1809.2024999999999,
+   "x": 1899.2024999999999,
    "y": 782.5,
    "width": 221.5950000000001,
    "height": 39.099999999999994,
@@ -1276,7 +1276,7 @@
   {
    "id": "web_ext",
    "type": "rectangle",
-   "x": 1760.0,
+   "x": 1850.0,
    "y": 958.05,
    "width": 320,
    "height": 72,
@@ -1313,7 +1313,7 @@
   {
    "id": "web_ext__label",
    "type": "text",
-   "x": 1788.7005,
+   "x": 1878.7005,
    "y": 974.5,
    "width": 262.5990000000001,
    "height": 39.099999999999994,
@@ -1570,7 +1570,7 @@
   {
    "id": "w_ipc_llm",
    "type": "arrow",
-   "x": 880.0,
+   "x": 940.0,
    "y": 581.2,
    "width": 280.0,
    "height": 259.15,
@@ -1603,15 +1603,15 @@
      0.0
     ],
     [
-     95.63,
+     78.14,
      0.0
     ],
     [
-     95.63,
+     78.14,
      -129.57
     ],
     [
-     95.63,
+     78.14,
      -259.15
     ],
     [
@@ -1637,7 +1637,7 @@
   {
    "id": "w_ipc_llm__label",
    "type": "text",
-   "x": 955.766,
+   "x": 998.276,
    "y": 444.15000000000003,
    "width": 39.728,
    "height": 14.95,
@@ -1668,12 +1668,12 @@
    "containerId": "w_ipc_llm",
    "lineHeight": 1.15,
    "autoResize": true,
-   "labelPosition": 0.4177
+   "labelPosition": 0.3853
   },
   {
    "id": "w_ipc_rag",
    "type": "arrow",
-   "x": 880.0,
+   "x": 940.0,
    "y": 600.4,
    "width": 280.0,
    "height": 86.35,
@@ -1734,11 +1734,11 @@
      -48.35
     ],
     [
-     180.81,
+     172.07,
      -48.35
     ],
     [
-     180.81,
+     172.07,
      -86.35
     ],
     [
@@ -1764,7 +1764,7 @@
   {
    "id": "w_ipc_rag__label",
    "type": "text",
-   "x": 991.329,
+   "x": 1051.329,
    "y": 592.925,
    "width": 43.342,
    "height": 14.95,
@@ -1795,12 +1795,12 @@
    "containerId": "w_ipc_rag",
    "lineHeight": 1.15,
    "autoResize": true,
-   "labelPosition": 0.2478
+   "labelPosition": 0.24
   },
   {
    "id": "w_ipc_vault",
    "type": "arrow",
-   "x": 880.0,
+   "x": 940.0,
    "y": 619.6,
    "width": 280.0,
    "height": 86.45,
@@ -1875,7 +1875,7 @@
   {
    "id": "w_ipc_vault__label",
    "type": "text",
-   "x": 971.465,
+   "x": 1031.465,
    "y": 612.125,
    "width": 57.07000000000001,
    "height": 14.95,
@@ -1911,7 +1911,7 @@
   {
    "id": "w_ipc_ingest",
    "type": "arrow",
-   "x": 880.0,
+   "x": 940.0,
    "y": 638.8,
    "width": 280.0,
    "height": 259.25,
@@ -1944,15 +1944,15 @@
      0.0
     ],
     [
-     180.81,
+     172.07,
      0.0
     ],
     [
-     180.81,
+     172.07,
      129.62
     ],
     [
-     180.81,
+     172.07,
      259.25
     ],
     [
@@ -1978,7 +1978,7 @@
   {
    "id": "w_ipc_ingest__label",
    "type": "text",
-   "x": 1028.297,
+   "x": 1079.557,
    "y": 760.9499999999999,
    "width": 65.02600000000001,
    "height": 14.95,
@@ -2009,12 +2009,12 @@
    "containerId": "w_ipc_ingest",
    "lineHeight": 1.15,
    "autoResize": true,
-   "labelPosition": 0.5757
+   "labelPosition": 0.5595
   },
   {
    "id": "w_llm_prov",
    "type": "arrow",
-   "x": 1480.0,
+   "x": 1570.0,
    "y": 310.05,
    "width": 280.0,
    "height": 12.0,
@@ -2089,7 +2089,7 @@
   {
    "id": "w_llm_prov__label",
    "type": "text",
-   "x": 1571.101,
+   "x": 1661.101,
    "y": 302.575,
    "width": 57.797999999999995,
    "height": 14.95,
@@ -2125,7 +2125,7 @@
   {
    "id": "w_llm_sql",
    "type": "arrow",
-   "x": 1480.0,
+   "x": 1570.0,
    "y": 334.05,
    "width": 280.0,
    "height": 162.0,
@@ -2200,7 +2200,7 @@
   {
    "id": "w_llm_sql__label",
    "type": "text",
-   "x": 1551.224,
+   "x": 1641.224,
    "y": 326.575,
    "width": 97.55200000000004,
    "height": 14.95,
@@ -2236,7 +2236,7 @@
   {
    "id": "w_rag_sql",
    "type": "arrow",
-   "x": 1480.0,
+   "x": 1570.0,
    "y": 514.05,
    "width": 280.0,
    "height": 0.0,
@@ -2295,7 +2295,7 @@
   {
    "id": "w_rag_sql__label",
    "type": "text",
-   "x": 1565.748,
+   "x": 1655.748,
    "y": 506.57499999999993,
    "width": 88.504,
    "height": 14.95,
@@ -2331,7 +2331,7 @@
   {
    "id": "w_vault_sql",
    "type": "arrow",
-   "x": 1480.0,
+   "x": 1570.0,
    "y": 694.05,
    "width": 280.0,
    "height": 162.0,
@@ -2406,7 +2406,7 @@
   {
    "id": "w_vault_sql__label",
    "type": "text",
-   "x": 1565.68,
+   "x": 1655.68,
    "y": 686.5749999999999,
    "width": 68.64,
    "height": 14.95,
@@ -2442,7 +2442,7 @@
   {
    "id": "w_vault_fs",
    "type": "arrow",
-   "x": 1480.0,
+   "x": 1570.0,
    "y": 718.05,
    "width": 280.0,
    "height": 72.0,
@@ -2517,7 +2517,7 @@
   {
    "id": "w_vault_fs__label",
    "type": "text",
-   "x": 1567.851,
+   "x": 1657.851,
    "y": 710.5749999999999,
    "width": 64.298,
    "height": 14.95,
@@ -2553,7 +2553,7 @@
   {
    "id": "w_ingest_fs",
    "type": "arrow",
-   "x": 1480.0,
+   "x": 1570.0,
    "y": 886.05,
    "width": 280.0,
    "height": 72.0,
@@ -2628,7 +2628,7 @@
   {
    "id": "w_ingest_fs__label",
    "type": "text",
-   "x": 1575.8005,
+   "x": 1665.8005,
    "y": 878.5749999999999,
    "width": 48.399,
    "height": 14.95,
@@ -2664,7 +2664,7 @@
   {
    "id": "w_ingest_web",
    "type": "arrow",
-   "x": 1480.0,
+   "x": 1570.0,
    "y": 910.05,
    "width": 280.0,
    "height": 84.0,
@@ -2739,7 +2739,7 @@
   {
    "id": "w_ingest_web__label",
    "type": "text",
-   "x": 1545.8225,
+   "x": 1635.8225,
    "y": 902.5749999999999,
    "width": 108.35500000000002,
    "height": 14.95,

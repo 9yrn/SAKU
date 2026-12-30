@@ -16,22 +16,22 @@ HERE = Path(__file__).resolve().parent
 s = Scene()
 top = s.title(
     "SAKU  ·  Local-First Architecture",
-    "Responsive Studio UI  ->  Tauri IPC & Tool Gate  ->  Rust Local AI, RAG, Vault & MCP Engine  ->  On-Device Storage & Subscription CLIs",
+    "Responsive Studio UI  ->  Task-Effort Router & Tool Gate  ->  Rust Local AI, RAG, Vault & MCP Pool  ->  On-Device Storage & Subscription CLIs",
 )
 s.legend(40, top + 20, ["built", "external"])
 
 # Layer 0: Desktop UI
-s.box("ui_main", 0, 0, 280, 72, "Responsive Studio UI\nHome, Split Chat, Vault, Sources", "entry")
+s.box("ui_main", 0, 0, 280, 72, "Responsive Studio UI\nPicker · 6 Themes · 7 Icons", "entry")
 s.box("ui_quick", 0, 0, 280, 72, "Quick SAKU\nMenu Bar & Option+Space", "entry")
 
 # Layer 1: Tauri IPC Bridge
-s.box("ipc", 0, 0, 280, 96, "Tauri v2 Orchestrator\nIPC, Parallel RAG+Web, Tool Gate", "gate")
+s.box("ipc", 0, 0, 340, 96, "Tauri v2 Orchestrator\nTask-Effort Router · Tool Gate · 0-5 Hops", "gate")
 
 # Layer 2: Rust Engine (top -> bottom aligned with planar targets)
-s.box("llm", 0, 0, 320, 72, "LLM, Local AI & Personas\nQwen3 (llama-server) · Voices · ACE", "service")
-s.box("rag", 0, 0, 320, 72, "Hybrid RAG & Embeddings\nFTS5 + potion-base-8M + Cache", "focus")
-s.box("vault", 0, 0, 320, 72, "Vault, Lock & Keychain\nPBKDF2 + 30d Trash + Secrets", "service")
-s.box("ingest", 0, 0, 320, 72, "Connectors, OS & MCP\nIMAPS, Calendar, saku://clip, Web", "service")
+s.box("llm", 0, 0, 350, 72, "LLM, Local AI & Personas\nQwen3 (llama-server) · Voices · ACE", "service")
+s.box("rag", 0, 0, 350, 72, "Hybrid RAG & Embeddings\nFTS5 + potion-base-8M + Cache", "focus")
+s.box("vault", 0, 0, 350, 72, "Vault, Lock & Keychain\nPBKDF2 + 30d Trash + Secrets", "service")
+s.box("ingest", 0, 0, 350, 72, "Connectors, OS & MCP Pool\nPersistent MCP · IMAPS · Calendar · Web", "service")
 
 # Layer 3: Local Storage & External Providers
 s.box("providers", 0, 0, 320, 72, "Local & Subscription AI\nOllama · agy · codex · claude", "outside", "external")
