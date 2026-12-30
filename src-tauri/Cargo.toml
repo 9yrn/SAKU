@@ -1,6 +1,6 @@
 [package]
 name = "saku"
-version = "1.0.0"
+version = "1.1.0"
 description = "SAKU — Smart Adaptive Knowledge Unit"
 edition = "2021"
 
