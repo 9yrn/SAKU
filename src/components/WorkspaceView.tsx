@@ -1,7 +1,9 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
+  ArrowUp,
   Brain,
+  Calendar,
   Check,
   Columns2,
   Compass,
@@ -11,6 +13,7 @@ import {
   History,
   Layers,
   LayoutList,
+  MessageSquare,
   Paperclip,
   Pin,
   Plus,
@@ -47,6 +50,7 @@ import {
   type ConversationSummary,
   type DocumentSummary,
   type IndexStats,
+  type ProviderAuthStatus,
   type ProviderId,
   type RoutingConfig,
   type SharedNote,
@@ -58,6 +62,7 @@ import { CharacterAvatar } from "./CharacterAvatar";
 import { CopyConfirmButton } from "./CopyConfirmButton";
 import { LocalContextMenu } from "./LocalContextMenu";
 import { MarkdownMessage } from "./MarkdownMessage";
+import { ModelPicker } from "./ModelPicker";
 import { QuickSwitcher } from "./QuickSwitcher";
 import { SquadTagStage } from "./SquadTagStage";
 
@@ -92,6 +97,7 @@ interface WorkspaceViewProps {
   autoPane: AgentPaneState;
   activeTabId: string;
   routing: RoutingConfig;
+  providerAuth?: ProviderAuthStatus[];
   stats: IndexStats;
   documents: DocumentSummary[];
   conversations: ConversationSummary[];
@@ -107,7 +113,13 @@ interface WorkspaceViewProps {
   onClosePane: (paneId: string) => void;
   onChangePaneFriend: (paneId: string, avatarId: AvatarId) => void;
   onChangePaneBehavior: (paneId: string, next: BehaviorConfig) => void;
-  onChangePaneModel: (paneId: string, provider: ProviderId | "", model: string) => void;
+  onChangePaneModel: (
+    paneId: string,
+    provider: ProviderId | "",
+    model: string,
+    effort?: "low" | "medium" | "high",
+  ) => void;
+  onRefreshModels?: () => Promise<void>;
   onNewPaneChat: (paneId: string) => void;
   onTogglePaneAutonomy?: (paneId: string) => void;
   onLoadConversationInPane: (paneId: string, conversationId: string) => void;
@@ -146,6 +158,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   autoPane,
   activeTabId,
   routing,
+  providerAuth = [],
   stats,
   documents,
   conversations,
@@ -162,6 +175,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   onChangePaneFriend,
   onChangePaneBehavior,
   onChangePaneModel,
+  onRefreshModels,
   onNewPaneChat,
   onTogglePaneAutonomy,
   onLoadConversationInPane,
@@ -234,24 +248,6 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
       document.removeEventListener("keydown", onKeyDown);
     };
   }, [openFriendMenuPane, openHistoryPane, openGrowthPane]);
-
-  const modelOptions = useMemo(() => {
-    const list: Array<{ provider: ProviderId; model: string; label: string }> = [];
-    for (const provider of routing.enabled_providers) {
-      const models = routing.provider_models[provider] ?? [];
-      for (const m of models) {
-        list.push({ provider, model: m, label: `${provider} · ${m}` });
-      }
-    }
-    if (list.length === 0 && routing.default_model) {
-      list.push({
-        provider: routing.default_provider,
-        model: routing.default_model,
-        label: `${routing.default_provider} · ${routing.default_model}`,
-      });
-    }
-    return list;
-  }, [routing]);
 
   const activeScopeCount =
     selectedDocIds.length + selectedFolders.length + sharedNotes.length;
@@ -439,7 +435,6 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
             pane.modelOverride ||
             routing.selected_models[effectiveProvider] ||
             routing.default_model;
-          const selectValue = `${effectiveProvider}::${effectiveModel}`;
           const inputVal = paneInputs[pane.paneId] ?? "";
           const autoPreview =
             isAuto && inputVal.trim().length > 2
@@ -461,111 +456,93 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
               <header className="pane-header">
                 <div
                   data-popover-root
-                  style={{ display: "flex", alignItems: "center", gap: "0.65rem", minWidth: 0, position: "relative" }}
+                  style={{ display: "flex", alignItems: "center", gap: "0.55rem", minWidth: 0, position: "relative", flexWrap: "wrap" }}
                 >
                   {isAuto ? (
-                    assignedFriend ? (
-                      <CharacterAvatar
-                        avatarId={assignedFriend.id}
-                        customization={avatarCustomizations[assignedFriend.id] ?? assignedFriend.defaultCustomization}
-                        state={pane.avatarState}
-                        talking={pane.sending && Boolean(pane.streamingText.trim())}
-                        reducedMotion={reducedMotion}
-                        size={38}
-                      />
-                    ) : (
-                      <div className="auto-badge-avatar">
-                        <Compass size={18} strokeWidth={1.5} />
-                      </div>
-                    )
+                    <span className="pane-role-trigger" style={{ cursor: "default" }}>
+                      {assignedFriend ? (
+                        <>
+                          Assigned to <strong>{assignedFriend.name}</strong> · {assignedFriend.role}
+                        </>
+                      ) : (
+                        <>
+                          <Compass size={14} strokeWidth={1.6} /> Auto-Routed
+                        </>
+                      )}
+                    </span>
                   ) : (
-                    <CharacterAvatar
-                      avatarId={pane.avatarId}
-                      customization={custom}
-                      state={pane.avatarState}
-                      talking={pane.sending && Boolean(pane.streamingText.trim())}
-                      reducedMotion={reducedMotion}
-                      size={42}
-                      interactive
-                      ariaLabel={`${friend.name} avatar controls`}
+                    <button
+                      type="button"
+                      className="pane-role-trigger"
+                      aria-label={`${friend.name} avatar controls`}
+                      title={`Switch friend or tune ${friend.name}`}
                       onClick={() => {
                         setOpenHistoryPane(null);
                         setOpenGrowthPane(null);
                         setOpenFriendMenuPane((cur) => (cur === pane.paneId ? null : pane.paneId));
                       }}
-                    />
+                    >
+                      <CharacterAvatar
+                        avatarId={pane.avatarId}
+                        customization={custom}
+                        state={pane.avatarState}
+                        talking={pane.sending && Boolean(pane.streamingText.trim())}
+                        reducedMotion={reducedMotion}
+                        size={24}
+                      />
+                      <span>{friend.role}</span>
+                    </button>
                   )}
 
-                  <div style={{ minWidth: 0 }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                      <strong style={{ fontSize: "0.96rem", fontWeight: 550 }}>
-                        {isAuto ? "Auto-Routed" : friend.name}
-                      </strong>
-                      {isAuto && pane.sending && (
-                        <AnimatePresence mode="popLayout" initial={false}>
-                          <motion.span
-                            key={assignedFriend?.id ?? "picking"}
-                            initial={reducedMotion ? false : { opacity: 0, scale: 0.9 }}
-                            animate={{ opacity: 1, scale: 1 }}
-                            exit={reducedMotion ? undefined : { opacity: 0, scale: 0.9 }}
-                            transition={{ duration: 0.14 }}
-                            className="pill auto-assign-banner"
-                          >
-                            {assignedFriend ? (
-                              <>
-                                Assigned to <strong>{assignedFriend.name}</strong>
-                              </>
-                            ) : (
-                              "Routing..."
-                            )}
-                          </motion.span>
-                        </AnimatePresence>
-                      )}
-                      <span className="muted-copy" style={{ fontSize: "0.75rem" }}>
-                        {isAuto
-                          ? assignedFriend
-                            ? assignedFriend.role
-                            : "Matches prompts to the right companion"
-                          : friend.role}
-                      </span>
-                    </div>
+                  {isAuto && pane.sending && (
+                    <AnimatePresence mode="popLayout" initial={false}>
+                      <motion.span
+                        key={assignedFriend?.id ?? "picking"}
+                        initial={reducedMotion ? false : { opacity: 0, scale: 0.9 }}
+                        animate={{ opacity: 1, scale: 1 }}
+                        exit={reducedMotion ? undefined : { opacity: 0, scale: 0.9 }}
+                        transition={{ duration: 0.14 }}
+                        className="pill auto-assign-banner"
+                      >
+                        {assignedFriend ? (
+                          <>
+                            Assigned to <strong>{assignedFriend.name}</strong>
+                          </>
+                        ) : (
+                          "Routing..."
+                        )}
+                      </motion.span>
+                    </AnimatePresence>
+                  )}
 
-                    {routing.enabled_providers.length === 0 && modelOptions.length <= 1 ? (
-                      <button
-                        type="button"
-                        className="btn-ghost"
-                        style={{ padding: "0.1rem 0.4rem", fontSize: "0.74rem" }}
-                        onClick={() => onOpenSettings("ai")}
-                      >
-                        Connect AI Provider →
-                      </button>
-                    ) : (
-                      <select
-                        aria-label={`Model for ${isAuto ? "Auto" : friend.name}`}
-                        className="pane-model-select"
-                        value={
-                          modelOptions.some((o) => `${o.provider}::${o.model}` === selectValue)
-                            ? selectValue
-                            : modelOptions[0]
-                              ? `${modelOptions[0].provider}::${modelOptions[0].model}`
-                              : selectValue
-                        }
-                        onChange={(e) => {
-                          const [prov, ...rest] = e.target.value.split("::");
-                          onChangePaneModel(pane.paneId, prov as ProviderId, rest.join("::"));
-                        }}
-                      >
-                        {modelOptions.map((opt) => (
-                          <option
-                            key={`${opt.provider}::${opt.model}`}
-                            value={`${opt.provider}::${opt.model}`}
-                          >
-                            {opt.label}
-                          </option>
-                        ))}
-                      </select>
-                    )}
-                  </div>
+                  {routing.enabled_providers.length === 0 && !routing.default_model ? (
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      style={{ padding: "0.1rem 0.4rem", fontSize: "0.74rem" }}
+                      onClick={() => onOpenSettings("ai")}
+                    >
+                      Connect AI Provider →
+                    </button>
+                  ) : (
+                    <ModelPicker
+                      ariaLabel={`Model for ${isAuto ? "Auto" : friend.name}`}
+                      routing={routing}
+                      providerAuth={providerAuth}
+                      activeProvider={effectiveProvider}
+                      activeModel={effectiveModel}
+                      activeEffort={pane.behavior.reasoning_effort}
+                      onRefreshModels={onRefreshModels}
+                      onSelectModel={(prov, model, effort) => {
+                        onChangePaneModel(
+                          pane.paneId,
+                          prov,
+                          model,
+                          effort === "xhigh" ? "high" : effort,
+                        );
+                      }}
+                    />
+                  )}
 
                   {/* Friend & Personality Popover */}
                   <AnimatePresence>
@@ -713,7 +690,18 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                   </AnimatePresence>
                 </div>
 
-                <div data-popover-root style={{ display: "flex", alignItems: "center", gap: "0.3rem", position: "relative" }}>
+                <div data-popover-root style={{ display: "flex", alignItems: "center", gap: "0.35rem", position: "relative", flexWrap: "wrap" }}>
+                  {onTogglePaneAutonomy && (
+                    <button
+                      type="button"
+                      className={`toggle-chip ${pane.autonomousHandoffs !== false ? "active" : ""}`}
+                      title="Allow friends to hand off sub-tasks to other specialists & write vault drafts"
+                      aria-label={`Autonomous team handoffs for ${isAuto ? "Auto" : friend.name}`}
+                      onClick={() => onTogglePaneAutonomy(pane.paneId)}
+                    >
+                      <Users size={13} strokeWidth={1.5} /> Auto Team
+                    </button>
+                  )}
                   {!isAuto && (
                     <button
                       type="button"
@@ -1025,84 +1013,9 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                     <Compass size={12} strokeWidth={1.5} /> Will route to <strong>{getFriendProfile(autoPreview.avatarId).name}</strong> · {autoPreview.reason}
                   </div>
                 )}
-                <div className="composer-controls">
-                  <QuickSwitcher
-                    variant="compact"
-                    ariaLabel={`Slash mode for ${isAuto ? "Auto" : friend.name}`}
-                    title="Cycle companion slash mode"
-                    reducedMotion={reducedMotion}
-                    modeId={pane.behavior.mode}
-                    onCycle={(nextId) => {
-                      const nextMode = nextId as SlashMode;
-                      const preset = SLASH_MODE_PRESETS[nextMode];
-                      onChangePaneBehavior(pane.paneId, {
-                        ...pane.behavior,
-                        mode: nextMode,
-                        directness: preset.directness,
-                        proactivity: preset.proactivity,
-                        recency_bias: preset.recency_bias,
-                        rigor: preset.rigor,
-                        model_tier: preset.model_tier,
-                      });
-                    }}
-                    modes={[
-                      { id: "think", label: "/think", icon: <Brain size={13} strokeWidth={1.6} /> },
-                      { id: "brief", label: "/brief", icon: <Zap size={13} strokeWidth={1.6} /> },
-                      { id: "deep", label: "/deep", icon: <Layers size={13} strokeWidth={1.6} /> },
-                      { id: "ghost", label: "/ghost", icon: <Ghost size={13} strokeWidth={1.6} /> },
-                    ]}
-                  />
-                  {onTogglePaneAutonomy && (
-                    <button
-                      type="button"
-                      className={`toggle-chip ${pane.autonomousHandoffs !== false ? "active" : ""}`}
-                      title="Allow friends to hand off sub-tasks to other specialists & write vault drafts"
-                      aria-label={`Autonomous team handoffs for ${isAuto ? "Auto" : friend.name}`}
-                      onClick={() => onTogglePaneAutonomy(pane.paneId)}
-                    >
-                      <Users size={13} strokeWidth={1.5} /> Auto Team
-                    </button>
-                  )}
-                  {onTogglePaneVerify && (
-                    <button
-                      type="button"
-                      className={`toggle-chip ${pane.verifyPass ? "active" : ""}`}
-                      title="Run 1-pass Critique & Revise self-check before final answer (great for small local LLMs)"
-                      aria-label={`Verify pass for ${isAuto ? "Auto" : friend.name}`}
-                      onClick={() => onTogglePaneVerify(pane.paneId)}
-                    >
-                      <ShieldCheck size={13} strokeWidth={1.5} /> Verify
-                    </button>
-                  )}
-                  {onCyclePaneWebMode && (
-                    <QuickSwitcher
-                      variant="compact"
-                      ariaLabel={`Web access mode for ${isAuto ? "Auto" : friend.name}`}
-                      title="Web context mode: Auto (weather, URLs, live queries), On (always search web), Off (local only)"
-                      active={(pane.webMode ?? "auto") !== "off"}
-                      reducedMotion={reducedMotion}
-                      modeId={pane.webMode ?? "auto"}
-                      onCycle={() => onCyclePaneWebMode(pane.paneId)}
-                      modes={[
-                        { id: "auto", label: "Web: Auto", icon: <Globe size={13} strokeWidth={1.5} /> },
-                        { id: "on", label: "Web: On", icon: <Globe size={13} strokeWidth={1.5} /> },
-                        { id: "off", label: "Web: Off", icon: <Globe size={13} strokeWidth={1.5} /> },
-                      ]}
-                    />
-                  )}
-                </div>
-                <div className="composer-pill">
-                  <button
-                    type="button"
-                    className="btn-ghost"
-                    aria-label="Drop file into Context Drop Box"
-                    onClick={onAttachFile}
-                    style={{ padding: "0.3rem" }}
-                  >
-                    <Paperclip size={16} />
-                  </button>
+                <div className="composer-card">
                   <textarea
-                    className="composer-textarea"
+                    className="composer-textarea composer-card-textarea"
                     rows={1}
                     placeholder={
                       isAuto
@@ -1126,15 +1039,80 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                       }
                     }}
                   />
-                  <button
-                    type="submit"
-                    className="btn-primary"
-                    aria-label={isAuto ? "Send to Auto Crew" : `Send to ${friend.name}`}
-                    disabled={pane.sending || !inputVal.trim()}
-                    style={{ padding: "0.42rem 0.65rem" }}
-                  >
-                    <SendHorizontal size={16} />
-                  </button>
+                  <div className="composer-footer">
+                    <div className="composer-footer-left composer-controls">
+                      <button
+                        type="button"
+                        className="btn-ghost"
+                        aria-label="Drop file into Context Drop Box"
+                        onClick={onAttachFile}
+                        style={{ padding: "0.3rem" }}
+                      >
+                        <Paperclip size={15} />
+                      </button>
+                      <QuickSwitcher
+                        variant="compact"
+                        ariaLabel={`Slash mode for ${isAuto ? "Auto" : friend.name}`}
+                        title="Cycle companion slash mode"
+                        reducedMotion={reducedMotion}
+                        modeId={pane.behavior.mode}
+                        onCycle={(nextId) => {
+                          const nextMode = nextId as SlashMode;
+                          const preset = SLASH_MODE_PRESETS[nextMode];
+                          onChangePaneBehavior(pane.paneId, {
+                            ...pane.behavior,
+                            mode: nextMode,
+                            directness: preset.directness,
+                            proactivity: preset.proactivity,
+                            recency_bias: preset.recency_bias,
+                            rigor: preset.rigor,
+                            model_tier: preset.model_tier,
+                          });
+                        }}
+                        modes={[
+                          { id: "think", label: "/think", icon: <Brain size={13} strokeWidth={1.6} /> },
+                          { id: "brief", label: "/brief", icon: <Zap size={13} strokeWidth={1.6} /> },
+                          { id: "deep", label: "/deep", icon: <Layers size={13} strokeWidth={1.6} /> },
+                          { id: "ghost", label: "/ghost", icon: <Ghost size={13} strokeWidth={1.6} /> },
+                        ]}
+                      />
+                      {onTogglePaneVerify && (
+                        <button
+                          type="button"
+                          className={`toggle-chip ${pane.verifyPass ? "active" : ""}`}
+                          title="Run 1-pass Critique & Revise self-check before final answer (great for small local LLMs)"
+                          aria-label={`Verify pass for ${isAuto ? "Auto" : friend.name}`}
+                          onClick={() => onTogglePaneVerify(pane.paneId)}
+                        >
+                          <ShieldCheck size={13} strokeWidth={1.5} /> Verify
+                        </button>
+                      )}
+                      {onCyclePaneWebMode && (
+                        <QuickSwitcher
+                          variant="compact"
+                          ariaLabel={`Web access mode for ${isAuto ? "Auto" : friend.name}`}
+                          title="Web context mode: Auto (weather, URLs, live queries), On (always search web), Off (local only)"
+                          active={(pane.webMode ?? "auto") !== "off"}
+                          reducedMotion={reducedMotion}
+                          modeId={pane.webMode ?? "auto"}
+                          onCycle={() => onCyclePaneWebMode(pane.paneId)}
+                          modes={[
+                            { id: "auto", label: "Web: Auto", icon: <Globe size={13} strokeWidth={1.5} /> },
+                            { id: "on", label: "Web: On", icon: <Globe size={13} strokeWidth={1.5} /> },
+                            { id: "off", label: "Web: Off", icon: <Globe size={13} strokeWidth={1.5} /> },
+                          ]}
+                        />
+                      )}
+                    </div>
+                    <button
+                      type="submit"
+                      className="composer-send-btn"
+                      aria-label={isAuto ? "Send to Auto Crew" : `Send to ${friend.name}`}
+                      disabled={pane.sending || !inputVal.trim()}
+                    >
+                      <ArrowUp size={15} strokeWidth={2.2} />
+                    </button>
+                  </div>
                 </div>
               </form>
             </section>
@@ -1256,18 +1234,21 @@ const PaneStream: React.FC<PaneStreamProps> = ({
               : friend.tagline}
           </p>
           <div className="starter-grid">
-            {(isAuto ? AUTO_STARTERS : friend.starters).map((s) => (
-              <button
-                key={s}
-                type="button"
-                className="btn-secondary"
-                style={{ fontSize: "0.8rem", padding: "0.45rem 0.8rem" }}
-                onClick={() => onSendStarter(s)}
-                disabled={pane.sending}
-              >
-                {s}
-              </button>
-            ))}
+            {(isAuto ? AUTO_STARTERS : friend.starters).map((s, idx) => {
+              const Icon = idx === 0 ? FileText : idx === 1 ? Calendar : MessageSquare;
+              return (
+                <button
+                  key={s}
+                  type="button"
+                  className="starter-card-btn"
+                  onClick={() => onSendStarter(s)}
+                  disabled={pane.sending}
+                >
+                  <Icon size={15} strokeWidth={1.6} className="starter-card-icon" />
+                  <span>{s}</span>
+                </button>
+              );
+            })}
           </div>
         </div>
       )}

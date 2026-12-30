@@ -34,6 +34,8 @@ import {
   BenchmarkReport,
   LocalRuntimeProgress,
   LocalRuntimeStatus,
+  McpAppPreset,
+  McpBenchmarkResult,
   McpServerConfig,
   PersonaDoc,
   ProviderAuthStatus,
@@ -44,6 +46,7 @@ import {
   UiPrefs,
   VerifyProviderResult,
 } from "../types";
+import { AppIconPicker } from "./AppIconPicker";
 import { AvatarStudio } from "./AvatarStudio";
 import { CopyConfirmButton } from "./CopyConfirmButton";
 import { FluidTabs } from "./FluidTabs";
@@ -97,6 +100,49 @@ const PROVIDER_META: Array<{
   },
 ];
 
+export function splitCommandLine(input: string): string[] {
+  const args: string[] = [];
+  let current = "";
+  let quote: "'" | '"' | null = null;
+  let escaping = false;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (escaping) {
+      current += ch;
+      escaping = false;
+      continue;
+    }
+    if (ch === "\\" && quote !== "'") {
+      escaping = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (current.length > 0) {
+        args.push(current);
+        current = "";
+      }
+      continue;
+    }
+    current += ch;
+  }
+  if (current.length > 0) {
+    args.push(current);
+  }
+  return args;
+}
+
 export const SettingsView: React.FC<SettingsViewProps> = ({
   routing,
   providerAuth,
@@ -133,10 +179,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [semanticStatus, setSemanticStatus] = useState<SemanticEmbeddingStatus | null>(null);
   const [semanticBusy, setSemanticBusy] = useState(false);
   const [mcpServers, setMcpServers] = useState<McpServerConfig[]>([]);
+  const [mcpPresets, setMcpPresets] = useState<McpAppPreset[]>([]);
+  const [mcpBenchmarks, setMcpBenchmarks] = useState<Record<string, McpBenchmarkResult>>({});
+  const [benchmarkingId, setBenchmarkingId] = useState<string | null>(null);
   const [mcpName, setMcpName] = useState("");
   const [mcpTransport, setMcpTransport] = useState<"stdio" | "http">("stdio");
   const [mcpCommandLine, setMcpCommandLine] = useState("");
   const [mcpUrl, setMcpUrl] = useState("");
+  const [mcpToken, setMcpToken] = useState("");
   const [mcpBusy, setMcpBusy] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
 
@@ -147,6 +197,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }).catch(() => {});
     api.getSemanticEmbeddingStatus?.().then(setSemanticStatus).catch(() => {});
     api.listMcpServers?.().then(setMcpServers).catch(() => {});
+    api.detectMcpAppPresets?.().then((rows) => {
+      if (Array.isArray(rows)) setMcpPresets(rows);
+    }).catch(() => {});
     api.checkSubscriptionProviders?.().then((rows) => {
       if (Array.isArray(rows)) setLiveAuth(rows);
     }).catch(() => {});
@@ -648,8 +701,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <span className="pill">{mcpServers.length} configured</span>
               </div>
 
-              {mcpServers.map((srv) => (
-                <div key={srv.id} className="mcp-server-row">
+              {mcpServers.map((srv) => {
+                const bench = mcpBenchmarks[srv.id];
+                return (
+                <div key={srv.id} className="mcp-server-row" style={{ flexWrap: "wrap", rowGap: 6 }}>
                   <div style={{ minWidth: 0 }}>
                     <strong style={{ fontSize: "0.84rem" }}>{srv.name}</strong>{" "}
                     <span className="pill" style={{ fontSize: "0.7rem" }}>
@@ -658,6 +713,24 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     {srv.schema_drifted && (
                       <span className="pill" style={{ color: "var(--warning)", marginLeft: 6, fontSize: "0.72rem" }}>
                         Schema changed
+                      </span>
+                    )}
+                    {bench && (
+                      <span
+                        className="pill"
+                        style={{
+                          marginLeft: 6,
+                          fontSize: "0.7rem",
+                          color: bench.connected ? "var(--text-secondary)" : "var(--warning)",
+                        }}
+                      >
+                        {bench.connected
+                          ? `init+list ${bench.init_and_list_ms.toFixed(1)} ms${
+                              bench.single_session_p50_ms != null
+                                ? ` · p50 ${bench.single_session_p50_ms.toFixed(1)} ms`
+                                : ""
+                            }`
+                          : bench.error || "Offline"}
                       </span>
                     )}
                   </div>
@@ -676,6 +749,25 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         Re-pin Schema
                       </button>
                     )}
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      style={{ padding: "0.28rem 0.65rem", fontSize: "0.75rem" }}
+                      disabled={benchmarkingId === srv.id}
+                      onClick={async () => {
+                        setBenchmarkingId(srv.id);
+                        try {
+                          const res = await api.benchmarkMcpServer(srv.id);
+                          setMcpBenchmarks((prev) => ({ ...prev, [srv.id]: res }));
+                        } catch (err) {
+                          setStatus(err instanceof Error ? err.message : String(err));
+                        } finally {
+                          setBenchmarkingId(null);
+                        }
+                      }}
+                    >
+                      {benchmarkingId === srv.id ? "Testing..." : "Benchmark"}
+                    </button>
                     <button
                       type="button"
                       className="btn-secondary"
@@ -704,7 +796,60 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     </button>
                   </div>
                 </div>
-              ))}
+                );
+              })}
+
+              {mcpPresets.length > 0 && (
+                <div
+                  className="settings-row"
+                  style={{ flexDirection: "column", alignItems: "stretch", gap: 8 }}
+                >
+                  <div className="settings-row-desc" style={{ fontSize: "0.75rem" }}>
+                    Detected App MCPs
+                  </div>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                    {mcpPresets.map((preset) => (
+                      <div
+                        key={preset.id}
+                        className="pill"
+                        style={{ display: "inline-flex", alignItems: "center", gap: 6, padding: "4px 8px" }}
+                        title={`${preset.description} (${preset.runtime_hint})`}
+                      >
+                        <span style={{ fontSize: "0.74rem" }}>{preset.label}</span>
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          aria-label={`Connect ${preset.label}`}
+                          style={{ padding: "0.15rem 0.5rem", fontSize: "0.7rem" }}
+                          disabled={mcpBusy || !preset.runtime_ready}
+                          onClick={async () => {
+                            setMcpBusy(true);
+                            setStatus(null);
+                            try {
+                              const updated = await api.saveMcpServer({
+                                name: preset.label,
+                                transport: preset.transport,
+                                command: preset.command,
+                                args: preset.args,
+                                url: preset.url,
+                                enabled: true,
+                              });
+                              setMcpServers(updated);
+                              setStatus(`${preset.label} connected & schema pinned.`);
+                            } catch (err) {
+                              setStatus(err instanceof Error ? err.message : String(err));
+                            } finally {
+                              setMcpBusy(false);
+                            }
+                          }}
+                        >
+                          Connect
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               <div className="mcp-add-bar">
                 <input
@@ -733,13 +878,23 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     onChange={(e) => setMcpCommandLine(e.target.value)}
                   />
                 ) : (
-                  <input
-                    className="field-input"
-                    style={{ minWidth: 200, flex: "2 1 200px" }}
-                    placeholder="https://mcp.example.com/mcp"
-                    value={mcpUrl}
-                    onChange={(e) => setMcpUrl(e.target.value)}
-                  />
+                  <>
+                    <input
+                      className="field-input"
+                      style={{ minWidth: 200, flex: "2 1 200px" }}
+                      placeholder="https://mcp.example.com/mcp"
+                      value={mcpUrl}
+                      onChange={(e) => setMcpUrl(e.target.value)}
+                    />
+                    <input
+                      className="field-input"
+                      type="password"
+                      style={{ minWidth: 150, flex: "1 1 150px" }}
+                      placeholder="Bearer token (optional)"
+                      value={mcpToken}
+                      onChange={(e) => setMcpToken(e.target.value)}
+                    />
+                  </>
                 )}
                 <button
                   type="button"
@@ -748,7 +903,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   onClick={async () => {
                     setMcpBusy(true);
                     setStatus(null);
-                    const parts = mcpCommandLine.trim().split(/\s+/).filter(Boolean);
+                    const parts = splitCommandLine(mcpCommandLine.trim());
                     try {
                       const updated = await api.saveMcpServer({
                         name: mcpName.trim(),
@@ -756,12 +911,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         command: parts[0] ?? "",
                         args: parts.slice(1),
                         url: mcpUrl.trim(),
+                        auth_token: mcpTransport === "http" && mcpToken.trim() ? mcpToken.trim() : undefined,
                         enabled: true,
                       });
                       setMcpServers(updated);
                       setMcpName("");
                       setMcpCommandLine("");
                       setMcpUrl("");
+                      setMcpToken("");
                       setStatus("MCP server connected & schema pinned.");
                     } catch (err) {
                       setStatus(err instanceof Error ? err.message : String(err));
@@ -911,6 +1068,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <RotateCcw size={14} /> Replay Onboarding Guide
                 </button>
               </div>
+            </div>
+          </div>
+
+          <div className="settings-section-group">
+            <div className="settings-group-label">App Icon</div>
+            <div className="settings-inset-group" style={{ padding: "0.85rem" }}>
+              <AppIconPicker
+                value={uiPrefs.app_icon ?? "default"}
+                onChange={(nextIcon) => {
+                  void onSaveUiPrefs({ ...uiPrefs, app_icon: nextIcon });
+                  api.setAppIcon?.(nextIcon).catch(() => {});
+                }}
+              />
             </div>
           </div>
 

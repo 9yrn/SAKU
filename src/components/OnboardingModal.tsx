@@ -4,6 +4,7 @@ import { AlertCircle, CheckCircle2, FolderPlus, StickyNote, Terminal } from "luc
 import { api } from "../bridge";
 import {
   isNonMacDesktop,
+  type AppIconId,
   type AvatarCustomization,
   AvatarId,
   LocalRuntimeStatus,
@@ -13,6 +14,7 @@ import {
   UserProfileContext,
   VerifyProviderResult,
 } from "../types";
+import { AppIconPicker } from "./AppIconPicker";
 import { AvatarStudio } from "./AvatarStudio";
 import { SakuLogoMark } from "./SakuLogoMark";
 
@@ -76,6 +78,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
   const [age, setAge] = useState(uiPrefs.user_profile?.age || "");
   const [interests, setInterests] = useState(uiPrefs.user_profile?.interests || "");
   const [starterFriend, setStarterFriend] = useState<AvatarId>(uiPrefs.default_avatar || "saku");
+  const [appIcon, setAppIcon] = useState<AppIconId>(uiPrefs.app_icon || "default");
   const [customizations, setCustomizations] = useState<Record<AvatarId, AvatarCustomization>>(
     uiPrefs.avatar_customizations,
   );
@@ -143,6 +146,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
       user_name: cleanName,
       user_profile: hasProfile ? profile : uiPrefs.user_profile,
       default_avatar: starterFriend,
+      app_icon: appIcon,
       avatar_customizations: customizations,
       menu_bar_enabled: menuBarEnabled,
       quick_shortcut_enabled: menuBarEnabled ? shortcutEnabled : false,
@@ -289,6 +293,12 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                     setCustomizations((prev) => ({ ...prev, [id]: next }))
                   }
                 />
+                <div style={{ width: "100%", marginTop: "0.75rem", display: "grid", gap: "0.4rem" }}>
+                  <div className="muted-copy" style={{ fontSize: "0.76rem", textAlign: "center" }}>
+                    Choose your app icon
+                  </div>
+                  <AppIconPicker compact value={appIcon} onChange={setAppIcon} />
+                </div>
               </>
             )}
 

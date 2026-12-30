@@ -5,8 +5,8 @@ import { SLASH_MODE_PRESETS, isPresetModified, type BehaviorConfig } from "../ty
 import { CitationText } from "../components/CitationText";
 
 describe("Theme Presets & WCAG AA Contrast", () => {
-  it("validates all 3 built-in JSON theme presets and satisfies WCAG AA contrast", () => {
-    expect(BUILTIN_THEMES).toHaveLength(3);
+  it("validates all 6 built-in JSON theme presets and satisfies WCAG AA contrast", () => {
+    expect(BUILTIN_THEMES).toHaveLength(6);
     for (const theme of BUILTIN_THEMES) {
       const roundTrip = validateThemeJson(JSON.parse(JSON.stringify(theme)));
       expect(roundTrip.id).toBe(theme.id);

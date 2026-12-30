@@ -204,6 +204,37 @@ export interface McpServerInput {
   enabled: boolean;
 }
 
+export interface McpAppPreset {
+  id: string;
+  app_kind: string;
+  label: string;
+  description: string;
+  transport: "stdio" | "http";
+  command: string;
+  args: string[];
+  url: string;
+  runtime_ready: boolean;
+  runtime_hint: string;
+}
+
+export interface McpBenchmarkResult {
+  server_id: string;
+  server_name: string;
+  transport: string;
+  connected: boolean;
+  tool_count: number;
+  read_only_tool_count: number;
+  init_and_list_ms: number;
+  schema_hash_ms: number;
+  sample_tool_name: string | null;
+  call_iterations: number;
+  single_session_p50_ms: number | null;
+  single_session_p95_ms: number | null;
+  cold_spawn_call_ms: number | null;
+  payload_bytes: number;
+  error: string | null;
+}
+
 export interface OsSyncSummary {
   events_count: number;
   reminders_count: number;
@@ -516,6 +547,15 @@ export function isNonMacDesktop(): boolean {
   return /Win|Linux/i.test(plat) && !/Mac/i.test(plat);
 }
 
+export type AppIconId =
+  | "default"
+  | "grid-saku"
+  | "midnight-chat"
+  | "lavender-saku"
+  | "squad-prism"
+  | "glossy-saku"
+  | "pixel-terminal";
+
 export interface UiPrefs {
   active_theme: string;
   custom_themes: ThemeTokens[];
@@ -528,6 +568,7 @@ export interface UiPrefs {
   onboarding_completed: boolean;
   font_preset: FontPreset;
   default_avatar: AvatarId;
+  app_icon?: AppIconId;
   avatar_customizations: Record<AvatarId, AvatarCustomization>;
   workspace_layout: WorkspaceLayout;
   menu_bar_enabled: boolean;
@@ -590,6 +631,7 @@ export const DEFAULT_UI_PREFS: UiPrefs = {
   onboarding_completed: false,
   font_preset: "rounded",
   default_avatar: "saku",
+  app_icon: "default",
   avatar_customizations: DEFAULT_AVATAR_CUSTOMIZATIONS,
   workspace_layout: "tabs",
   menu_bar_enabled: true,

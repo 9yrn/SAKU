@@ -4,8 +4,8 @@ use crate::db::{
     Citation, CollaborationTurn, RoutingConfig, SharedNote, VaultActionRecord,
 };
 use crate::learning::{
-    classify_context_tier, compute_tiered_context_budget, get_top_playbook_rules,
-    retrieve_similar_exemplars, save_last_applied_rules, ContextTier,
+    classify_task_plan, compute_tiered_context_budget, get_top_playbook_rules,
+    record_execution_lesson, retrieve_similar_exemplars, save_last_applied_rules, ContextTier,
 };
 use crate::llm::{
     self, run_llm_completion_with_learning, run_llm_turn_with_options, LlmPromptOptions,
@@ -171,6 +171,7 @@ async fn run_delegate_batch(
                     } else {
                         Some(squad_proto.as_str())
                     },
+                    task_strategy: None,
                     suppress_tag_prefix: false,
                 };
                 let res = run_llm_turn_with_options(
@@ -421,17 +422,34 @@ pub(crate) async fn execute_send_chat_message(
         collab_turns.push(handoff_turn);
     }
 
+    let mcp_servers_cached = state
+        .with_db(mcp::list_mcp_servers_from_db)
+        .unwrap_or_default();
+    let mcp_tool_specs = tools::mcp_tools_to_specs(&mcp_servers_cached);
     let handoff_plan = plan_friend_delegations(&routed_avatar, clean_prompt, allow_auto_handoffs);
-    let tier = classify_context_tier(
+    let task_plan = classify_task_plan(
         clean_prompt,
         &web_intent,
         has_explicit_scope,
         !handoff_plan.is_empty(),
         verify_pass == Some(true),
+        !mcp_tool_specs.is_empty(),
     );
+    let tier = task_plan.context_tier;
     let budget = compute_tiered_context_budget(&effective_provider, &active_model, tier);
     let skip_vault_search = budget.max_chunks == 0;
     let want_web = !matches!(web_intent, web::WebIntent::None);
+
+    // Ensure complex deliverables/research never truncate under terse directness defaults
+    if effective_behavior.max_tokens_override.is_none()
+        && llm::derived_max_tokens(&effective_behavior) < task_plan.min_max_tokens
+    {
+        effective_behavior.max_tokens_override = Some(task_plan.min_max_tokens);
+    }
+    // Scale reasoning effort upward for complex tasks without downgrading explicit user high effort
+    if !effective_behavior.reasoning_effort.eq_ignore_ascii_case("high") {
+        effective_behavior.reasoning_effort = task_plan.effort.as_str().to_string();
+    }
 
     if auto_route == Some(true) || collab_turns.iter().any(|t| t.handoff) {
         let _ = app.emit(
@@ -604,6 +622,7 @@ pub(crate) async fn execute_send_chat_message(
 
     let allow_writes = allow_vault_writes.unwrap_or(false);
     let mut turn_tainted = initial_web_tainted;
+    let mut recovered_from_tool_failure = false;
     let completion_res = if verify_pass == Some(true) {
         let draft = run_llm_completion_with_learning(
             &app,
@@ -700,25 +719,27 @@ pub(crate) async fn execute_send_chat_message(
             Err(e) => Err(e),
         }
     } else {
-        let supports_native_tools =
-            !crate::subscription_cli::is_subscription_provider(&effective_provider);
-        let available_tools = if skip_vault_search || !supports_native_tools {
+        let is_sub = crate::subscription_cli::is_subscription_provider(&effective_provider);
+        let max_hops = task_plan.max_tool_hops;
+        let mut available_tools = if max_hops == 0 {
             Vec::new()
         } else {
-            let mut list = tools::builtin_tool_specs(eff_web_mode != "off", allow_writes);
-            if let Ok(servers) = state.with_db(mcp::list_mcp_servers_from_db) {
-                list.extend(tools::mcp_tools_to_specs(&servers));
-            }
-            list
+            tools::builtin_tool_specs(eff_web_mode != "off", allow_writes)
         };
+        if max_hops > 0 {
+            available_tools.extend(mcp_tool_specs.clone());
+        }
         let allow_mid_turn_tags = tier != ContextTier::Instant
             && collab_turns.len() < MAX_TOTAL_DELEGATES;
         let squad_proto =
             llm::build_squad_protocol_block(&routed_avatar, allow_mid_turn_tags, MAX_DELEGATE_DEPTH);
-        // Ponytail fast-path: use the fastest benchmarked tier for Instant/MicroFact utility turns;
-        // preserve the user's exact chosen model for FocusedVault / DeepSynthesis lead replies.
+        // Ponytail fast-path: use the fastest benchmarked tier for Casual/MicroFact utility turns;
+        // preserve the user's exact chosen model for FocusedVault / DeepSynthesis / ToolWorkflow replies.
         let (lead_model_owned, lead_effort_override) =
-            if matches!(tier, ContextTier::Instant | ContextTier::MicroFact) && collab_turns.is_empty() {
+            if matches!(tier, ContextTier::Instant | ContextTier::MicroFact)
+                && collab_turns.is_empty()
+                && task_plan.category != crate::learning::TaskCategory::ToolWorkflow
+            {
                 let (m, eff) = resolve_delegate_model(&routing, &effective_provider, &active_model);
                 (Some(m), Some(eff))
             } else {
@@ -727,14 +748,20 @@ pub(crate) async fn execute_send_chat_message(
         let mut extra_msgs: Vec<(String, String)> = Vec::new();
         let mut hop = 0usize;
         let mut used_mid_turn_delegation = false;
+        let mut dead_ends = tools::DeadEndTracker::new();
+        let mut saw_tool_failure = false;
+        let mut surrender_retries = 0usize;
         loop {
-            let hop_tools: &[tools::ToolSpec] = if tools::run_bounded_tool_loop_check(hop) {
-                &available_tools
-            } else {
-                &[]
-            };
+            let hop_tools: &[tools::ToolSpec] =
+                if tools::run_bounded_tool_loop_check_limit(hop, max_hops) {
+                    &available_tools
+                } else {
+                    &[]
+                };
             if let Some(eff) = lead_effort_override {
-                effective_behavior.reasoning_effort = eff.to_string();
+                if !saw_tool_failure {
+                    effective_behavior.reasoning_effort = eff.to_string();
+                }
             }
             let lead_opts = LlmPromptOptions {
                 compact_persona: budget.compact_persona,
@@ -744,7 +771,13 @@ pub(crate) async fn execute_send_chat_message(
                 } else {
                     None
                 },
-                suppress_tag_prefix: allow_mid_turn_tags && !used_mid_turn_delegation,
+                task_strategy: if task_plan.strategy_block.is_empty() {
+                    None
+                } else {
+                    Some(task_plan.strategy_block.as_str())
+                },
+                suppress_tag_prefix: (allow_mid_turn_tags && !used_mid_turn_delegation)
+                    || (is_sub && !hop_tools.is_empty()),
             };
             let turn_res = run_llm_turn_with_options(
                 &app,
@@ -861,9 +894,34 @@ pub(crate) async fn execute_send_chat_message(
                         }
                     }
 
-                    if outcome.tool_calls.is_empty() || !tools::run_bounded_tool_loop_check(hop) {
+                    if outcome.tool_calls.is_empty()
+                        || !tools::run_bounded_tool_loop_check_limit(hop, max_hops)
+                    {
                         let (cleaned_final, _) =
                             extract_agent_delegation_tags(&outcome.text, &routed_avatar);
+                        // 1-shot output guardrail: block premature surrender if recovery tools & hop budget remain
+                        if surrender_retries == 0
+                            && !available_tools.is_empty()
+                            && tools::run_bounded_tool_loop_check_limit(hop, max_hops)
+                            && tools::is_premature_tool_surrender(&cleaned_final)
+                        {
+                            surrender_retries += 1;
+                            hop += 1;
+                            saw_tool_failure = true;
+                            effective_behavior.reasoning_effort = "high".into();
+                            extra_msgs.push(("assistant".into(), cleaned_final));
+                            extra_msgs.push((
+                                "user".into(),
+                                format!(
+                                    "<tool_recovery>\nDo not surrender yet—you still have tool hops remaining. Pivot immediately to an alternative tool (`fetch_url`, `take_snapshot`, `web_search`, `search_vault`, or a broader DOM selector) to retrieve the actual content before answering.\n</tool_recovery>\n<voice_anchor>{}</voice_anchor>",
+                                    llm::voice_anchor_for(&routed_avatar)
+                                ),
+                            ));
+                            continue;
+                        }
+                        if saw_tool_failure && !tools::is_premature_tool_surrender(&cleaned_final) && !cleaned_final.trim().is_empty() {
+                            recovered_from_tool_failure = true;
+                        }
                         let final_text = if cleaned_final.trim().is_empty() {
                             "I ran the requested checks but did not generate a final summary. Please try rephrasing your question.".to_string()
                         } else {
@@ -878,6 +936,12 @@ pub(crate) async fn execute_send_chat_message(
                             tool_summary_lines.push(format!("Tool '{}' is unavailable.", tc.name));
                             continue;
                         };
+                        if let Some(loop_block) = dead_ends.check_before_call(&tc.name, &tc.arguments) {
+                            saw_tool_failure = true;
+                            effective_behavior.reasoning_effort = "high".into();
+                            tool_summary_lines.push(format!("<tool_recovery>\n{loop_block}\n</tool_recovery>"));
+                            continue;
+                        }
                         match tools::classify_tool_action(spec, turn_tainted) {
                             tools::ToolDecision::AutoExecute => {
                                 if tc.name == "search_vault" {
@@ -921,11 +985,17 @@ pub(crate) async fn execute_send_chat_message(
                                         .map(|h| format!("{} ({}): {}", h.doc_title, h.heading, h.snippet))
                                         .collect::<Vec<_>>()
                                         .join("\n---\n");
-                                    tool_summary_lines.push(tools::wrap_untrusted_tool_output(
+                                    let (formatted, failed) = tools::format_tool_output_with_recovery(
                                         &tc.name,
                                         None,
                                         if text.is_empty() { "No matching vault notes found." } else { &text },
-                                    ));
+                                    );
+                                    dead_ends.record_outcome(&tc.name, &tc.arguments, failed);
+                                    if failed {
+                                        saw_tool_failure = true;
+                                        effective_behavior.reasoning_effort = "high".into();
+                                    }
+                                    tool_summary_lines.push(formatted);
                                 } else if tc.name == "web_search" {
                                     turn_tainted = true;
                                     let q = tc
@@ -945,11 +1015,17 @@ pub(crate) async fn execute_send_chat_message(
                                         .map(|c| format!("{} [{}]: {}", c.doc_title, c.path_or_ref, c.snippet))
                                         .collect::<Vec<_>>()
                                         .join("\n---\n");
-                                    tool_summary_lines.push(tools::wrap_untrusted_tool_output(
+                                    let (formatted, failed) = tools::format_tool_output_with_recovery(
                                         &tc.name,
                                         None,
                                         if text.is_empty() { "No live web results found." } else { &text },
-                                    ));
+                                    );
+                                    dead_ends.record_outcome(&tc.name, &tc.arguments, failed);
+                                    if failed {
+                                        saw_tool_failure = true;
+                                        effective_behavior.reasoning_effort = "high".into();
+                                    }
+                                    tool_summary_lines.push(formatted);
                                 } else if tc.name == "fetch_url" {
                                     turn_tainted = true;
                                     let u = tc.arguments.get("url").and_then(|v| v.as_str()).unwrap_or("");
@@ -965,11 +1041,17 @@ pub(crate) async fn execute_send_chat_message(
                                         .map(|c| format!("{} [{}]: {}", c.doc_title, c.path_or_ref, c.snippet))
                                         .collect::<Vec<_>>()
                                         .join("\n---\n");
-                                    tool_summary_lines.push(tools::wrap_untrusted_tool_output(
+                                    let (formatted, failed) = tools::format_tool_output_with_recovery(
                                         &tc.name,
                                         None,
                                         if text.is_empty() { "Could not read that URL." } else { &text },
-                                    ));
+                                    );
+                                    dead_ends.record_outcome(&tc.name, &tc.arguments, failed);
+                                    if failed {
+                                        saw_tool_failure = true;
+                                        effective_behavior.reasoning_effort = "high".into();
+                                    }
+                                    tool_summary_lines.push(formatted);
                                 } else if let Some((srv_id, raw_tool)) = tools::parse_mcp_namespaced_tool(&tc.name) {
                                     turn_tainted = true;
                                     let loaded = state.with_db(|conn| {
@@ -987,11 +1069,17 @@ pub(crate) async fn execute_send_chat_message(
                                             .unwrap_or_else(|e| format!("MCP error: {e}")),
                                         Err(e) => e,
                                     };
-                                    tool_summary_lines.push(tools::wrap_untrusted_tool_output(
+                                    let (formatted, failed) = tools::format_tool_output_with_recovery(
                                         raw_tool,
                                         Some(srv_id),
                                         &out_text,
-                                    ));
+                                    );
+                                    dead_ends.record_outcome(&tc.name, &tc.arguments, failed);
+                                    if failed {
+                                        saw_tool_failure = true;
+                                        effective_behavior.reasoning_effort = "high".into();
+                                    }
+                                    tool_summary_lines.push(formatted);
                                 }
                             }
                             tools::ToolDecision::RequireApproval { reason: _ } => {
@@ -1014,14 +1102,53 @@ pub(crate) async fn execute_send_chat_message(
                                     tainted: turn_tainted,
                                     created_at: now_unix(),
                                 };
+                                let (tx, rx) = tokio::sync::oneshot::channel::<Result<String, String>>();
                                 if let Ok(mut g) = state.pending_approvals.lock() {
-                                    g.insert(appr_id, pending.clone());
+                                    g.insert(appr_id.clone(), pending.clone());
+                                }
+                                if let Ok(mut w) = state.pending_approval_waiters.lock() {
+                                    w.insert(appr_id.clone(), tx);
                                 }
                                 let _ = app.emit("saku://tool-approval", pending);
-                                tool_summary_lines.push(format!(
-                                    "Tool '{}' requires explicit user approval in SAKU UI and has NOT executed yet. Explain what was queued and continue.",
-                                    tc.name
-                                ));
+                                match tokio::time::timeout(std::time::Duration::from_secs(180), rx).await {
+                                    Ok(Ok(Ok(out_text))) => {
+                                        let (raw_tool, srv_id) = tools::parse_mcp_namespaced_tool(&tc.name)
+                                            .map(|(s, t)| (t, Some(s)))
+                                            .unwrap_or((tc.name.as_str(), spec.server_id.as_deref()));
+                                        if srv_id.is_some() {
+                                            turn_tainted = true;
+                                        }
+                                        let (formatted, failed) = tools::format_tool_output_with_recovery(
+                                            raw_tool,
+                                            srv_id,
+                                            &out_text,
+                                        );
+                                        dead_ends.record_outcome(&tc.name, &tc.arguments, failed);
+                                        if failed {
+                                            saw_tool_failure = true;
+                                            effective_behavior.reasoning_effort = "high".into();
+                                        }
+                                        tool_summary_lines.push(formatted);
+                                    }
+                                    Ok(Ok(Err(reason))) => {
+                                        tool_summary_lines.push(format!(
+                                            "Tool '{}' was denied or failed: {reason}",
+                                            tc.name
+                                        ));
+                                    }
+                                    Ok(Err(_)) | Err(_) => {
+                                        if let Ok(mut g) = state.pending_approvals.lock() {
+                                            g.remove(&appr_id);
+                                        }
+                                        if let Ok(mut w) = state.pending_approval_waiters.lock() {
+                                            w.remove(&appr_id);
+                                        }
+                                        tool_summary_lines.push(format!(
+                                            "Approval for '{}' timed out; the tool did not run.",
+                                            tc.name
+                                        ));
+                                    }
+                                }
                             }
                             tools::ToolDecision::Blocked { reason } => {
                                 tool_summary_lines.push(format!("Blocked '{}': {reason}", tc.name));
@@ -1105,6 +1232,14 @@ pub(crate) async fn execute_send_chat_message(
                 if tools::allow_auto_playbook_write(turn_tainted) {
                     let applied_ids: Vec<String> = playbook_rules.iter().map(|r| r.id.clone()).collect();
                     let _ = save_last_applied_rules(conn, &routed_avatar, &applied_ids);
+                    if recovered_from_tool_failure {
+                        let _ = record_execution_lesson(
+                            conn,
+                            &routed_avatar,
+                            "tool_recovery",
+                            "When a primary search or lookup returns empty, broaden keywords or pivot to a secondary tool before answering.",
+                        );
+                    }
                     let updated_growth = record_agent_interaction(conn, &routed_avatar, clean_prompt)?;
                     let _ = sync_growth_markdown(&state.vault_path, &updated_growth);
                 }

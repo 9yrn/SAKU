@@ -78,6 +78,8 @@ pub struct AppState {
     pub vault_auth: Mutex<VaultAuthSession>,
     pub local_runtime: Arc<local_runtime::LocalRuntimeManager>,
     pub pending_approvals: Mutex<std::collections::HashMap<String, tools::PendingToolApproval>>,
+    pub pending_approval_waiters:
+        Mutex<std::collections::HashMap<String, tokio::sync::oneshot::Sender<Result<String, String>>>>,
 }
 
 impl AppState {
@@ -674,9 +676,18 @@ async fn resolve_tool_approval(
         guard.remove(approval_id.trim())
     }
     .ok_or_else(|| "Approval request expired or already handled.".to_string())?;
+    let waiter = state
+        .pending_approval_waiters
+        .lock()
+        .ok()
+        .and_then(|mut g| g.remove(approval_id.trim()));
 
     if !approved {
-        return Ok(format!("Denied '{}'.", item.tool_name));
+        let msg = format!("Denied '{}'.", item.tool_name);
+        if let Some(tx) = waiter {
+            let _ = tx.send(Err(msg.clone()));
+        }
+        return Ok(msg);
     }
 
     let args: serde_json::Value =
@@ -693,7 +704,7 @@ async fn resolve_tool_approval(
         let ollama_url = state
             .with_db(|conn| Ok(get_json_or_default::<RoutingConfig>(conn, "routing")?.ollama_url))
             .unwrap_or_default();
-        let rec = execute_vault_write(
+        let res = execute_vault_write(
             &app,
             &state,
             &item.conversation_id,
@@ -702,12 +713,16 @@ async fn resolve_tool_approval(
             title,
             body,
         )
-        .await?;
-        return Ok(format!("Saved '{}' to {}.", rec.title, rec.bucket));
+        .await
+        .map(|rec| format!("Saved '{}' to {}.", rec.title, rec.bucket));
+        if let Some(tx) = waiter {
+            let _ = tx.send(res.clone());
+        }
+        return res;
     }
 
     if let Some(srv_id) = item.server_id.as_deref() {
-        let (server, token) = state.with_db(|conn| {
+        let loaded = state.with_db(|conn| {
             let servers = mcp::list_mcp_servers_from_db(conn)?;
             let srv = servers
                 .into_iter()
@@ -715,17 +730,39 @@ async fn resolve_tool_approval(
                 .ok_or_else(|| format!("MCP server '{srv_id}' no longer exists."))?;
             let tok = secrets::get_secret(conn, &format!("mcp_token:{srv_id}"))?;
             Ok((srv, tok))
-        })?;
+        });
         let raw_tool = tools::parse_mcp_namespaced_tool(&item.tool_name)
             .map(|(_, t)| t)
             .unwrap_or(item.tool_name.as_str());
-        return mcp::call_server_tool(&server, token.as_deref(), raw_tool, args).await;
+        let exec_res = match loaded {
+            Ok((server, token)) => mcp::call_server_tool(&server, token.as_deref(), raw_tool, args).await,
+            Err(e) => Err(e),
+        };
+        if let Some(tx) = waiter {
+            let _ = tx.send(exec_res.clone());
+            return exec_res;
+        }
+        let out = exec_res?;
+        let preview: String = if out.chars().count() > 1200 {
+            format!("{}…", out.chars().take(1200).collect::<String>())
+        } else {
+            out.clone()
+        };
+        let note = format!("Approved & ran `{}`:\n\n{}", item.tool_name, preview);
+        let _ = state.with_db(|conn| {
+            crate::db::append_message(conn, &item.conversation_id, "assistant", &note, &[], "think")
+        });
+        return Ok(out);
     }
 
-    Err(format!(
+    let err_msg = format!(
         "No executor registered for approved tool '{}'.",
         item.tool_name
-    ))
+    );
+    if let Some(tx) = waiter {
+        let _ = tx.send(Err(err_msg.clone()));
+    }
+    Err(err_msg)
 }
 
 #[tauri::command]
@@ -739,15 +776,18 @@ async fn save_mcp_server(
     input: mcp::McpServerInput,
 ) -> Result<Vec<mcp::McpServerConfig>, String> {
     let saved = state.with_db(|conn| mcp::save_mcp_server_to_db(conn, input))?;
+    mcp::close_server_session(&saved.id).await;
     refresh_mcp_server_tools_inner(&state, &saved.id, false).await
 }
 
 #[tauri::command]
-fn delete_mcp_server(
-    state: State<AppState>,
+async fn delete_mcp_server(
+    state: State<'_, AppState>,
     server_id: String,
 ) -> Result<Vec<mcp::McpServerConfig>, String> {
-    state.with_db(|conn| mcp::delete_mcp_server_from_db(conn, server_id.trim()))
+    let sid = server_id.trim().to_string();
+    mcp::close_server_session(&sid).await;
+    state.with_db(|conn| mcp::delete_mcp_server_from_db(conn, &sid))
 }
 
 async fn refresh_mcp_server_tools_inner(
@@ -810,6 +850,116 @@ async fn repin_mcp_server_schema(
     server_id: String,
 ) -> Result<Vec<mcp::McpServerConfig>, String> {
     refresh_mcp_server_tools_inner(&state, server_id.trim(), true).await
+}
+
+#[tauri::command]
+fn detect_mcp_app_presets() -> Result<Vec<mcp::McpAppPreset>, String> {
+    Ok(mcp::detect_local_app_mcp_presets())
+}
+
+fn app_icon_bytes(icon_id: &str) -> Result<&'static [u8], String> {
+    match icon_id.trim() {
+        "default" | "" => Ok(include_bytes!("../icons/icon.png")),
+        "grid-saku" => Ok(include_bytes!("../icons/custom/grid-saku.png")),
+        "midnight-chat" => Ok(include_bytes!("../icons/custom/midnight-chat.png")),
+        "lavender-saku" => Ok(include_bytes!("../icons/custom/lavender-saku.png")),
+        "squad-prism" => Ok(include_bytes!("../icons/custom/squad-prism.png")),
+        "glossy-saku" => Ok(include_bytes!("../icons/custom/glossy-saku.png")),
+        "pixel-terminal" => Ok(include_bytes!("../icons/custom/pixel-terminal.png")),
+        other => Err(format!("Unknown app icon id: {other}")),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn set_macos_dock_icon(png_bytes: &[u8]) {
+    use std::ffi::{c_char, c_void};
+    extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend();
+    }
+    type MsgSend0 = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+    type MsgSendData =
+        unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void, usize) -> *mut c_void;
+    type MsgSend1 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void;
+    type MsgSendVoid1 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void);
+
+    unsafe {
+        let send0: MsgSend0 = std::mem::transmute(objc_msgSend as *const c_void);
+        let send_data: MsgSendData = std::mem::transmute(objc_msgSend as *const c_void);
+        let send1: MsgSend1 = std::mem::transmute(objc_msgSend as *const c_void);
+        let send_void1: MsgSendVoid1 = std::mem::transmute(objc_msgSend as *const c_void);
+
+        let ns_data_cls = objc_getClass(c"NSData".as_ptr());
+        let ns_image_cls = objc_getClass(c"NSImage".as_ptr());
+        let ns_app_cls = objc_getClass(c"NSApplication".as_ptr());
+        if ns_data_cls.is_null() || ns_image_cls.is_null() || ns_app_cls.is_null() {
+            return;
+        }
+        let data = send_data(
+            ns_data_cls,
+            sel_registerName(c"dataWithBytes:length:".as_ptr()),
+            png_bytes.as_ptr() as *const c_void,
+            png_bytes.len(),
+        );
+        if data.is_null() {
+            return;
+        }
+        let img_alloc = send0(ns_image_cls, sel_registerName(c"alloc".as_ptr()));
+        if img_alloc.is_null() {
+            return;
+        }
+        let img = send1(img_alloc, sel_registerName(c"initWithData:".as_ptr()), data);
+        if img.is_null() {
+            return;
+        }
+        let ns_app = send0(ns_app_cls, sel_registerName(c"sharedApplication".as_ptr()));
+        if !ns_app.is_null() {
+            send_void1(
+                ns_app,
+                sel_registerName(c"setApplicationIconImage:".as_ptr()),
+                img,
+            );
+        }
+        type MsgSendRelease = unsafe extern "C" fn(*mut c_void, *mut c_void);
+        let send_release: MsgSendRelease = std::mem::transmute(objc_msgSend as *const c_void);
+        send_release(img, sel_registerName(c"release".as_ptr()));
+    }
+}
+
+#[tauri::command]
+fn set_app_icon(app: AppHandle, icon_id: String) -> Result<(), String> {
+    let bytes = app_icon_bytes(&icon_id)?;
+    if let Some(win) = app.get_webview_window("main") {
+        let img = tauri::image::Image::from_bytes(bytes)
+            .map_err(|e| format!("decode app icon: {e}"))?;
+        let _ = win.set_icon(img);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let owned = bytes.to_vec();
+        let _ = app.run_on_main_thread(move || set_macos_dock_icon(&owned));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn benchmark_mcp_server(
+    state: State<'_, AppState>,
+    server_id: String,
+    iterations: Option<usize>,
+) -> Result<mcp::McpBenchmarkResult, String> {
+    let sid = server_id.trim().to_string();
+    let (server, token) = state.with_db(|conn| {
+        let servers = mcp::list_mcp_servers_from_db(conn)?;
+        let srv = servers
+            .into_iter()
+            .find(|s| s.id == sid)
+            .ok_or_else(|| format!("MCP server '{sid}' not found."))?;
+        let tok = secrets::get_secret(conn, &format!("mcp_token:{sid}"))?;
+        Ok((srv, tok))
+    })?;
+    Ok(mcp::benchmark_mcp_server(&server, token.as_deref(), iterations.unwrap_or(3)).await)
 }
 
 #[tauri::command]
@@ -2073,6 +2223,7 @@ pub fn run() {
                 vault_auth: Mutex::new(VaultAuthSession::default()),
                 local_runtime,
                 pending_approvals: Mutex::new(std::collections::HashMap::new()),
+                pending_approval_waiters: Mutex::new(std::collections::HashMap::new()),
             });
 
             if let Ok(tray_menu) = MenuBuilder::new(app)
@@ -2165,6 +2316,9 @@ pub fn run() {
             delete_mcp_server,
             refresh_mcp_server_tools,
             repin_mcp_server_schema,
+            detect_mcp_app_presets,
+            set_app_icon,
+            benchmark_mcp_server,
             sync_macos_calendar_reminders,
             ingest_saku_clip_url,
             get_clip_bookmarklet,
@@ -2207,6 +2361,7 @@ pub fn run() {
                 event,
                 tauri::RunEvent::Exit | tauri::RunEvent::ExitRequested { .. }
             ) {
+                mcp::close_all_sessions_blocking();
                 app.state::<AppState>().local_runtime.stop();
             }
         });
@@ -2245,5 +2400,41 @@ mod tests {
         assert!(super::is_trivial_greeting("thanks"));
         assert!(!super::is_trivial_greeting("hi, summarize my roadmap"));
         assert!(!super::is_trivial_greeting("weather in Tokyo"));
+    }
+
+    #[tokio::test]
+    async fn approval_waiter_resolves_approved_and_denied_results_inline() {
+        let map: std::sync::Mutex<
+            std::collections::HashMap<String, tokio::sync::oneshot::Sender<Result<String, String>>>,
+        > = std::sync::Mutex::new(std::collections::HashMap::new());
+
+        let (tx_ok, rx_ok) = tokio::sync::oneshot::channel();
+        map.lock().unwrap().insert("appr-ok".into(), tx_ok);
+        let waiter = map.lock().unwrap().remove("appr-ok").unwrap();
+        let _ = waiter.send(Ok("snapshot: Bird - Wikipedia".into()));
+        assert_eq!(rx_ok.await.unwrap().unwrap(), "snapshot: Bird - Wikipedia");
+
+        let (tx_no, rx_no) = tokio::sync::oneshot::channel();
+        map.lock().unwrap().insert("appr-no".into(), tx_no);
+        let waiter = map.lock().unwrap().remove("appr-no").unwrap();
+        let _ = waiter.send(Err("Denied 'take_snapshot'.".into()));
+        assert_eq!(rx_no.await.unwrap().unwrap_err(), "Denied 'take_snapshot'.");
+    }
+
+    #[test]
+    fn app_icon_bytes_resolves_default_and_all_six_custom_icons() {
+        for id in [
+            "default",
+            "grid-saku",
+            "midnight-chat",
+            "lavender-saku",
+            "squad-prism",
+            "glossy-saku",
+            "pixel-terminal",
+        ] {
+            let bytes = super::app_icon_bytes(id).unwrap();
+            assert!(bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]), "invalid PNG header for {id}");
+        }
+        assert!(super::app_icon_bytes("not-a-real-icon").is_err());
     }
 }

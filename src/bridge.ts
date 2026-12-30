@@ -3,6 +3,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AgentGrowth,
   AgentLearningState,
+  AppIconId,
   BehaviorConfig,
   BenchmarkReport,
   BootstrapState,
@@ -19,6 +20,8 @@ import type {
   LocalRuntimeProgress,
   LocalRuntimeStatus,
   LocalSetupResult,
+  McpAppPreset,
+  McpBenchmarkResult,
   McpServerConfig,
   McpServerInput,
   OsSyncSummary,
@@ -227,11 +230,18 @@ export const api = {
     invoke<McpServerConfig[]>("refresh_mcp_server_tools", { serverId }),
   repinMcpServerSchema: (serverId: string) =>
     invoke<McpServerConfig[]>("repin_mcp_server_schema", { serverId }),
+  detectMcpAppPresets: () => invoke<McpAppPreset[]>("detect_mcp_app_presets"),
+  benchmarkMcpServer: (serverId: string, iterations?: number) =>
+    invoke<McpBenchmarkResult>("benchmark_mcp_server", {
+      serverId,
+      iterations: iterations ?? null,
+    }),
   syncMacosCalendarReminders: () =>
     invoke<OsSyncSummary>("sync_macos_calendar_reminders"),
   ingestSakuClipUrl: (clipUrl: string) =>
     invoke<SyncResult>("ingest_saku_clip_url", { clipUrl }),
   getClipBookmarklet: () => invoke<string>("get_clip_bookmarklet"),
+  setAppIcon: (iconId: AppIconId) => invoke<void>("set_app_icon", { iconId }),
   onChatStream: (handler: (payload: StreamEventPayload) => void): Promise<UnlistenFn> =>
     listen<StreamEventPayload>("saku://chat-stream", (e) => handler(e.payload)),
 };

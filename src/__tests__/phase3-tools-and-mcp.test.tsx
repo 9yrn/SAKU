@@ -49,6 +49,49 @@ const { mockApi, capturedHandlers } = vi.hoisted(() => ({
     deleteMcpServer: vi.fn().mockResolvedValue([]),
     refreshMcpServerTools: vi.fn().mockResolvedValue([]),
     repinMcpServerSchema: vi.fn().mockResolvedValue([]),
+    detectMcpAppPresets: vi.fn().mockResolvedValue([
+      {
+        id: "preset-obsidian",
+        app_kind: "obsidian",
+        label: "Obsidian Vault (MyVault)",
+        description: "Read-only filesystem access to local Obsidian notes",
+        transport: "stdio",
+        command: "npx",
+        args: ["-y", "@modelcontextprotocol/server-filesystem", "/Users/me/MyVault"],
+        url: "",
+        runtime_ready: true,
+        runtime_hint: "npx ready",
+      },
+      {
+        id: "preset-figma",
+        app_kind: "figma",
+        label: "Figma Dev Mode (Local HTTP)",
+        description: "Enable Dev Mode MCP Server in Figma Desktop",
+        transport: "http",
+        command: "",
+        args: [],
+        url: "http://127.0.0.1:3845/mcp",
+        runtime_ready: true,
+        runtime_hint: "Local HTTP",
+      },
+    ]),
+    benchmarkMcpServer: vi.fn().mockResolvedValue({
+      server_id: "notes-mcp",
+      server_name: "Notes MCP",
+      transport: "stdio",
+      connected: true,
+      tool_count: 1,
+      read_only_tool_count: 1,
+      init_and_list_ms: 42.5,
+      schema_hash_ms: 0.2,
+      sample_tool_name: "read_note",
+      call_iterations: 3,
+      single_session_p50_ms: 1.8,
+      single_session_p95_ms: 2.4,
+      cold_spawn_call_ms: 44.1,
+      payload_bytes: 128,
+      error: null,
+    }),
     getSemanticEmbeddingStatus: vi.fn().mockResolvedValue({
       installed: false,
       loaded: false,
@@ -85,7 +128,7 @@ vi.mock("@tauri-apps/api/webview", () => ({
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn().mockResolvedValue(null) }));
 
 import { App } from "../App";
-import { SettingsView } from "../components/SettingsView";
+import { SettingsView, splitCommandLine } from "../components/SettingsView";
 
 function makeRouting(): RoutingConfig {
   return {
@@ -210,6 +253,83 @@ describe("Phase 3 Milestone 1: Human Approval Modal for Tool Actions", () => {
     fireEvent.click(screen.getByRole("button", { name: /Add MCP Server/i }));
     await waitFor(() => {
       expect(mockApi.saveMcpServer).toHaveBeenCalled();
+    });
+  });
+
+  it("splits quoted MCP command lines preserving paths with spaces", () => {
+    expect(
+      splitCommandLine('npx -y @modelcontextprotocol/server-filesystem "/Users/me/My Notes"'),
+    ).toEqual(["npx", "-y", "@modelcontextprotocol/server-filesystem", "/Users/me/My Notes"]);
+    expect(
+      splitCommandLine("uvx mcp-server-git --repository '/tmp/my repo'"),
+    ).toEqual(["uvx", "mcp-server-git", "--repository", "/tmp/my repo"]);
+  });
+
+  it("renders detected app MCP presets, benchmarks configured servers, and passes HTTP bearer tokens", async () => {
+    render(
+      <SettingsView
+        routing={makeRouting()}
+        providerAuth={[]}
+        uiPrefs={{
+          ...DEFAULT_UI_PREFS,
+          onboarding_completed: true,
+          avatar_customizations: DEFAULT_AVATAR_CUSTOMIZATIONS,
+        }}
+        agentGrowth={[]}
+        personaDocs={[]}
+        initialTab="ai"
+        onSaveRouting={vi.fn()}
+        onVerifyProvider={vi.fn()}
+        onDisableProvider={vi.fn()}
+        onSaveUiPrefs={vi.fn()}
+        onReplayOnboarding={vi.fn()}
+        onRunBenchmarks={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByText(/Obsidian Vault \(MyVault\)/i)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: /^Benchmark$/i }));
+    await waitFor(() => {
+      expect(mockApi.benchmarkMcpServer).toHaveBeenCalledWith("notes-mcp");
+    });
+    expect(await screen.findByText(/42\.5\s*ms/i)).toBeTruthy();
+    expect(screen.getByText(/p50\s*1\.8\s*ms/i)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: /Connect Obsidian Vault/i }));
+    await waitFor(() => {
+      expect(mockApi.saveMcpServer).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: "Obsidian Vault (MyVault)",
+          transport: "stdio",
+          command: "npx",
+          args: ["-y", "@modelcontextprotocol/server-filesystem", "/Users/me/MyVault"],
+        }),
+      );
+    });
+
+    fireEvent.change(screen.getByPlaceholderText(/Server name/i), {
+      target: { value: "Remote MCP" },
+    });
+    fireEvent.change(screen.getByLabelText(/MCP transport/i), {
+      target: { value: "http" },
+    });
+    fireEvent.change(screen.getByPlaceholderText(/https:\/\/mcp\.example\.com\/mcp/i), {
+      target: { value: "https://mcp.example.com/mcp" },
+    });
+    fireEvent.change(screen.getByPlaceholderText(/Bearer token/i), {
+      target: { value: "secret-tok-123" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Add MCP Server/i }));
+    await waitFor(() => {
+      expect(mockApi.saveMcpServer).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: "Remote MCP",
+          transport: "http",
+          url: "https://mcp.example.com/mcp",
+          auth_token: "secret-tok-123",
+        }),
+      );
     });
   });
 });

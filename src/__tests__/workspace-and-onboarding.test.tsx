@@ -362,10 +362,11 @@ describe("Onboarding, Settings Providers & Multi-Pane Workspace", () => {
     fireEvent.click(screen.getByRole("button", { name: /Add Friend Pane/i }));
     expect(screen.getAllByPlaceholderText(/Message /i)).toHaveLength(2);
 
-    // Toggle Pane 2's model to gemini-2.5-pro
-    const modelSelects = screen.getAllByLabelText(/Model for /i) as HTMLSelectElement[];
-    expect(modelSelects).toHaveLength(2);
-    fireEvent.change(modelSelects[1], { target: { value: "gemini::gemini-2.5-pro" } });
+    // Toggle Pane 2's model to gemini-2.5-pro via ModelPicker popover
+    const modelTriggers = screen.getAllByLabelText(/Model for /i);
+    expect(modelTriggers).toHaveLength(2);
+    fireEvent.click(modelTriggers[1]);
+    fireEvent.click(screen.getByRole("menuitem", { name: /Gemini 2\.5 Pro/i }));
 
     // Send message in Pane 1 and confirm stream isolation
     const inputs = screen.getAllByPlaceholderText(/Message /i);
@@ -472,8 +473,8 @@ describe("Onboarding, Settings Providers & Multi-Pane Workspace", () => {
     });
 
     fireEvent.click(screen.getByRole("button", { name: /^Workspace$/i }));
-    const paneSelect = screen.getByLabelText(/Model for /i) as HTMLSelectElement;
-    expect(paneSelect.value).toBe("gemini::gemini-4-hydrogen");
+    const paneTrigger = screen.getByLabelText(/Model for /i);
+    expect(paneTrigger.textContent).toContain("Gemini 4 Hydrogen");
 
     const input = screen.getByPlaceholderText(/Message /i);
     fireEvent.change(input, { target: { value: "Test switch 1" } });
@@ -488,7 +489,8 @@ describe("Onboarding, Settings Providers & Multi-Pane Workspace", () => {
     );
 
     // 2. Switch model inside Workspace pane header -> persists to routing and sends with new model
-    fireEvent.change(paneSelect, { target: { value: "gemini::gemini-3.5-flash-lite" } });
+    fireEvent.click(paneTrigger);
+    fireEvent.click(screen.getByRole("menuitem", { name: /Gemini 3\.5 Flash Lite/i }));
     await waitFor(() => {
       expect(mockApi.saveSettings).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -531,9 +533,7 @@ describe("Onboarding, Settings Providers & Multi-Pane Workspace", () => {
 
     await waitFor(() => expect(mockApi.verifyProvider).toHaveBeenCalled());
     fireEvent.click(screen.getByRole("button", { name: /^Workspace$/i }));
-    expect((screen.getByLabelText(/Model for /i) as HTMLSelectElement).value).toBe(
-      "gemini::gemini-4-hydrogen",
-    );
+    expect(screen.getByLabelText(/Model for /i).textContent).toContain("Gemini 4 Hydrogen");
   });
 
   it("defaults to Tabbed Workspace with Auto-Router tab, Growth teaching, Connectors, and Dev Benchmarks", async () => {

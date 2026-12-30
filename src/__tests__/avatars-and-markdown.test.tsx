@@ -21,6 +21,9 @@ describe("Apple HIG Themes & Mode-Reactive Contrast", () => {
       "cupertino-daylight",
       "macos-dark-glass",
       "saku-obsidian-lavender",
+      "warm-paper",
+      "retro-terminal",
+      "cobalt-studio",
     ]);
 
     for (const theme of BUILTIN_THEMES) {

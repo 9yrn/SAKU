@@ -384,6 +384,18 @@ export const App: React.FC = () => {
     setApprovalBusy(true);
     try {
       await api.resolveToolApproval(item.id, approved);
+      if (approved && item.conversation_id && api.getConversationMessages) {
+        try {
+          const msgs = await api.getConversationMessages(item.conversation_id);
+          setPanes((prev) =>
+            prev.map((p) =>
+              p.conversationId === item.conversation_id ? { ...p, messages: msgs } : p,
+            ),
+          );
+        } catch {
+          // Keep existing pane messages if refresh fails
+        }
+      }
     } finally {
       setPendingApprovals((prev) => prev.filter((p) => p.id !== item.id));
       setApprovalBusy(false);
@@ -400,6 +412,7 @@ export const App: React.FC = () => {
       uiPrefs.font_preset,
     );
     document.documentElement.dataset.reducedMotion = uiPrefs.reduced_motion ? "true" : "false";
+    api.setAppIcon?.(uiPrefs.app_icon ?? "default").catch(() => {});
   }, [uiPrefs, behavior.mode]);
 
   useEffect(() => {
@@ -1153,6 +1166,7 @@ export const App: React.FC = () => {
                 autoPane={autoPane}
                 activeTabId={activeTabId}
                 routing={routing}
+                providerAuth={providerAuth}
                 stats={stats}
                 documents={documents}
                 conversations={conversations}
@@ -1187,12 +1201,19 @@ export const App: React.FC = () => {
                     updateSingleOrMultiPane(paneId, (p) => ({ ...p, errorMsg: msg }));
                   });
                 }}
-                onChangePaneModel={(paneId, provider, model) => {
+                onChangePaneModel={(paneId, provider, model, effort) => {
                   updateSingleOrMultiPane(paneId, (p) => ({
                     ...p,
                     providerOverride: provider,
                     modelOverride: model,
+                    behavior: effort ? { ...p.behavior, reasoning_effort: effort } : p.behavior,
                   }));
+
+                  if (effort) {
+                    const nextBehavior = { ...behavior, reasoning_effort: effort };
+                    setBehavior(nextBehavior);
+                    api.saveSettings({ behavior: nextBehavior }).catch(() => {});
+                  }
 
                   if (provider && model) {
                     const cur = routingRef.current;
@@ -1213,6 +1234,35 @@ export const App: React.FC = () => {
                       updateSingleOrMultiPane(paneId, (p) => ({ ...p, errorMsg: msg }));
                     });
                   }
+                }}
+                onRefreshModels={async () => {
+                  const authRows = await api.checkSubscriptionProviders().catch(() => providerAuth);
+                  setProviderAuth(authRows);
+                  const authMap = new Map(authRows.map((a) => [a.provider, a.authenticated]));
+                  const cur = routingRef.current;
+                  const nextModels = { ...cur.provider_models };
+                  for (const prov of cur.enabled_providers) {
+                    if (
+                      (prov === "gemini" || prov === "openai" || prov === "anthropic") &&
+                      authMap.has(prov) &&
+                      !authMap.get(prov)
+                    ) {
+                      continue;
+                    }
+                    try {
+                      const res = await api.verifyProvider(prov);
+                      nextModels[prov] = res.models;
+                    } catch {
+                      nextModels[prov] = [];
+                    }
+                  }
+                  const nextRouting: RoutingConfig = {
+                    ...cur,
+                    provider_models: nextModels,
+                  };
+                  routingRef.current = nextRouting;
+                  setRouting(nextRouting);
+                  await api.saveSettings({ routing: nextRouting }).catch(() => {});
                 }}
                 onNewPaneChat={(paneId) =>
                   updateSingleOrMultiPane(paneId, (p) => ({

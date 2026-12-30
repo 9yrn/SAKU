@@ -952,6 +952,14 @@ pub fn classify_task_agent(prompt: &str) -> (String, String) {
         "prioritize",
         "calendar",
         "itinerary",
+        "rollout",
+        "risk matrix",
+        "sign-off",
+        "readiness",
+        "launch plan",
+        "owners",
+        "prd",
+        "specification",
     ]);
 
     if minimal_hits > 0 && minimal_hits >= creative_hits && minimal_hits >= research_hits {
