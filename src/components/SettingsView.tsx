@@ -28,8 +28,9 @@ import {
   resolveTheme,
   validateThemeJson,
 } from "../themes/presets";
-import type {
-  AgentGrowth,
+import {
+  isNonMacDesktop,
+  type AgentGrowth,
   BenchmarkReport,
   LocalRuntimeProgress,
   LocalRuntimeStatus,
@@ -1099,8 +1100,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 }
               >
                 <span className="settings-switch-copy">
-                  <span>Menu Bar Quick Access Icon</span>
-                  <span className="settings-switch-sub">Pin Quick SAKU to the macOS menu bar.</span>
+                  <span>{isNonMacDesktop() ? "System Tray Quick Access Icon" : "Menu Bar Quick Access Icon"}</span>
+                  <span className="settings-switch-sub">
+                    {isNonMacDesktop()
+                      ? "Pin Quick SAKU to the system tray."
+                      : "Pin Quick SAKU to the macOS menu bar."}
+                  </span>
                 </span>
                 <span className={`ios-switch ${(uiPrefs.menu_bar_enabled ?? true) ? "on" : ""}`} />
               </button>
@@ -1118,7 +1123,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 }
               >
                 <span className="settings-switch-copy">
-                  <span>Global Quick Hotkey (Option+Space)</span>
+                  <span>Global Quick Hotkey ({isNonMacDesktop() ? "Alt+Space" : "Option+Space"})</span>
                   <span className="settings-switch-sub">Summon Quick SAKU over any app.</span>
                 </span>
                 <span className={`ios-switch ${(uiPrefs.quick_shortcut_enabled ?? true) ? "on" : ""}`} />

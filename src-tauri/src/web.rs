@@ -139,13 +139,9 @@ pub fn extract_readable_web_text(url: &str, html: &str) -> (String, String) {
     html_to_clean_markdown(url, html)
 }
 
-/// Best-effort local OS timezone & city inferred from `/etc/localtime` (zero network, <0.1ms).
-pub fn parse_zoneinfo_path(path: &str) -> (Option<String>, Option<String>) {
-    let marker = "zoneinfo/";
-    let Some(idx) = path.find(marker) else {
-        return (None, None);
-    };
-    let tz = path[idx + marker.len()..].trim().trim_matches('/');
+/// Parses an IANA timezone string (e.g. `Asia/Colombo`) into `(city, timezone)`.
+pub fn parse_iana_timezone(raw: &str) -> (Option<String>, Option<String>) {
+    let tz = raw.trim().trim_matches('/');
     if tz.is_empty() || tz.eq_ignore_ascii_case("utc") || tz.eq_ignore_ascii_case("gmt") {
         return (None, if tz.is_empty() { None } else { Some(tz.to_string()) });
     }
@@ -157,7 +153,22 @@ pub fn parse_zoneinfo_path(path: &str) -> (Option<String>, Option<String>) {
     (city, Some(tz.to_string()))
 }
 
+/// Best-effort local OS timezone & city inferred from `/etc/localtime` or `TZ` (zero network, <0.1ms).
+pub fn parse_zoneinfo_path(path: &str) -> (Option<String>, Option<String>) {
+    let marker = "zoneinfo/";
+    let Some(idx) = path.find(marker) else {
+        return (None, None);
+    };
+    parse_iana_timezone(&path[idx + marker.len()..])
+}
+
 pub fn detect_os_location_and_timezone() -> (Option<String>, Option<String>) {
+    if let Ok(tz_env) = std::env::var("TZ") {
+        let parsed = parse_iana_timezone(&tz_env);
+        if parsed.1.is_some() {
+            return parsed;
+        }
+    }
     #[cfg(unix)]
     {
         if let Ok(target) = std::fs::read_link("/etc/localtime") {
@@ -973,6 +984,14 @@ mod tests {
         );
         assert_eq!(
             parse_zoneinfo_path("/usr/share/zoneinfo/America/New_York"),
+            (Some("New York".into()), Some("America/New_York".into()))
+        );
+        assert_eq!(
+            parse_iana_timezone("Asia/Colombo"),
+            (Some("Colombo".into()), Some("Asia/Colombo".into()))
+        );
+        assert_eq!(
+            parse_iana_timezone("America/New_York"),
             (Some("New York".into()), Some("America/New_York".into()))
         );
         assert_eq!(extract_weather_location("What's the weather today?", Some("Colombo")), "Colombo");

@@ -19,8 +19,9 @@ import {
 } from "lucide-react";
 import { api } from "../bridge";
 import { CopyConfirmButton } from "./CopyConfirmButton";
-import type {
-  DetectedAppSource,
+import {
+  isNonMacDesktop,
+  type DetectedAppSource,
   DocumentSummary,
   EmailAccountInput,
   EmailAccountSummary,
@@ -210,25 +211,28 @@ export const SourcesView: React.FC<SourcesViewProps> = ({
 
           <div className="connector-tile">
             <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 650, fontSize: "0.86rem" }}>
-              <Calendar size={15} style={{ color: "var(--accent)" }} /> Mac Calendar &amp; Clips
+              <Calendar size={15} style={{ color: "var(--accent)" }} />{" "}
+              {isNonMacDesktop() ? "Browser & URL Clips" : "Mac Calendar & Clips"}
             </div>
             <div style={{ display: "flex", gap: "0.4rem", flexWrap: "wrap" }}>
-              <button
-                type="button"
-                className="btn-secondary"
-                style={{ padding: "0.35rem 0.65rem", fontSize: "0.78rem" }}
-                onClick={() =>
-                  runAction(async () => {
-                    const summary = await api.syncMacosCalendarReminders();
-                    await onResync();
-                    setStatus(
-                      `Synced ${summary.events_count} events and ${summary.reminders_count} reminders to Vault.`,
-                    );
-                  })
-                }
-              >
-                <Calendar size={13} /> Sync Mac Calendar &amp; Reminders
-              </button>
+              {!isNonMacDesktop() && (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  style={{ padding: "0.35rem 0.65rem", fontSize: "0.78rem" }}
+                  onClick={() =>
+                    runAction(async () => {
+                      const summary = await api.syncMacosCalendarReminders();
+                      await onResync();
+                      setStatus(
+                        `Synced ${summary.events_count} events and ${summary.reminders_count} reminders to Vault.`,
+                      );
+                    })
+                  }
+                >
+                  <Calendar size={13} /> Sync Mac Calendar &amp; Reminders
+                </button>
+              )}
               <CopyConfirmButton
                 copyText="Copy Browser Bookmarklet"
                 copiedText="Copied"

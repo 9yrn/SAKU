@@ -2,8 +2,9 @@ import React, { useEffect, useState } from "react";
 import { motion } from "motion/react";
 import { AlertCircle, CheckCircle2, FolderPlus, StickyNote, Terminal } from "lucide-react";
 import { api } from "../bridge";
-import type {
-  AvatarCustomization,
+import {
+  isNonMacDesktop,
+  type AvatarCustomization,
   AvatarId,
   LocalRuntimeStatus,
   ProviderId,
@@ -478,9 +479,14 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                 <div className="apple-inset-group">
                   <label className="apple-inset-row">
                     <div>
-                      <strong>Menu Bar Quick Access + Option+Space</strong>
+                      <strong>
+                        {isNonMacDesktop()
+                          ? "System Tray Quick Access + Alt+Space"
+                          : "Menu Bar Quick Access + Option+Space"}
+                      </strong>
                       <div className="muted-copy" style={{ fontSize: "0.76rem" }}>
-                        Summon the floating Quick SAKU window from your menu bar or shortcut.
+                        Summon the floating Quick SAKU window from your{" "}
+                        {isNonMacDesktop() ? "system tray" : "menu bar"} or shortcut.
                       </div>
                     </div>
                     <input

@@ -152,6 +152,11 @@ fn do_open_main_window(app: &AppHandle) -> Result<(), String> {
     Err("Main window is not available.".into())
 }
 
+#[cfg(target_os = "macos")]
+const QUICK_SHORTCUT_LABEL: &str = "Option+Space";
+#[cfg(not(target_os = "macos"))]
+const QUICK_SHORTCUT_LABEL: &str = "Alt+Space";
+
 fn sync_quick_access(
     app: &AppHandle,
     menu_bar_enabled: bool,
@@ -168,14 +173,14 @@ fn sync_quick_access(
         match app.global_shortcut().register(sc) {
             Ok(_) => shortcut_active = true,
             Err(err) => {
-                note = format!("Shortcut Option+Space unavailable ({err}); tray click still works.");
+                note = format!("Shortcut {QUICK_SHORTCUT_LABEL} unavailable ({err}); tray click still works.");
             }
         }
     }
     QuickAccessStatus {
         menu_bar_active: menu_bar_enabled && app.tray_by_id("saku-tray").is_some(),
         shortcut_active,
-        shortcut_label: "Option+Space".into(),
+        shortcut_label: QUICK_SHORTCUT_LABEL.into(),
         note,
     }
 }
@@ -2071,7 +2076,7 @@ pub fn run() {
             });
 
             if let Ok(tray_menu) = MenuBuilder::new(app)
-                .text("quick", "Quick SAKU (Option+Space)")
+                .text("quick", format!("Quick SAKU ({QUICK_SHORTCUT_LABEL})"))
                 .text("open", "Open Full SAKU")
                 .separator()
                 .text("quit", "Quit SAKU")

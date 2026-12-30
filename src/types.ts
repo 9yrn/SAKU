@@ -504,8 +504,16 @@ export interface ThemeTokens {
 export interface UserProfileContext {
   profession?: string;
   location?: string;
+  timezone?: string;
   age?: string;
   interests?: string;
+}
+
+/** True on Windows/Linux desktops; false on macOS and JSDOM tests so macOS defaults stay intact. */
+export function isNonMacDesktop(): boolean {
+  if (typeof navigator === "undefined") return false;
+  const plat = navigator.platform || "";
+  return /Win|Linux/i.test(plat) && !/Mac/i.test(plat);
 }
 
 export interface UiPrefs {

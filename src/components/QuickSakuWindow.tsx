@@ -13,6 +13,7 @@ import { applyThemeCssVars, resolveTheme } from "../themes/presets";
 import {
   DEFAULT_AVATAR_CUSTOMIZATIONS,
   DEFAULT_UI_PREFS,
+  isNonMacDesktop,
   type AvatarId,
   type BehaviorConfig,
   type ChatMessage,
@@ -372,7 +373,8 @@ export const QuickSakuWindow: React.FC = () => {
             </div>
           ) : (
             <p className="muted-copy" style={{ fontSize: "0.82rem", margin: 0 }}>
-              Press <strong>Option+Space</strong> or click the menu bar icon anytime for instant help or quick notes.
+              Press <strong>{isNonMacDesktop() ? "Alt+Space" : "Option+Space"}</strong> or click the{" "}
+              {isNonMacDesktop() ? "system tray" : "menu bar"} icon anytime for instant help or quick notes.
             </p>
           )}
 

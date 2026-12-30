@@ -640,10 +640,24 @@ export const App: React.FC = () => {
   }, [searchQuery, searchOpen, behavior.recency_bias]);
 
   const saveUiPrefs = async (next: UiPrefs) => {
-    setUiPrefs(next);
-    await api.saveSettings({ uiPrefs: next });
+    let enriched = next;
+    if (!next.user_profile?.timezone) {
+      try {
+        const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+        if (tz) {
+          enriched = {
+            ...next,
+            user_profile: { ...(next.user_profile ?? {}), timezone: tz },
+          };
+        }
+      } catch {
+        // Ignore if runtime lacks Intl timezone support
+      }
+    }
+    setUiPrefs(enriched);
+    await api.saveSettings({ uiPrefs: enriched });
     try {
-      await api.configureQuickAccess(next.menu_bar_enabled, next.quick_shortcut_enabled);
+      await api.configureQuickAccess(enriched.menu_bar_enabled, enriched.quick_shortcut_enabled);
     } catch {
       // Ignored in tests or non-desktop webview
     }

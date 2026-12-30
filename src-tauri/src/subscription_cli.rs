@@ -99,6 +99,12 @@ pub fn candidate_bin_dirs() -> Vec<PathBuf> {
     }
     #[cfg(target_os = "windows")]
     {
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            let p = PathBuf::from(profile);
+            for rel in [".local\\bin", ".cargo\\bin", ".bun\\bin", ".volta\\bin", ".npm-global\\bin"] {
+                dirs.push(p.join(rel));
+            }
+        }
         if let Ok(appdata) = std::env::var("APPDATA") {
             dirs.push(PathBuf::from(appdata).join("npm"));
         }
@@ -224,9 +230,28 @@ fn sandbox_dir() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+pub fn is_windows_batch_script(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
+}
+
 pub fn prepare_cli_command(bin: &Path) -> Result<Command, String> {
     let dir = sandbox_dir()?;
+    #[cfg(target_os = "windows")]
+    let mut cmd = if is_windows_batch_script(bin) {
+        let mut c = Command::new("cmd");
+        c.args(["/C", &bin.to_string_lossy()]);
+        c
+    } else {
+        Command::new(bin)
+    };
+    #[cfg(not(target_os = "windows"))]
     let mut cmd = Command::new(bin);
+
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW prevents black console flashes per turn
+
     cmd.current_dir(dir)
         .env("PATH", augmented_cli_path_env())
         .env("NO_COLOR", "1")
@@ -525,11 +550,49 @@ pub fn launch_subscription_login_terminal(provider: &str) -> Result<String, Stri
             "Opened Terminal for '{login_cmd}'. Complete sign-in there, then click Connect."
         ))
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
     {
-        Ok(format!(
+        let bin_str = bin.to_string_lossy().to_string();
+        let res = std::process::Command::new("cmd")
+            .args(["/C", "start", "", &bin_str])
+            .args(sub_args.split_whitespace())
+            .status();
+        if res.is_ok_and(|s| s.success()) {
+            return Ok(format!(
+                "Opened terminal for '{login_cmd}'. Complete sign-in there, then click Connect."
+            ));
+        }
+        return Ok(format!(
             "Run '{login_cmd}' in your terminal, complete browser sign-in, then click Connect."
-        ))
+        ));
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let shell_cmd = format!("{full_cmd}; exec sh");
+        for (term, prefix) in [
+            ("x-terminal-emulator", vec!["-e", "sh", "-c"]),
+            ("gnome-terminal", vec!["--", "sh", "-c"]),
+            ("konsole", vec!["-e", "sh", "-c"]),
+            ("xfce4-terminal", vec!["-e", "sh", "-c"]),
+            ("alacritty", vec!["-e", "sh", "-c"]),
+            ("kitty", vec!["sh", "-c"]),
+        ] {
+            if resolve_cli_binary(term).is_some() {
+                if std::process::Command::new(term)
+                    .args(prefix)
+                    .arg(&shell_cmd)
+                    .spawn()
+                    .is_ok()
+                {
+                    return Ok(format!(
+                        "Opened terminal for '{login_cmd}'. Complete sign-in there, then click Connect."
+                    ));
+                }
+            }
+        }
+        return Ok(format!(
+            "Run '{login_cmd}' in your terminal, complete browser sign-in, then click Connect."
+        ));
     }
 }
 
@@ -1157,5 +1220,13 @@ echo '{"event":"result","result":{"status":"SUCCESS","response":"Mock OK"}}'
             select_delegate_model_and_effort("gemini", "gemini-4-neon-high"),
             ("gemini-helium-low".into(), "low")
         );
+    }
+
+    #[test]
+    fn detects_windows_batch_shims_for_cmd_wrapper() {
+        assert!(is_windows_batch_script(Path::new("C:\\npm\\codex.cmd")));
+        assert!(is_windows_batch_script(Path::new("C:\\npm\\CLAUDE.BAT")));
+        assert!(!is_windows_batch_script(Path::new("C:\\bin\\agy.exe")));
+        assert!(!is_windows_batch_script(Path::new("/usr/local/bin/codex")));
     }
 }

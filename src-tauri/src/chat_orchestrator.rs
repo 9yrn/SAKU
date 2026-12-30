@@ -346,7 +346,14 @@ pub(crate) async fn execute_send_chat_message(
         routing.local_url = state.local_runtime.ensure_running(&active_model).await?;
     }
 
-    let (os_city, os_tz) = web::detect_os_location_and_timezone();
+    let (detected_city, detected_tz) = web::detect_os_location_and_timezone();
+    let pref_tz = ui_prefs_json
+        .get("user_profile")
+        .and_then(|p| p.get("timezone"))
+        .and_then(|v| v.as_str())
+        .map(web::parse_iana_timezone);
+    let os_city = detected_city.or_else(|| pref_tz.as_ref().and_then(|p| p.0.clone()));
+    let os_tz = detected_tz.or_else(|| pref_tz.and_then(|p| p.1));
     let pref_name = ui_prefs_json
         .get("user_name")
         .and_then(|v| v.as_str())
