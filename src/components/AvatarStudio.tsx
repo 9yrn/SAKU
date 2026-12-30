@@ -108,7 +108,7 @@ export const AvatarStudio: React.FC<AvatarStudioProps> = ({
       <div>
         <div className="studio-label">Eyewear & Flair</div>
         <div style={{ display: "flex", gap: "0.45rem", flexWrap: "wrap", alignItems: "center" }}>
-          <div className="segmented-row" style={{ flex: 1, whiteSpace: "nowrap" }}>
+          <div className="segmented-row" style={{ flex: "1 1 220px", whiteSpace: "nowrap" }}>
             {EYEWEAR_OPTIONS.map((opt) => (
               <button
                 key={opt.id}
@@ -123,7 +123,7 @@ export const AvatarStudio: React.FC<AvatarStudioProps> = ({
           <button
             type="button"
             className={current.flair ? "btn-primary" : "btn-secondary"}
-            style={{ padding: "0.34rem 0.72rem", fontSize: "0.78rem" }}
+            style={{ padding: "0.34rem 0.72rem", fontSize: "0.78rem", flexShrink: 0 }}
             onClick={() => updateCurrent({ flair: !current.flair })}
           >
             Flair: {current.flair ? "On" : "Off"}

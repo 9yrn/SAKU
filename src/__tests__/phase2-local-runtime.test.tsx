@@ -15,7 +15,6 @@ const { mockApi } = vi.hoisted(() => ({
     getSemanticEmbeddingStatus: vi.fn<() => Promise<SemanticEmbeddingStatus>>(),
     installSemanticEmbeddings: vi.fn(),
     onLocalRuntimeProgress: vi.fn().mockResolvedValue(() => {}),
-    saveApiKey: vi.fn(),
     saveSettings: vi.fn(),
     verifyProvider: vi.fn(),
     disableProvider: vi.fn(),
@@ -36,7 +35,6 @@ function makeRouting(): RoutingConfig {
     default_provider: "ollama",
     default_model: "llama3.2:latest",
     ollama_url: "http://127.0.0.1:11434",
-    openai_base_url: "https://api.openai.com/v1",
     fast_model: "llama3.2:latest",
     reasoning_model: "llama3.2:latest",
     heavy_model: "llama3.2:latest",
@@ -111,7 +109,7 @@ describe("Phase 2 Milestone 4: Managed Local AI Runtime & Semantic Search UI", (
     render(
       <SettingsView
         routing={makeRouting()}
-        apiKeys={[]}
+        providerAuth={[]}
         uiPrefs={{
           ...DEFAULT_UI_PREFS,
           onboarding_completed: true,

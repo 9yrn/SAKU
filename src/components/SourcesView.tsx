@@ -1,7 +1,8 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   Bookmark,
   Calendar,
+  CheckCircle2,
   Code2,
   Eye,
   EyeOff,
@@ -14,6 +15,7 @@ import {
   Rss,
   ShieldBan,
   Trash2,
+  X,
 } from "lucide-react";
 import { api } from "../bridge";
 import { CopyConfirmButton } from "./CopyConfirmButton";
@@ -140,14 +142,14 @@ export const SourcesView: React.FC<SourcesViewProps> = ({
     return cat === categoryFilter;
   });
 
+  useEffect(() => {
+    if (!status) return;
+    const timer = window.setTimeout(() => setStatus(null), 5000);
+    return () => window.clearTimeout(timer);
+  }, [status]);
+
   return (
     <div className="bento-grid">
-      {status && (
-        <div className="bento-card span-12" role="status">
-          <span>{status}</span>
-        </div>
-      )}
-
       {/* Everyday App Connectors Hub */}
       <section className="bento-card span-12">
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "0.5rem" }}>
@@ -797,6 +799,21 @@ export const SourcesView: React.FC<SourcesViewProps> = ({
           ))}
         </div>
       </section>
+
+      {status && (
+        <div className="settings-toast" role="status" aria-live="polite">
+          <CheckCircle2 size={15} style={{ color: "var(--accent)", flexShrink: 0 }} />
+          <span>{status}</span>
+          <button
+            type="button"
+            className="btn-ghost settings-toast-close"
+            aria-label="Dismiss status"
+            onClick={() => setStatus(null)}
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
     </div>
   );
 };

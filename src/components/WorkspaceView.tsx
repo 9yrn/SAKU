@@ -31,7 +31,6 @@ import {
   applyFriendToBehavior,
   classifyTaskAgent,
   getFriendProfile,
-  normalizeAvatarId,
 } from "../avatars/friends";
 import { useSmoothStream } from "../hooks/useSmoothStream";
 import {
@@ -60,6 +59,7 @@ import { CopyConfirmButton } from "./CopyConfirmButton";
 import { LocalContextMenu } from "./LocalContextMenu";
 import { MarkdownMessage } from "./MarkdownMessage";
 import { QuickSwitcher } from "./QuickSwitcher";
+import { SquadTagStage } from "./SquadTagStage";
 
 export interface AgentPaneState {
   paneId: string;
@@ -72,6 +72,7 @@ export interface AgentPaneState {
   streamingText: string;
   streamingCitations: Citation[];
   streamingCollabTurns: CollaborationTurn[];
+  activeCollabTags?: CollaborationTurn[];
   assignedAgentId?: AvatarId | null;
   assignedReason?: string | null;
   avatarState: AvatarState;
@@ -1192,47 +1193,6 @@ const AUTO_STARTERS = [
   "Turn my latest notes into a prioritized checklist with deadlines.",
 ];
 
-const CollabThreadView: React.FC<{ turns: CollaborationTurn[]; defaultOpen?: boolean }> = ({
-  turns,
-  defaultOpen = false,
-}) => {
-  const [open, setOpen] = useState(defaultOpen);
-  if (!turns || turns.length === 0) return null;
-  return (
-    <div className="collab-thread">
-      <button
-        type="button"
-        className="btn-ghost"
-        style={{ padding: "0.2rem 0.35rem", fontSize: "0.75rem", width: "100%", justifyContent: "space-between" }}
-        onClick={() => setOpen((v) => !v)}
-      >
-        <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontWeight: 600 }}>
-          <Users size={13} /> Autonomous Team Chat ({turns.length} handoff{turns.length > 1 ? "s" : ""})
-        </span>
-        <span>{open ? "Hide" : "Show"}</span>
-      </button>
-      {open && (
-        <div style={{ display: "grid", gap: "0.4rem", marginTop: "0.4rem" }}>
-          {turns.map((turn, idx) => {
-            const from = getFriendProfile(normalizeAvatarId(turn.from_avatar));
-            const to = getFriendProfile(normalizeAvatarId(turn.to_avatar));
-            return (
-              <div key={idx} className="collab-turn-row">
-                <div style={{ fontSize: "0.74rem", fontWeight: 550, marginBottom: "0.2rem" }}>
-                  {from.name} → {to.name}
-                </div>
-                <div style={{ fontSize: "0.78rem" }}>
-                  <MarkdownMessage text={turn.response} citations={[]} />
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      )}
-    </div>
-  );
-};
-
 const PaneStream: React.FC<PaneStreamProps> = ({
   pane,
   isAuto,
@@ -1328,7 +1288,12 @@ const PaneStream: React.FC<PaneStreamProps> = ({
               </span>
             )}
             {m.role === "assistant" && m.collab_turns && m.collab_turns.length > 0 && (
-              <CollabThreadView turns={m.collab_turns} />
+              <SquadTagStage
+                activeTags={[]}
+                completedTurns={m.collab_turns}
+                avatarCustomizations={avatarCustomizations}
+                reducedMotion={reducedMotion}
+              />
             )}
             {m.role === "assistant" ? (
               <div
@@ -1465,8 +1430,14 @@ const PaneStream: React.FC<PaneStreamProps> = ({
 
       {pane.sending && (
         <div className="bubble-row assistant">
-          {pane.streamingCollabTurns.length > 0 && (
-            <CollabThreadView turns={pane.streamingCollabTurns} defaultOpen />
+          {((pane.activeCollabTags?.length ?? 0) > 0 || pane.streamingCollabTurns.length > 0) && (
+            <SquadTagStage
+              activeTags={pane.activeCollabTags ?? []}
+              completedTurns={pane.streamingCollabTurns}
+              avatarCustomizations={avatarCustomizations}
+              reducedMotion={reducedMotion}
+              defaultOpen
+            />
           )}
           {(() => {
             const streamingFriend = isAuto

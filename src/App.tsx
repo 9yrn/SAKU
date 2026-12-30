@@ -37,7 +37,6 @@ import {
   DEFAULT_UI_PREFS,
   type AgentGrowth,
   type AgentLearningState,
-  type ApiKeyStatus,
   type AppView,
   type AvatarId,
   type BehaviorConfig,
@@ -52,6 +51,7 @@ import {
   type IndexStats,
   type PendingToolApproval,
   type PersonaDoc,
+  type ProviderAuthStatus,
   type ProviderId,
   type RoutingConfig,
   type SharedNote,
@@ -74,13 +74,12 @@ const DEFAULT_BEHAVIOR: BehaviorConfig = {
 };
 
 const DEFAULT_ROUTING: RoutingConfig = {
-  default_provider: "ollama",
-  default_model: "llama3.2:latest",
+  default_provider: "local",
+  default_model: "qwen3-4b-q4",
   ollama_url: "http://127.0.0.1:11434",
-  openai_base_url: "https://api.openai.com/v1",
-  fast_model: "llama3.2:latest",
-  reasoning_model: "llama3.2:latest",
-  heavy_model: "llama3.2:latest",
+  fast_model: "qwen3-4b-q4",
+  reasoning_model: "qwen3-4b-q4",
+  heavy_model: "qwen3-4b-q4",
   enabled_providers: [],
   provider_models: {},
   selected_models: {},
@@ -110,6 +109,7 @@ function createPane(
     streamingText: "",
     streamingCitations: [],
     streamingCollabTurns: [],
+    activeCollabTags: [],
     assignedAgentId: null,
     assignedReason: null,
     avatarState: "idle",
@@ -145,7 +145,7 @@ export const App: React.FC = () => {
   const [blocklist, setBlocklist] = useState<string[]>([]);
   const [behavior, setBehavior] = useState<BehaviorConfig>(DEFAULT_BEHAVIOR);
   const [routing, setRouting] = useState<RoutingConfig>(DEFAULT_ROUTING);
-  const [apiKeys, setApiKeys] = useState<ApiKeyStatus[]>([]);
+  const [providerAuth, setProviderAuth] = useState<ProviderAuthStatus[]>([]);
   const [uiPrefs, setUiPrefs] = useState<UiPrefs>(DEFAULT_UI_PREFS);
   const [agentGrowth, setAgentGrowth] = useState<AgentGrowth[]>([]);
   const [learningStates, setLearningStates] = useState<
@@ -315,7 +315,7 @@ export const App: React.FC = () => {
         setBehavior(boot.behavior);
         routingRef.current = mergedRouting;
         setRouting(mergedRouting);
-        setApiKeys(boot.api_keys);
+        setProviderAuth(boot.provider_auth ?? []);
         setUiPrefs(mergedPrefs);
         setAgentGrowth(boot.agent_growth ?? []);
         for (const f of FRIENDS_CATALOG) {
@@ -414,10 +414,25 @@ export const App: React.FC = () => {
           assignedReason: ev.route_reason ?? pane.assignedReason ?? null,
         };
       }
-      if (ev.state === "collab" && ev.collab_turn) {
+      if (ev.state === "collab_start" && ev.collab_turn) {
         return {
           ...pane,
-          streamingCollabTurns: [...pane.streamingCollabTurns, ev.collab_turn],
+          activeCollabTags: [...(pane.activeCollabTags ?? []), ev.collab_turn],
+        };
+      }
+      if (ev.state === "collab" && ev.collab_turn) {
+        const done = ev.collab_turn;
+        return {
+          ...pane,
+          activeCollabTags: (pane.activeCollabTags ?? []).filter(
+            (t) =>
+              !(
+                t.from_avatar === done.from_avatar &&
+                t.to_avatar === done.to_avatar &&
+                t.request === done.request
+              ),
+          ),
+          streamingCollabTurns: [...pane.streamingCollabTurns, done],
         };
       }
       if (ev.state === "retrieving") {
@@ -450,13 +465,20 @@ export const App: React.FC = () => {
         };
       }
       if (ev.state === "done") {
-        return { ...pane, verifying: false, searchingWeb: false, avatarState: "idle" as const };
+        return {
+          ...pane,
+          verifying: false,
+          searchingWeb: false,
+          activeCollabTags: [],
+          avatarState: "idle" as const,
+        };
       }
       if (ev.state === "error") {
         return {
           ...pane,
           verifying: false,
           searchingWeb: false,
+          activeCollabTags: [],
           avatarState: "error" as const,
           errorMsg: ev.error ?? pane.errorMsg,
         };
@@ -586,6 +608,7 @@ export const App: React.FC = () => {
                     streamingText: "",
                     streamingCitations: [],
                     streamingCollabTurns: [],
+                    activeCollabTags: [],
                     assignedAgentId: null,
                     assignedReason: null,
                     errorMsg: null,
@@ -626,22 +649,18 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleVerifyProvider = async (
-    provider: ProviderId,
-    apiKey?: string,
-    baseUrl?: string,
-  ) => {
+  const handleVerifyProvider = async (provider: ProviderId, baseUrl?: string) => {
     const res =
       baseUrl !== undefined
-        ? await api.verifyProvider(provider, apiKey, baseUrl)
-        : await api.verifyProvider(provider, apiKey);
-    setApiKeys(res.api_keys);
+        ? await api.verifyProvider(provider, baseUrl)
+        : await api.verifyProvider(provider);
+    setProviderAuth(res.provider_auth ?? []);
     applyRoutingUpdate(res.routing);
     return res;
   };
 
-  const handleDisableProvider = async (provider: ProviderId, clearKey: boolean) => {
-    const boot = await api.disableProvider(provider, clearKey);
+  const handleDisableProvider = async (provider: ProviderId) => {
+    const boot = await api.disableProvider(provider);
     const nextRouting: RoutingConfig = {
       ...DEFAULT_ROUTING,
       ...boot.routing,
@@ -649,7 +668,7 @@ export const App: React.FC = () => {
       provider_models: boot.routing.provider_models ?? {},
       selected_models: boot.routing.selected_models ?? {},
     };
-    setApiKeys(boot.api_keys);
+    setProviderAuth(boot.provider_auth ?? []);
     applyRoutingUpdate(nextRouting);
   };
 
@@ -710,6 +729,7 @@ export const App: React.FC = () => {
       streamingText: "",
       streamingCitations: [],
       streamingCollabTurns: [],
+      activeCollabTags: [],
       assignedAgentId: null,
       assignedReason: null,
       messages: [...p.messages, optimisticUser],
@@ -744,6 +764,7 @@ export const App: React.FC = () => {
           streamingText: "",
           streamingCitations: [],
           streamingCollabTurns: [],
+          activeCollabTags: [],
           assignedAgentId: null,
           assignedReason: null,
           messages: [...p.messages, saved],
@@ -1190,6 +1211,7 @@ export const App: React.FC = () => {
                     streamingText: "",
                     streamingCitations: [],
                     streamingCollabTurns: [],
+                    activeCollabTags: [],
                     assignedAgentId: null,
                     assignedReason: null,
                     errorMsg: null,
@@ -1226,6 +1248,7 @@ export const App: React.FC = () => {
                     streamingText: "",
                     streamingCitations: [],
                     streamingCollabTurns: [],
+                    activeCollabTags: [],
                     messages: msgs,
                     errorMsg: null,
                   }));
@@ -1482,7 +1505,7 @@ export const App: React.FC = () => {
             {view === "settings" && (
               <SettingsView
                 routing={routing}
-                apiKeys={apiKeys}
+                providerAuth={providerAuth}
                 uiPrefs={uiPrefs}
                 agentGrowth={agentGrowth}
                 personaDocs={personaDocs}

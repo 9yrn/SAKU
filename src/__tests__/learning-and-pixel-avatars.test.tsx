@@ -78,7 +78,6 @@ function makeBootstrap(): BootstrapState {
       default_provider: "ollama",
       default_model: "qwen3.5:4b-q4_K_M",
       ollama_url: "http://127.0.0.1:11434",
-      openai_base_url: "https://api.openai.com/v1",
       fast_model: "qwen3.5:4b-q4_K_M",
       reasoning_model: "qwen3.5:4b-q4_K_M",
       heavy_model: "qwen3.5:4b-q4_K_M",
@@ -99,7 +98,7 @@ function makeBootstrap(): BootstrapState {
       default_avatar: "saku",
       workspace_layout: "tabs",
     },
-    api_keys: [],
+    provider_auth: [],
     blocklist: [".env"],
     agent_growth: [
       { avatar_id: "saku", xp: 40, level: 1, level_title: "Sprout", tasks_completed: 3, memories: [] },

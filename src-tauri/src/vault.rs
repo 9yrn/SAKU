@@ -984,6 +984,129 @@ pub fn classify_task_agent(prompt: &str) -> (String, String) {
     )
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DelegationKind {
+    Tag,
+    Handoff,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentTagDirective {
+    pub kind: DelegationKind,
+    pub target: String,
+    pub task: String,
+}
+
+fn default_role_task(agent: &str, prompt: &str) -> String {
+    match agent {
+        "nori" => format!("Provide focused research facts and evidence bullets for: {prompt}"),
+        "ren" => format!("Propose fresh creative angles, hooks, or wording for: {prompt}"),
+        "mika" => format!("Extract crisp action items, timeline, and priorities for: {prompt}"),
+        "kumo" => format!("Condense the sharpest takeaway into 2 lines for: {prompt}"),
+        _ => format!("Add practical everyday context for: {prompt}"),
+    }
+}
+
+fn contains_whole_word(haystack_low: &str, word: &str) -> bool {
+    haystack_low
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| tok == word)
+}
+
+/// Detects explicit full-ownership handoff requests like "let Nori handle this" or "pass to Mika".
+pub fn detect_full_handoff_target(primary_avatar: &str, prompt: &str) -> Option<String> {
+    let primary = crate::db::normalize_avatar_id(primary_avatar);
+    let low = prompt.to_ascii_lowercase();
+    for raw_name in ["saku", "mika", "ren", "leo", "nori", "kumo"] {
+        let norm = crate::db::normalize_avatar_id(raw_name);
+        if norm == primary {
+            continue;
+        }
+        let patterns = [
+            format!("let {raw_name} handle"),
+            format!("let {raw_name} take"),
+            format!("let {raw_name} answer"),
+            format!("hand off to {raw_name}"),
+            format!("handoff to {raw_name}"),
+            format!("pass this to {raw_name}"),
+            format!("pass to {raw_name}"),
+            format!("transfer to {raw_name}"),
+            format!("switch to {raw_name}"),
+        ];
+        if patterns.iter().any(|p| low.contains(p.as_str())) {
+            return Some(norm.to_string());
+        }
+    }
+    None
+}
+
+/// Parses live mid-turn `[[TAG:agent|task]]`, `[[DELEGATE:agent|task]]`, and `[[HANDOFF:agent|task]]` tags.
+/// Strips valid tag blocks from the returned text, ignores self-tags/unknown names, and deduplicates targets.
+pub fn extract_agent_delegation_tags(
+    reply: &str,
+    primary_avatar: &str,
+) -> (String, Vec<AgentTagDirective>) {
+    let primary = crate::db::normalize_avatar_id(primary_avatar);
+    let mut clean = String::with_capacity(reply.len());
+    let mut directives: Vec<AgentTagDirective> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut cursor = 0usize;
+
+    while cursor < reply.len() {
+        let Some(rel_open) = reply[cursor..].find("[[") else {
+            clean.push_str(&reply[cursor..]);
+            break;
+        };
+        let open = cursor + rel_open;
+        clean.push_str(&reply[cursor..open]);
+
+        let Some(rel_close) = reply[open + 2..].find("]]") else {
+            clean.push_str(&reply[open..]);
+            break;
+        };
+        let close = open + 2 + rel_close;
+        let inner = reply[open + 2..close].trim();
+        let next_cursor = close + 2;
+
+        let parsed = inner.split_once(':').and_then(|(raw_kind, rest)| {
+            let kind_low = raw_kind.trim().to_ascii_lowercase();
+            let kind = match kind_low.as_str() {
+                "tag" | "delegate" => DelegationKind::Tag,
+                "handoff" => DelegationKind::Handoff,
+                _ => return None,
+            };
+            let (raw_target, raw_task) = rest.split_once('|')?;
+            let target_tok = raw_target
+                .trim()
+                .trim_start_matches('@')
+                .to_ascii_lowercase();
+            if !matches!(target_tok.as_str(), "saku" | "mika" | "ren" | "leo" | "nori" | "kumo") {
+                return None;
+            }
+            let norm_target = crate::db::normalize_avatar_id(&target_tok).to_string();
+            let task = raw_task.trim().to_string();
+            Some((kind, norm_target, task))
+        });
+
+        if let Some((kind, target, task)) = parsed {
+            if target != primary && !task.is_empty() && seen.insert(target.clone()) {
+                directives.push(AgentTagDirective { kind, target, task });
+            }
+            // Also trim a single trailing newline left by a standalone tag line.
+            cursor = if reply[next_cursor..].starts_with('\n') && (clean.is_empty() || clean.ends_with('\n')) {
+                next_cursor + 1
+            } else {
+                next_cursor
+            };
+        } else {
+            clean.push_str(&reply[open..next_cursor]);
+            cursor = next_cursor;
+        }
+    }
+
+    (clean.trim().to_string(), directives)
+}
+
 pub fn plan_friend_delegations(
     primary_avatar: &str,
     prompt: &str,
@@ -994,34 +1117,75 @@ pub fn plan_friend_delegations(
     let mut picked: Vec<(String, String)> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
 
-    // 1. Explicit @mentions anywhere in prompt (always honored up to 2 hops)
+    // 1. Explicit @mentions anywhere in prompt (always honored, capped at 4 teammates)
     for token in low.split(|c: char| !c.is_ascii_alphanumeric() && c != '@') {
         if let Some(raw_mention) = token.strip_prefix('@') {
             if matches!(raw_mention, "saku" | "nori" | "ren" | "leo" | "mika" | "kumo") {
                 let norm = crate::db::normalize_avatar_id(raw_mention).to_string();
                 if norm != primary && seen.insert(norm.clone()) {
-                    let role_task = match norm.as_str() {
-                        "nori" => format!("Provide focused research facts and evidence bullets for: {prompt}"),
-                        "ren" => format!("Propose fresh creative angles, hooks, or wording for: {prompt}"),
-                        "mika" => format!("Extract crisp action items, timeline, and priorities for: {prompt}"),
-                        "kumo" => format!("Condense the sharpest takeaway into 2 lines for: {prompt}"),
-                        _ => format!("Add practical everyday context for: {prompt}"),
-                    };
-                    picked.push((norm, role_task));
-                    if picked.len() >= 2 {
+                    picked.push((norm.clone(), default_role_task(&norm, prompt)));
+                    if picked.len() >= 4 {
                         return picked;
                     }
                 }
             }
         }
     }
-
-    if !picked.is_empty() || !autonomous_enabled {
+    if !picked.is_empty() {
         return picked;
     }
 
-    // 2. Smart multi-skill handoff when Autonomous Friend Handoffs is ON
-    let needs_research = ["research", "compare", "analyze", "report", "evidence", "competitor"]
+    // 2. Whole-squad fan-out ("all agents", "all 5", "the team", "the squad")
+    let wants_all_team = [
+        "all agents", "all 5", "all five", "the whole team", "entire team",
+        "the team", "the squad", "everyone", "all friends", "5 man army",
+    ]
+    .iter()
+    .any(|kw| low.contains(kw));
+    let has_collab_verb = [
+        "ask", "ping", "tag", "call", "tell", "have", "get", "bring in",
+        "loop in", "work with", "delegate", "hand off", "handoff", "pass to",
+        "collaborate", "collab", "together", "with", "squad", "team",
+    ]
+    .iter()
+    .any(|kw| low.contains(kw));
+
+    if wants_all_team && has_collab_verb {
+        for cand in ["saku", "mika", "ren", "nori", "kumo"] {
+            if cand != primary && seen.insert(cand.to_string()) {
+                picked.push((cand.to_string(), default_role_task(cand, prompt)));
+                if picked.len() >= 4 {
+                    break;
+                }
+            }
+        }
+        return picked;
+    }
+
+    // 3. Natural-language mentions without "@" (e.g. "ask Nori to verify ... and Mika to make a checklist")
+    if has_collab_verb {
+        for raw_name in ["nori", "mika", "ren", "leo", "kumo", "saku"] {
+            if contains_whole_word(&low, raw_name) {
+                let norm = crate::db::normalize_avatar_id(raw_name).to_string();
+                if norm != primary && seen.insert(norm.clone()) {
+                    picked.push((norm.clone(), default_role_task(&norm, prompt)));
+                    if picked.len() >= 4 {
+                        return picked;
+                    }
+                }
+            }
+        }
+        if !picked.is_empty() {
+            return picked;
+        }
+    }
+
+    if !autonomous_enabled {
+        return picked;
+    }
+
+    // 4. Smart multi-skill handoff when Autonomous Friend Handoffs is ON (Ponytail: solo on single-domain)
+    let needs_research = ["research", "compare", "analyze", "report", "evidence", "competitor", "verify"]
         .iter()
         .any(|k| low.contains(k));
     let needs_creative = ["pitch", "story", "brainstorm", "creative", "naming", "tagline", "poem"]
@@ -1030,8 +1194,14 @@ pub fn plan_friend_delegations(
     let needs_planner = ["checklist", "deadline", "schedule", "roadmap", "action item", "plan"]
         .iter()
         .any(|k| low.contains(k));
+    let needs_distill = ["tldr", "tl;dr", "distill", "2 lines", "3 lines", "one-liner"]
+        .iter()
+        .any(|k| low.contains(k));
 
-    let skill_count = usize::from(needs_research) + usize::from(needs_creative) + usize::from(needs_planner);
+    let skill_count = usize::from(needs_research)
+        + usize::from(needs_creative)
+        + usize::from(needs_planner)
+        + usize::from(needs_distill);
     if skill_count < 2 && primary == "saku" && !(needs_research || needs_creative || needs_planner) {
         return picked;
     }
@@ -1052,6 +1222,12 @@ pub fn plan_friend_delegations(
         picked.push((
             "mika".into(),
             format!("Draft an actionable checklist and timeline for: {prompt}"),
+        ));
+    }
+    if needs_distill && primary != "kumo" && seen.insert("kumo".into()) && picked.len() < 2 {
+        picked.push((
+            "kumo".into(),
+            format!("Condense the sharpest takeaway into <=3 crisp lines for: {prompt}"),
         ));
     }
 
@@ -1656,10 +1832,40 @@ mod tests {
         assert_eq!(explicit.len(), 1);
         assert_eq!(explicit[0].0, "nori");
 
-        let capped = plan_friend_delegations("saku", "@nori @leo @mika help", false);
-        assert_eq!(capped.len(), 2);
-        assert_eq!(capped[0].0, "nori");
-        assert_eq!(capped[1].0, "ren");
+        let multi_mentions = plan_friend_delegations("saku", "@nori @leo @mika help", false);
+        assert_eq!(multi_mentions.len(), 3);
+        assert_eq!(multi_mentions[0].0, "nori");
+        assert_eq!(multi_mentions[1].0, "ren");
+        assert_eq!(multi_mentions[2].0, "mika");
+
+        let natural = plan_friend_delegations(
+            "kumo",
+            "Kumo, ask Nori to verify the monsoon dates and Mika to make a checklist",
+            false,
+        );
+        assert_eq!(natural.len(), 2);
+        assert!(natural.iter().any(|(id, _)| id == "nori"));
+        assert!(natural.iter().any(|(id, _)| id == "mika"));
+
+        let squad = plan_friend_delegations("kumo", "Bring in the whole team to tackle this", false);
+        assert_eq!(squad.len(), 4);
+        assert!(squad.iter().all(|(id, _)| id != "kumo"));
+
+        assert_eq!(
+            detect_full_handoff_target("kumo", "Let Nori handle this comparison"),
+            Some("nori".into())
+        );
+
+        let (cleaned, tags) = extract_agent_delegation_tags(
+            "[[TAG:nori|Verify monsoon months]]\n[[TAG:kumo|Ignore self]]\n[[HANDOFF:mika|Own the checklist]]\nReady.",
+            "kumo",
+        );
+        assert_eq!(cleaned, "Ready.");
+        assert_eq!(tags.len(), 2);
+        assert_eq!(tags[0].target, "nori");
+        assert_eq!(tags[0].kind, DelegationKind::Tag);
+        assert_eq!(tags[1].target, "mika");
+        assert_eq!(tags[1].kind, DelegationKind::Handoff);
 
         let off_multi = plan_friend_delegations(
             "saku",

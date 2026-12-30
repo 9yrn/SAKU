@@ -72,7 +72,6 @@ import { SettingsView } from "../components/SettingsView";
 
 const EMPTY_ROUTING: RoutingConfig = {
   ollama_url: "http://127.0.0.1:11434",
-  openai_base_url: "https://api.openai.com/v1",
   default_provider: "ollama",
   default_model: "",
   fast_model: "",
@@ -109,7 +108,7 @@ function makeBootstrap(overrides?: Partial<BootstrapState>): BootstrapState {
     },
     routing: EMPTY_ROUTING,
     ui_prefs: { ...DEFAULT_UI_PREFS, onboarding_completed: true },
-    api_keys: [],
+    provider_auth: [],
     vault_path: "/Users/demo/context-vault",
     agent_growth: [],
     ...overrides,
@@ -277,7 +276,7 @@ describe("Audit Fixes — Onboarding, Stale Refs, Streaming Races, Listener Clea
     const { unmount } = render(
       <SettingsView
         routing={EMPTY_ROUTING}
-        apiKeys={[]}
+        providerAuth={[]}
         uiPrefs={DEFAULT_UI_PREFS}
         agentGrowth={[]}
         personaDocs={[]}

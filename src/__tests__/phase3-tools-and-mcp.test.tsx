@@ -92,7 +92,6 @@ function makeRouting(): RoutingConfig {
     default_provider: "ollama",
     default_model: "llama3.2:latest",
     ollama_url: "http://127.0.0.1:11434",
-    openai_base_url: "https://api.openai.com/v1",
     fast_model: "llama3.2:latest",
     reasoning_model: "llama3.2:latest",
     heavy_model: "llama3.2:latest",
@@ -132,7 +131,7 @@ function makeBootstrap(): BootstrapState {
       onboarding_completed: true,
       avatar_customizations: DEFAULT_AVATAR_CUSTOMIZATIONS,
     },
-    api_keys: [],
+    provider_auth: [],
     agent_growth: [],
   };
 }
@@ -178,7 +177,7 @@ describe("Phase 3 Milestone 1: Human Approval Modal for Tool Actions", () => {
     render(
       <SettingsView
         routing={makeRouting()}
-        apiKeys={[]}
+        providerAuth={[]}
         uiPrefs={{
           ...DEFAULT_UI_PREFS,
           onboarding_completed: true,

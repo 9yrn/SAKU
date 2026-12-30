@@ -16,7 +16,7 @@ HERE = Path(__file__).resolve().parent
 s = Scene()
 top = s.title(
     "SAKU  ·  Local-First Architecture",
-    "Responsive Studio UI  ->  Tauri IPC & Tool Gate  ->  Rust Local AI, RAG, Vault & MCP Engine  ->  On-Device Storage & APIs",
+    "Responsive Studio UI  ->  Tauri IPC & Tool Gate  ->  Rust Local AI, RAG, Vault & MCP Engine  ->  On-Device Storage & Subscription CLIs",
 )
 s.legend(40, top + 20, ["built", "external"])
 
@@ -34,7 +34,7 @@ s.box("vault", 0, 0, 320, 72, "Vault, Lock & Keychain\nPBKDF2 + 30d Trash + Secr
 s.box("ingest", 0, 0, 320, 72, "Connectors, OS & MCP\nIMAPS, Calendar, saku://clip, Web", "service")
 
 # Layer 3: Local Storage & External Providers
-s.box("providers", 0, 0, 320, 72, "Cloud & Local APIs\nOllama · Gemini · OpenAI · Claude", "outside", "external")
+s.box("providers", 0, 0, 320, 72, "Local & Subscription AI\nOllama · agy · codex · claude", "outside", "external")
 s.box("sqlite", 0, 0, 320, 72, "SQLite WAL (0600) + Keychain\nFTS5, Vectors, Sessions, Traces", "store")
 s.box("fs_vault", 0, 0, 320, 72, "Context Vault\n00-inbox .. 05-agents + .trash", "store")
 s.box("web_ext", 0, 0, 320, 72, "Web, Mail & MCP Tools\nIMAPS, DDG, Wiki, Weather, MCP", "outside", "external")
@@ -48,7 +48,7 @@ s.connect("w_ipc_rag", "ipc", "rag", "retrieve", sides=("right", "left"))
 s.connect("w_ipc_vault", "ipc", "vault", "files / lock", sides=("right", "left"))
 s.connect("w_ipc_ingest", "ipc", "ingest", "sync / tools", sides=("right", "left"))
 
-s.connect("w_llm_prov", "llm", "providers", "HTTPS / local")
+s.connect("w_llm_prov", "llm", "providers", "local / CLI")
 s.connect("w_llm_sql", "llm", "sqlite", "playbook / cache", style="dashed")
 s.connect("w_rag_sql", "rag", "sqlite", "FTS5 + vectors")
 s.connect("w_vault_sql", "vault", "sqlite", "index / keys", style="dashed")

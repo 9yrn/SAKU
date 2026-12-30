@@ -51,10 +51,11 @@ interface HomeBentoViewProps {
 type SessionBucketLabel = "Today" | "Yesterday" | "This Week" | "Earlier";
 
 const PROVIDER_CARDS: Array<{ id: ProviderId; label: string }> = [
+  { id: "local", label: "Built-in AI" },
   { id: "ollama", label: "Ollama" },
-  { id: "openai", label: "OpenAI" },
-  { id: "gemini", label: "Google Gemini" },
-  { id: "anthropic", label: "Anthropic" },
+  { id: "gemini", label: "Google (agy)" },
+  { id: "openai", label: "ChatGPT (codex)" },
+  { id: "anthropic", label: "Claude (claude)" },
 ];
 
 function normalizeTimestampMs(raw: number): number {
@@ -283,7 +284,7 @@ export const HomeBentoView: React.FC<HomeBentoViewProps> = ({
               <div>
                 <strong>No AI provider connected yet</strong>
                 <div className="muted-copy" style={{ fontSize: "0.8rem" }}>
-                  Enable Local Ollama or add an API key to chat with Saku &amp; Friends.
+                  Enable Built-in Local AI, Ollama, or connect your AI subscription in Settings.
                 </div>
               </div>
             </div>

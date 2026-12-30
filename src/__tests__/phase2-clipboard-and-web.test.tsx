@@ -32,7 +32,6 @@ function makeRouting(): RoutingConfig {
     default_provider: "ollama",
     default_model: "llama3.2:latest",
     ollama_url: "http://127.0.0.1:11434",
-    openai_base_url: "https://api.openai.com/v1",
     fast_model: "llama3.2:latest",
     reasoning_model: "llama3.2:latest",
     heavy_model: "llama3.2:latest",
@@ -63,7 +62,7 @@ function makeBootstrap(): BootstrapState {
     },
     routing: makeRouting(),
     ui_prefs: { ...DEFAULT_UI_PREFS, onboarding_completed: true },
-    api_keys: [{ provider: "brave", configured: false, hint: "" }],
+    provider_auth: [],
     agent_growth: [],
   };
 }
@@ -123,15 +122,11 @@ describe("Phase 2 Milestone 2: Quick SAKU safe clipboard & Brave Search settings
     expect(sentPrompt).toContain("Summarize this");
   });
 
-  it("saves optional Brave Search API key from SettingsView", async () => {
-    mockApi.saveApiKey.mockResolvedValue([
-      { provider: "brave", configured: true, hint: "BSA••••7890" },
-    ]);
-
-    render(
+  it("shows zero-key Web Search card and no API-key inputs in SettingsView", async () => {
+    const { container } = render(
       <SettingsView
         routing={makeRouting()}
-        apiKeys={[{ provider: "brave", configured: false, hint: "" }]}
+        providerAuth={[]}
         uiPrefs={{
           ...DEFAULT_UI_PREFS,
           onboarding_completed: true,
@@ -149,12 +144,8 @@ describe("Phase 2 Milestone 2: Quick SAKU safe clipboard & Brave Search settings
       />,
     );
 
-    const braveInput = await screen.findByPlaceholderText(/Enter Brave Search API key/i);
-    fireEvent.change(braveInput, { target: { value: "BSA_live_key_7890" } });
-    fireEvent.click(screen.getByRole("button", { name: /Save Search Key/i }));
-
-    await waitFor(() => {
-      expect(mockApi.saveApiKey).toHaveBeenCalledWith("brave", "BSA_live_key_7890");
-    });
+    expect(await screen.findByText(/Web Search \(Zero Key\)/i)).toBeTruthy();
+    expect(container.querySelectorAll('input[type="password"]')).toHaveLength(0);
+    expect(screen.queryByPlaceholderText(/API key/i)).toBeNull();
   });
 });

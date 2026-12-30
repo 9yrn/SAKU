@@ -61,7 +61,6 @@ pub struct RoutingConfig {
     pub default_provider: String,
     pub default_model: String,
     pub ollama_url: String,
-    pub openai_base_url: String,
     #[serde(default)]
     pub local_url: String,
     pub fast_model: String,
@@ -75,14 +74,13 @@ pub struct RoutingConfig {
 impl Default for RoutingConfig {
     fn default() -> Self {
         Self {
-            default_provider: "ollama".into(),
-            default_model: "llama3.2:latest".into(),
+            default_provider: "local".into(),
+            default_model: "qwen3-4b-q4".into(),
             ollama_url: "http://127.0.0.1:11434".into(),
-            openai_base_url: "https://api.openai.com/v1".into(),
             local_url: String::new(),
-            fast_model: "llama3.2:latest".into(),
-            reasoning_model: "llama3.2:latest".into(),
-            heavy_model: "llama3.2:latest".into(),
+            fast_model: "qwen3-4b-q4".into(),
+            reasoning_model: "qwen3-4b-q4".into(),
+            heavy_model: "qwen3-4b-q4".into(),
             enabled_providers: Vec::new(),
             provider_models: BTreeMap::new(),
             selected_models: BTreeMap::new(),
@@ -93,9 +91,9 @@ impl Default for RoutingConfig {
 impl RoutingConfig {
     pub fn default_model_for_provider(provider: &str) -> &'static str {
         match provider {
-            "openai" => "gpt-4o-mini",
-            "anthropic" => "claude-3-5-sonnet-latest",
-            "gemini" => "gemini-2.5-flash",
+            "openai" => "gpt-5.3-codex",
+            "anthropic" => "sonnet",
+            "gemini" => "gemini-4-hydrogen-low",
             "local" => "qwen3-4b-q4",
             _ => "llama3.2:latest",
         }
@@ -123,9 +121,11 @@ impl RoutingConfig {
             return first.to_string();
         }
         if provider == self.default_provider && !self.default_model.trim().is_empty() {
-            // Avoid returning the Ollama default if user switched default_provider in legacy config
+            // Avoid leaking another provider's default model when default_model was omitted in legacy config.
             let m = self.default_model.trim();
-            if provider == "ollama" || m != "llama3.2:latest" {
+            let mismatched_default = (m == "llama3.2:latest" && provider != "ollama")
+                || (m == "qwen3-4b-q4" && provider != "local");
+            if !mismatched_default {
                 return m.to_string();
             }
         }
@@ -133,15 +133,10 @@ impl RoutingConfig {
     }
 
     pub fn sanitize_viable_models(&mut self) {
-        let is_custom_openai = !self
-            .openai_base_url
-            .trim()
-            .starts_with("https://api.openai.com");
         let providers: Vec<String> = self.provider_models.keys().cloned().collect();
         for prov in providers {
             if let Some(list) = self.provider_models.get_mut(&prov) {
-                let custom = prov == "openai" && is_custom_openai;
-                list.retain(|m| crate::llm::is_viable_chat_model(&prov, m, custom));
+                list.retain(|m| crate::llm::is_viable_chat_model(&prov, m));
                 if prov != "ollama" {
                     list.sort_by(|a, b| {
                         crate::llm::model_priority_key(&prov, a)
@@ -165,10 +160,9 @@ impl RoutingConfig {
         }
 
         let def_prov = self.default_provider.clone();
-        let def_custom = def_prov == "openai" && is_custom_openai;
         let def_list = self.provider_models.get(&def_prov);
         let def_valid = !self.default_model.trim().is_empty()
-            && crate::llm::is_viable_chat_model(&def_prov, &self.default_model, def_custom)
+            && crate::llm::is_viable_chat_model(&def_prov, &self.default_model)
             && def_list
                 .map(|l| l.is_empty() || l.iter().any(|m| m == &self.default_model))
                 .unwrap_or(true);
@@ -197,13 +191,6 @@ pub struct ContextScope {
     pub doc_ids: Option<Vec<i64>>,
     pub folders: Option<Vec<String>>,
     pub shared_notes: Vec<SharedNote>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ApiKeyStatus {
-    pub provider: String,
-    pub configured: bool,
-    pub hint: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -354,6 +341,8 @@ pub struct CollaborationTurn {
     pub to_avatar: String,
     pub request: String,
     pub response: String,
+    pub depth: u8,
+    pub handoff: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -390,7 +379,7 @@ pub struct BootstrapState {
     pub behavior: BehaviorConfig,
     pub routing: RoutingConfig,
     pub ui_prefs: serde_json::Value,
-    pub api_keys: Vec<ApiKeyStatus>,
+    pub provider_auth: Vec<crate::subscription_cli::ProviderAuthStatus>,
     pub blocklist: Vec<String>,
     #[serde(default)]
     pub agent_growth: Vec<AgentGrowth>,
@@ -615,24 +604,6 @@ pub fn mask_secret(secret: &str) -> String {
     let head: String = chars[..3].iter().collect();
     let tail: String = chars[chars.len() - 4..].iter().collect();
     format!("{head}••••{tail}")
-}
-
-pub fn get_api_key_statuses(conn: &Connection) -> Result<Vec<ApiKeyStatus>, String> {
-    let providers = ["openai", "anthropic", "gemini", "brave"];
-    let mut out = Vec::with_capacity(providers.len());
-    for p in providers {
-        let key = crate::secrets::get_secret(conn, &format!("api_key:{p}"))?;
-        let (configured, hint) = match key {
-            Some(v) if !v.trim().is_empty() => (true, mask_secret(&v)),
-            _ => (false, String::new()),
-        };
-        out.push(ApiKeyStatus {
-            provider: p.to_string(),
-            configured,
-            hint,
-        });
-    }
-    Ok(out)
 }
 
 pub fn list_watched_folders(conn: &Connection) -> Result<Vec<String>, String> {
@@ -1467,6 +1438,7 @@ pub fn get_bootstrap_state_with_vault(
     }
     let mut routing: RoutingConfig = get_json_or_default(conn, "routing")?;
     routing.sanitize_viable_models();
+    let provider_auth = crate::subscription_cli::quick_all_subscription_statuses(&routing);
     Ok(BootstrapState {
         conversations: list_conversations(conn)?,
         stats: get_index_stats(conn)?,
@@ -1474,7 +1446,7 @@ pub fn get_bootstrap_state_with_vault(
         behavior: get_json_or_default(conn, "behavior")?,
         routing,
         ui_prefs,
-        api_keys: get_api_key_statuses(conn)?,
+        provider_auth,
         blocklist: get_blocklist(conn)?,
         agent_growth: get_all_agent_growth(conn)?,
         vault_path: vault_path.to_string(),
@@ -1500,14 +1472,11 @@ mod tests {
         assert!(routing.enabled_providers.is_empty());
 
         // Must never leak "llama3.2:latest" for openai/anthropic/gemini when no model is explicitly selected
-        assert_eq!(routing.resolve_active_model("openai", None), "gpt-4o-mini");
-        assert_eq!(
-            routing.resolve_active_model("anthropic", None),
-            "claude-3-5-sonnet-latest"
-        );
+        assert_eq!(routing.resolve_active_model("openai", None), "gpt-5.3-codex");
+        assert_eq!(routing.resolve_active_model("anthropic", None), "sonnet");
         assert_eq!(
             routing.resolve_active_model("gemini", None),
-            "gemini-2.5-flash"
+            "gemini-4-hydrogen-low"
         );
         assert_eq!(
             routing.resolve_active_model("ollama", None),

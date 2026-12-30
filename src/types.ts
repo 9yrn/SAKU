@@ -100,7 +100,6 @@ export interface RoutingConfig {
   default_provider: ProviderId;
   default_model: string;
   ollama_url: string;
-  openai_base_url: string;
   local_url?: string;
   fast_model: string;
   reasoning_model: string;
@@ -110,10 +109,14 @@ export interface RoutingConfig {
   selected_models: Partial<Record<ProviderId, string>>;
 }
 
-export interface ApiKeyStatus {
-  provider: ProviderId | "brave";
-  configured: boolean;
-  hint: string;
+export interface ProviderAuthStatus {
+  provider: ProviderId;
+  cli_name: string;
+  cli_installed: boolean;
+  authenticated: boolean;
+  status_label: string;
+  login_command: string;
+  install_hint: string;
 }
 
 export interface LocalModelSpec {
@@ -221,7 +224,7 @@ export interface VerifyProviderResult {
   models: string[];
   selected_model: string;
   routing: RoutingConfig;
-  api_keys: ApiKeyStatus[];
+  provider_auth: ProviderAuthStatus[];
 }
 
 export interface SharedNote {
@@ -249,6 +252,8 @@ export interface CollaborationTurn {
   to_avatar: string;
   request: string;
   response: string;
+  depth?: number;
+  handoff?: boolean;
 }
 
 export interface VaultActionRecord {
@@ -594,7 +599,7 @@ export interface BootstrapState {
   behavior: BehaviorConfig;
   routing: RoutingConfig;
   ui_prefs: Partial<UiPrefs>;
-  api_keys: ApiKeyStatus[];
+  provider_auth: ProviderAuthStatus[];
   blocklist: string[];
   agent_growth?: AgentGrowth[];
   vault_path?: string;
@@ -613,6 +618,7 @@ export interface StreamEventPayload {
     | "retrieving"
     | "searching_web"
     | "assigned"
+    | "collab_start"
     | "collab"
     | "vault_action"
     | "verifying"

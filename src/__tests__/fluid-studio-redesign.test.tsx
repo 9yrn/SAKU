@@ -104,7 +104,6 @@ function makeBootstrap(): BootstrapState {
       default_provider: "ollama",
       default_model: "qwen3.5:4b-q4_K_M",
       ollama_url: "http://127.0.0.1:11434",
-      openai_base_url: "https://api.openai.com/v1",
       fast_model: "qwen3.5:4b-q4_K_M",
       reasoning_model: "qwen3.5:4b-q4_K_M",
       heavy_model: "qwen3.5:4b-q4_K_M",
@@ -117,7 +116,7 @@ function makeBootstrap(): BootstrapState {
       user_name: "Alex",
       onboarding_completed: true,
     },
-    api_keys: [],
+    provider_auth: [],
     blocklist: [".env"],
     agent_growth: [],
     vault_path: "/tmp/saku-vault",
@@ -261,7 +260,7 @@ describe("Fluid Studio Redesign, Motion Primitives & Responsive Bounds", () => {
     const settingsWrap = render(
       <SettingsView
         routing={boot.routing}
-        apiKeys={[]}
+        providerAuth={[]}
         uiPrefs={{ ...DEFAULT_UI_PREFS, ...boot.ui_prefs }}
         agentGrowth={[]}
         personaDocs={[]}
@@ -381,5 +380,84 @@ describe("Fluid Studio Redesign, Motion Primitives & Responsive Bounds", () => {
     expect(stream?.querySelector(".auto-assign-banner")).toBeNull();
     expect(stream?.querySelectorAll(".assistant-msg-avatar")).toHaveLength(1);
     expect(screen.queryByText(/Picking the best friend & thinking/i)).toBeNull();
+  });
+
+  it("renders redesigned macOS-style SettingsView without duplicate model pill walls and supports collapsible persona & dismissible toast", async () => {
+    const boot = makeBootstrap();
+    const manyModels = Array.from({ length: 12 }, (_, i) => `gemini-test-${i}`);
+    const { container } = render(
+      <SettingsView
+        routing={{
+          ...boot.routing,
+          enabled_providers: ["gemini"],
+          provider_models: { gemini: manyModels },
+          selected_models: { gemini: manyModels[0] },
+        }}
+        providerAuth={[
+          {
+            provider: "gemini",
+            cli_name: "agy",
+            cli_installed: true,
+            authenticated: true,
+            status_label: "Signed in",
+            login_command: "agy login",
+            install_hint: "install agy",
+          },
+        ]}
+        uiPrefs={{ ...DEFAULT_UI_PREFS, ...boot.ui_prefs }}
+        agentGrowth={[
+          {
+            avatar_id: "saku",
+            xp: 120,
+            level: 3,
+            level_title: "Guide",
+            tasks_completed: 14,
+            memories: [],
+          },
+        ]}
+        personaDocs={[
+          {
+            avatar_id: "saku",
+            markdown: "# Saku Voice Constitution",
+          },
+        ]}
+        onSaveRouting={vi.fn().mockResolvedValue(undefined)}
+        onVerifyProvider={vi.fn()}
+        onDisableProvider={vi.fn()}
+        onSaveUiPrefs={vi.fn().mockResolvedValue(undefined)}
+        onReplayOnboarding={vi.fn()}
+        onRunBenchmarks={vi.fn()}
+      />,
+    );
+
+    expect(container.querySelector(".settings-shell")).toBeTruthy();
+    expect(screen.getByLabelText("Default gemini model")).toBeTruthy();
+    // Redundant 14-button pill soup removed: no standalone button for gemini-test-5
+    expect(screen.queryByRole("button", { name: "gemini-test-5" })).toBeNull();
+
+    // Selecting a model fires the floating toast which can be dismissed
+    fireEvent.change(screen.getByLabelText("Default gemini model"), {
+      target: { value: manyModels[1] },
+    });
+    await waitFor(() =>
+      expect(container.querySelector(".settings-toast")?.textContent).toContain(
+        "Selected gemini-test-1 for gemini.",
+      ),
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Dismiss status/i }));
+    expect(container.querySelector(".settings-toast")).toBeNull();
+
+    // Friends & Avatars: persona markdown stays collapsed until inspected
+    fireEvent.click(screen.getByRole("tab", { name: /Friends & Avatars/i }));
+    expect(screen.queryByText(/# Saku Voice Constitution/i)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /^Inspect$/i }));
+    expect(screen.getByText(/# Saku Voice Constitution/i)).toBeTruthy();
+
+    // Appearance & General: visual Theme Swatch Grid & Typography Specimen Grid
+    fireEvent.click(screen.getByRole("tab", { name: /Appearance & General/i }));
+    expect(container.querySelector(".theme-swatch-grid")).toBeTruthy();
+    expect(container.querySelector(".font-specimen-grid")).toBeTruthy();
+    expect(screen.getByLabelText("Display Name")).toBeTruthy();
+    expect(screen.getByLabelText("Location")).toBeTruthy();
   });
 });

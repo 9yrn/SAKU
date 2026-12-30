@@ -139,7 +139,35 @@ pub fn extract_readable_web_text(url: &str, html: &str) -> (String, String) {
     html_to_clean_markdown(url, html)
 }
 
-fn extract_weather_location(prompt: &str) -> String {
+/// Best-effort local OS timezone & city inferred from `/etc/localtime` (zero network, <0.1ms).
+pub fn parse_zoneinfo_path(path: &str) -> (Option<String>, Option<String>) {
+    let marker = "zoneinfo/";
+    let Some(idx) = path.find(marker) else {
+        return (None, None);
+    };
+    let tz = path[idx + marker.len()..].trim().trim_matches('/');
+    if tz.is_empty() || tz.eq_ignore_ascii_case("utc") || tz.eq_ignore_ascii_case("gmt") {
+        return (None, if tz.is_empty() { None } else { Some(tz.to_string()) });
+    }
+    let city = tz
+        .rsplit('/')
+        .next()
+        .map(|seg| seg.replace('_', " ").trim().to_string())
+        .filter(|s| !s.is_empty());
+    (city, Some(tz.to_string()))
+}
+
+pub fn detect_os_location_and_timezone() -> (Option<String>, Option<String>) {
+    #[cfg(unix)]
+    {
+        if let Ok(target) = std::fs::read_link("/etc/localtime") {
+            return parse_zoneinfo_path(&target.to_string_lossy());
+        }
+    }
+    (None, None)
+}
+
+pub fn extract_weather_location(prompt: &str, default_location: Option<&str>) -> String {
     let clean = prompt.trim().trim_end_matches(['?', '!', '.']);
     let low = clean.to_ascii_lowercase();
     for prep in [" in ", " for ", " at "] {
@@ -154,6 +182,9 @@ fn extract_weather_location(prompt: &str) -> String {
                 return candidate.to_string();
             }
         }
+    }
+    if let Some(loc) = default_location.map(str::trim).filter(|s| !s.is_empty()) {
+        return loc.to_string();
     }
     "New York".to_string()
 }
@@ -171,6 +202,14 @@ fn extract_first_url(prompt: &str) -> Option<String> {
 }
 
 pub fn detect_web_intent(prompt: &str, mode: &str) -> WebIntent {
+    detect_web_intent_with_location(prompt, mode, None)
+}
+
+pub fn detect_web_intent_with_location(
+    prompt: &str,
+    mode: &str,
+    default_location: Option<&str>,
+) -> WebIntent {
     let clean_mode = mode.trim().to_ascii_lowercase();
     if clean_mode == "off" {
         return WebIntent::None;
@@ -201,7 +240,7 @@ pub fn detect_web_intent(prompt: &str, mode: &str) -> WebIntent {
     .any(|kw| low.contains(kw));
     if is_weather {
         return WebIntent::Weather {
-            location: extract_weather_location(query_stripped),
+            location: extract_weather_location(query_stripped, default_location),
         };
     }
 
@@ -729,12 +768,13 @@ async fn fetch_url_citation(_client: &reqwest::Client, raw_url: &str) -> Vec<Cit
     }]
 }
 
-pub async fn gather_web_citations_with_key(
+pub async fn gather_web_citations_with_location(
     prompt: &str,
     mode: &str,
     brave_api_key: Option<&str>,
+    default_location: Option<&str>,
 ) -> Vec<Citation> {
-    let intent = detect_web_intent(prompt, mode);
+    let intent = detect_web_intent_with_location(prompt, mode, default_location);
     if intent == WebIntent::None {
         return Vec::new();
     }
@@ -923,5 +963,23 @@ mod tests {
         let parsed = parse_ddg_html_results(&html, 5);
         assert_eq!(parsed.len(), 1);
         assert!(!parsed[0].2.is_empty());
+    }
+
+    #[test]
+    fn weather_location_uses_default_location_and_zoneinfo_parser_extracts_city() {
+        assert_eq!(
+            parse_zoneinfo_path("/var/db/timezone/zoneinfo/Asia/Colombo"),
+            (Some("Colombo".into()), Some("Asia/Colombo".into()))
+        );
+        assert_eq!(
+            parse_zoneinfo_path("/usr/share/zoneinfo/America/New_York"),
+            (Some("New York".into()), Some("America/New_York".into()))
+        );
+        assert_eq!(extract_weather_location("What's the weather today?", Some("Colombo")), "Colombo");
+        assert_eq!(extract_weather_location("Weather in Galle today?", Some("Colombo")), "Galle");
+        assert_eq!(
+            detect_web_intent_with_location("What's the weather?", "auto", Some("Colombo")),
+            WebIntent::Weather { location: "Colombo".into() }
+        );
     }
 }

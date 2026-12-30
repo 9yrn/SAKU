@@ -309,6 +309,73 @@ pub fn hybrid_search(
     hybrid_search_scoped(conn, query, query_vec, query_backend, recency_bias, limit, None)
 }
 
+/// Extracts explicit `#tags` and vault folder cues from a user query for fast non-LLM boosting.
+pub fn extract_query_tags_and_folders(query: &str) -> (Vec<String>, Vec<String>) {
+    let mut tags = Vec::new();
+    let mut folders = Vec::new();
+    let mut seen_t = HashSet::new();
+    let mut seen_f = HashSet::new();
+
+    for raw in query.split_whitespace() {
+        let tok = raw.trim_matches(|c: char| !c.is_alphanumeric() && c != '#' && c != '-' && c != '_');
+        if let Some(tag) = tok.strip_prefix('#') {
+            let clean = tag.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_').to_ascii_lowercase();
+            if !clean.is_empty() && seen_t.insert(clean.clone()) {
+                tags.push(clean);
+            }
+        }
+    }
+
+    let low = query.to_ascii_lowercase();
+    for (needle, folder) in [
+        ("00-inbox", "00-inbox"),
+        ("inbox", "00-inbox"),
+        ("01-daily", "01-daily"),
+        ("daily", "01-daily"),
+        ("02-projects", "02-projects"),
+        ("projects", "02-projects"),
+        ("project", "02-projects"),
+        ("03-knowledge", "03-knowledge"),
+        ("knowledge", "03-knowledge"),
+        ("04-areas", "04-areas"),
+        ("05-agents", "05-agents"),
+    ] {
+        if low.contains(needle) && seen_f.insert(folder.to_string()) {
+            folders.push(folder.to_string());
+        }
+    }
+    (tags, folders)
+}
+
+pub fn query_requests_agent_logs(query: &str) -> bool {
+    let low = query.to_ascii_lowercase();
+    ["05-agents", "growth log", "agent log", "agent growth", "growth.md", " xp", "level "]
+        .iter()
+        .any(|kw| low.contains(kw))
+}
+
+fn is_agent_log_path(path_or_ref: &str) -> bool {
+    let norm = path_or_ref.replace('\\', "/").to_ascii_lowercase();
+    norm.contains("/05-agents/") || norm.starts_with("05-agents/")
+}
+
+fn content_matches_tag(content: &str, tag: &str) -> bool {
+    let low = content.to_ascii_lowercase();
+    let hash_pat = format!("#{tag}");
+    if low.split(|c: char| !c.is_alphanumeric() && c != '#' && c != '-' && c != '_').any(|t| t == hash_pat) {
+        return true;
+    }
+    for line in low.lines().take(12) {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("tags:") {
+            if rest.split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_').any(|t| t == tag) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn hybrid_search_scoped(
     conn: &Connection,
     query: &str,
@@ -329,6 +396,11 @@ pub fn hybrid_search_scoped(
         .and_then(|s| s.folders.as_ref())
         .filter(|f| !f.is_empty())
         .cloned();
+    let scope_targets_agents = allowed_folders
+        .as_ref()
+        .is_some_and(|fs| fs.iter().any(|f| f.to_ascii_lowercase().contains("05-agents")));
+    let include_agent_logs = scope_targets_agents || query_requests_agent_logs(query);
+    let (query_tags, query_folders) = extract_query_tags_and_folders(query);
 
     let now = now_unix();
     let mut rows_by_id: HashMap<i64, CandidateRow> = HashMap::new();
@@ -605,6 +677,7 @@ pub fn hybrid_search_scoped(
     let lambda = (recency_bias as f64 / 100.0) * (std::f64::consts::LN_2 / 14.0);
     let mut combined: Vec<(f64, CandidateRow)> = rows_by_id
         .into_iter()
+        .filter(|(_, row)| include_agent_logs || !is_agent_log_path(&row.path_or_ref))
         .map(|(chunk_id, row)| {
             let mut rrf = 0.0_f64;
             if let Some(r) = fts_ranks.get(&chunk_id) {
@@ -615,7 +688,17 @@ pub fn hybrid_search_scoped(
             }
             let age_days = ((now - row.updated_at).max(0) as f64) / 86400.0;
             let recency_factor = (-lambda * age_days).exp();
-            (rrf * recency_factor, row)
+            let mut score = rrf * recency_factor;
+            if !query_tags.is_empty() && query_tags.iter().any(|t| content_matches_tag(&row.content, t)) {
+                score += 0.35;
+            }
+            if !query_folders.is_empty() {
+                let norm_path = row.path_or_ref.replace('\\', "/").to_ascii_lowercase();
+                if query_folders.iter().any(|f| norm_path.contains(f.as_str())) {
+                    score += 0.18;
+                }
+            }
+            (score, row)
         })
         .collect();
 
@@ -1273,6 +1356,48 @@ mod tests {
             "expected older semantic chunk past 400-row cutoff, got: {:?}",
             hits.iter().map(|h| &h.doc_title).collect::<Vec<_>>()
         );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn hybrid_search_boosts_tags_and_excludes_agent_growth_logs_by_default() {
+        let path = temp_db_path("tag_and_agent_logs");
+        let _ = std::fs::remove_file(&path);
+        let conn = open_db(&path).unwrap();
+        let now = now_unix();
+        let qv = hash_embed("sri lanka weather #travel");
+        let blob = encode_f32_blob(&qv);
+
+        for (title, path_ref, content) in [
+            ("Kumo Growth", "/vault/05-agents/kumo-growth.md", "sri lanka weather log entry"),
+            ("Plain Note", "/vault/03-knowledge/weather.md", "sri lanka weather overview"),
+            ("Tagged Trip", "/vault/03-knowledge/trip.md", "tags: [travel, asia]\nsri lanka weather guide #travel"),
+        ] {
+            conn.execute(
+                "INSERT INTO documents(source_kind, path_or_ref, title, sha256, updated_at, byte_len)
+                 VALUES('note', ?1, ?2, ?3, ?4, 100)",
+                params![path_ref, title, path_ref, now],
+            ).unwrap();
+            let did = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO chunks(doc_id, chunk_index, heading, content, start_line, end_line, embedding, embedding_backend)
+                 VALUES(?1, 0, 'Info', ?2, 1, 2, ?3, 'local-hash')",
+                params![did, content, &blob],
+            ).unwrap();
+            let cid = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO chunks_fts(chunk_id, title, heading, content) VALUES(?1, ?2, 'Info', ?3)",
+                params![cid, title, content],
+            ).unwrap();
+        }
+
+        let hits = hybrid_search_scoped(&conn, "sri lanka weather #travel", &qv, "local-hash", 0, 5, None).unwrap();
+        assert_eq!(hits[0].doc_title, "Tagged Trip");
+        assert!(hits.iter().all(|h| !h.path_or_ref.contains("05-agents")));
+
+        let agent_hits = hybrid_search_scoped(&conn, "kumo growth log sri lanka", &qv, "local-hash", 0, 5, None).unwrap();
+        assert!(agent_hits.iter().any(|h| h.path_or_ref.contains("05-agents")));
+
         let _ = std::fs::remove_file(&path);
     }
 }

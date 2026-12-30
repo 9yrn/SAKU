@@ -43,7 +43,7 @@
    "type": "text",
    "x": 40,
    "y": 42.8,
-   "width": 835.7699999999994,
+   "width": 921.6299999999992,
    "height": 17.25,
    "angle": 0,
    "strokeColor": "#495057",
@@ -63,8 +63,8 @@
    "updated": 1,
    "link": null,
    "locked": false,
-   "text": "Responsive Studio UI  ->  Tauri IPC & Tool Gate  ->  Rust Local AI, RAG, Vault & MCP Engine  ->  On-Device Storage & APIs",
-   "originalText": "Responsive Studio UI  ->  Tauri IPC & Tool Gate  ->  Rust Local AI, RAG, Vault & MCP Engine  ->  On-Device Storage & APIs",
+   "text": "Responsive Studio UI  ->  Tauri IPC & Tool Gate  ->  Rust Local AI, RAG, Vault & MCP Engine  ->  On-Device Storage & Subscription CLIs",
+   "originalText": "Responsive Studio UI  ->  Tauri IPC & Tool Gate  ->  Rust Local AI, RAG, Vault & MCP Engine  ->  On-Device Storage & Subscription CLIs",
    "fontSize": 15,
    "fontFamily": 2,
    "textAlign": "left",
@@ -987,9 +987,9 @@
   {
    "id": "providers__label",
    "type": "text",
-   "x": 1780.4215,
+   "x": 1801.6715,
    "y": 302.49999999999994,
-   "width": 279.1570000000001,
+   "width": 236.6570000000001,
    "height": 39.099999999999994,
    "angle": 0,
    "strokeColor": "#1e1e1e",
@@ -1009,8 +1009,8 @@
    "updated": 1,
    "link": null,
    "locked": false,
-   "text": "Cloud & Local APIs\nOllama \u00b7 Gemini \u00b7 OpenAI \u00b7 Claude",
-   "originalText": "Cloud & Local APIs\nOllama \u00b7 Gemini \u00b7 OpenAI \u00b7 Claude",
+   "text": "Local & Subscription AI\nOllama \u00b7 agy \u00b7 codex \u00b7 claude",
+   "originalText": "Local & Subscription AI\nOllama \u00b7 agy \u00b7 codex \u00b7 claude",
    "fontSize": 17,
    "fontFamily": 2,
    "textAlign": "center",
@@ -1603,23 +1603,15 @@
      0.0
     ],
     [
-     20.0,
+     95.63,
      0.0
     ],
     [
-     20.0,
-     -259.15
+     95.63,
+     -129.57
     ],
     [
-     140.0,
-     -259.15
-    ],
-    [
-     167.86,
-     -259.15
-    ],
-    [
-     169.86,
+     95.63,
      -259.15
     ],
     [
@@ -1645,8 +1637,8 @@
   {
    "id": "w_ipc_llm__label",
    "type": "text",
-   "x": 1000.136,
-   "y": 314.57500000000005,
+   "x": 955.766,
+   "y": 444.15000000000003,
    "width": 39.728,
    "height": 14.95,
    "angle": 0,
@@ -1676,7 +1668,7 @@
    "containerId": "w_ipc_llm",
    "lineHeight": 1.15,
    "autoResize": true,
-   "labelPosition": 0.7403
+   "labelPosition": 0.4177
   },
   {
    "id": "w_ipc_rag",
@@ -1714,23 +1706,39 @@
      0.0
     ],
     [
-     137.88,
+     97.33,
      0.0
     ],
     [
-     137.88,
-     -86.35
+     99.33,
+     0.0
     ],
     [
-     198.94,
-     -86.35
+     101.33,
+     0.0
     ],
     [
-     228.61,
-     -86.35
+     103.33,
+     0.0
     ],
     [
-     230.61,
+     133.0,
+     0.0
+    ],
+    [
+     266.0,
+     0.0
+    ],
+    [
+     266.0,
+     -48.35
+    ],
+    [
+     180.81,
+     -48.35
+    ],
+    [
+     180.81,
      -86.35
     ],
     [
@@ -1756,8 +1764,8 @@
   {
    "id": "w_ipc_rag__label",
    "type": "text",
-   "x": 1057.269,
-   "y": 506.57499999999993,
+   "x": 991.329,
+   "y": 592.925,
    "width": 43.342,
    "height": 14.95,
    "angle": 0,
@@ -1787,7 +1795,7 @@
    "containerId": "w_ipc_rag",
    "lineHeight": 1.15,
    "autoResize": true,
-   "labelPosition": 0.7787
+   "labelPosition": 0.2478
   },
   {
    "id": "w_ipc_vault",
@@ -1936,15 +1944,15 @@
      0.0
     ],
     [
-     137.88,
+     180.81,
      0.0
     ],
     [
-     137.88,
+     180.81,
      129.62
     ],
     [
-     137.88,
+     180.81,
      259.25
     ],
     [
@@ -1970,7 +1978,7 @@
   {
    "id": "w_ipc_ingest__label",
    "type": "text",
-   "x": 985.367,
+   "x": 1028.297,
    "y": 760.9499999999999,
    "width": 65.02600000000001,
    "height": 14.95,
@@ -2001,7 +2009,7 @@
    "containerId": "w_ipc_ingest",
    "lineHeight": 1.15,
    "autoResize": true,
-   "labelPosition": 0.4961
+   "labelPosition": 0.5757
   },
   {
    "id": "w_llm_prov",
@@ -2039,11 +2047,11 @@
      0.0
     ],
     [
-     69.91,
+     81.1,
      0.0
     ],
     [
-     71.91,
+     83.1,
      0.0
     ],
     [
@@ -2081,9 +2089,9 @@
   {
    "id": "w_llm_prov__label",
    "type": "text",
-   "x": 1559.908,
+   "x": 1571.101,
    "y": 302.575,
-   "width": 80.18400000000001,
+   "width": 57.797999999999995,
    "height": 14.95,
    "angle": 0,
    "strokeColor": "#343a40",
@@ -2103,8 +2111,8 @@
    "updated": 1,
    "link": null,
    "locked": false,
-   "text": "HTTPS / local",
-   "originalText": "HTTPS / local",
+   "text": "local / CLI",
+   "originalText": "local / CLI",
    "fontSize": 13,
    "fontFamily": 2,
    "textAlign": "center",

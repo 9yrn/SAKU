@@ -36,7 +36,6 @@ function makeRouting(): RoutingConfig {
     default_provider: "ollama",
     default_model: "llama3.2:latest",
     ollama_url: "http://127.0.0.1:11434",
-    openai_base_url: "https://api.openai.com/v1",
     fast_model: "llama3.2:latest",
     reasoning_model: "llama3.2:latest",
     heavy_model: "llama3.2:latest",
@@ -109,7 +108,7 @@ describe("Jitter-free menu navigation & Secure API setup UX", () => {
       },
       routing: makeRouting(),
       ui_prefs: makePrefs(),
-      api_keys: [],
+      provider_auth: [],
       blocklist: [".env"],
       agent_growth: [],
       vault_path: "/tmp/saku-vault",
@@ -124,29 +123,50 @@ describe("Jitter-free menu navigation & Secure API setup UX", () => {
     expect(stage?.style.transform ?? "").not.toMatch(/translateY\(/);
   });
 
-  it("shows inline provider error/success feedback, key visibility toggle, and Remove Key confirmation", async () => {
+  it("shows zero password/API-key inputs, inline CLI error/success feedback, terminal sign-in, and Disconnect confirmation", async () => {
     const routing = makeRouting();
     const onVerifyProvider = vi
       .fn()
-      .mockRejectedValueOnce(new Error("Invalid OpenAI API key (HTTP 401): key format must start with 'sk-' or use a custom OpenAI Base URL."))
+      .mockRejectedValueOnce(new Error("codex is not signed in. Click 'Sign In via Terminal' or run 'codex login'."))
       .mockResolvedValueOnce({
         provider: "openai",
-        models: ["gpt-4o-mini"],
-        selected_model: "gpt-4o-mini",
+        models: ["gpt-5.3-codex", "gpt-5-mini"],
+        selected_model: "gpt-5.3-codex",
         routing: {
           ...routing,
           enabled_providers: ["openai"],
-          provider_models: { openai: ["gpt-4o-mini"] },
-          selected_models: { openai: "gpt-4o-mini" },
+          provider_models: { openai: ["gpt-5.3-codex", "gpt-5-mini"] },
+          selected_models: { openai: "gpt-5.3-codex" },
         },
-        api_keys: [{ provider: "openai", configured: true, hint: "sk-••••abcd" }],
+        provider_auth: [
+          {
+            provider: "openai",
+            cli_name: "codex",
+            cli_installed: true,
+            authenticated: true,
+            status_label: "Signed in (ChatGPT subscription)",
+            login_command: "codex login",
+            install_hint: "npm install -g @openai/codex",
+          },
+        ],
       });
     const onDisableProvider = vi.fn().mockResolvedValue(undefined);
+    const notSignedInAuth = [
+      {
+        provider: "openai" as const,
+        cli_name: "codex",
+        cli_installed: true,
+        authenticated: false,
+        status_label: "codex CLI detected — click Connect & Load Models",
+        login_command: "codex login",
+        install_hint: "npm install -g @openai/codex",
+      },
+    ];
 
-    const { rerender } = render(
+    const { container, rerender } = render(
       <SettingsView
         routing={routing}
-        apiKeys={[{ provider: "openai", configured: false, hint: "" }]}
+        providerAuth={notSignedInAuth}
         uiPrefs={makePrefs()}
         agentGrowth={[]}
         personaDocs={[]}
@@ -160,43 +180,41 @@ describe("Jitter-free menu navigation & Secure API setup UX", () => {
       />,
     );
 
-    const openaiHeading = screen.getByRole("heading", { name: /^OpenAI$/i });
+    expect(container.querySelectorAll('input[type="password"]')).toHaveLength(0);
+
+    const openaiHeading = screen.getByRole("heading", { name: /OpenAI ChatGPT/i });
     const openaiCard = openaiHeading.closest("section")!;
-    const keyInput = within(openaiCard).getByPlaceholderText(/Enter openai API key/i) as HTMLInputElement;
-    expect(keyInput.type).toBe("password");
+    expect(within(openaiCard).getByRole("button", { name: /Sign In via Terminal/i })).toBeTruthy();
 
-    const toggleBtn = within(openaiCard).getByRole("button", {
-      name: /Toggle openai API key visibility/i,
-    });
-    fireEvent.click(toggleBtn);
-    expect(keyInput.type).toBe("text");
-
-    fireEvent.change(keyInput, { target: { value: "bad-key-value" } });
-    fireEvent.click(within(openaiCard).getByRole("button", { name: /Verify & Enable openai/i }));
-
+    fireEvent.click(within(openaiCard).getByRole("button", { name: /Connect & Load Models/i }));
     const errBanner = await within(openaiCard).findByRole("alert");
-    expect(errBanner.textContent).toContain("HTTP 401");
-    // Input preserved on failure so user can correct it instead of losing their key
-    expect(keyInput.value).toBe("bad-key-value");
+    expect(errBanner.textContent).toContain("codex login");
 
-    // Retry succeeds -> inline confirmation shown and input cleared
-    fireEvent.change(keyInput, { target: { value: "sk-valid-test-abcd" } });
-    fireEvent.click(within(openaiCard).getByRole("button", { name: /Verify & Enable openai/i }));
-
+    // Retry succeeds -> inline confirmation shown
+    fireEvent.click(within(openaiCard).getByRole("button", { name: /Connect & Load Models/i }));
     const okBanner = await within(openaiCard).findByRole("status");
-    expect(okBanner.textContent).toMatch(/1 viable model|enabled/i);
-    await waitFor(() => expect(keyInput.value).toBe(""));
+    expect(okBanner.textContent).toMatch(/2 viable models|enabled/i);
 
-    // Rerender with configured key -> Remove Key asks inline confirmation before wiping
+    // Rerender enabled -> Disconnect asks inline confirmation before disabling
     rerender(
       <SettingsView
         routing={{
           ...routing,
           enabled_providers: ["openai"],
-          provider_models: { openai: ["gpt-4o-mini"] },
-          selected_models: { openai: "gpt-4o-mini" },
+          provider_models: { openai: ["gpt-5.3-codex", "gpt-5-mini"] },
+          selected_models: { openai: "gpt-5.3-codex" },
         }}
-        apiKeys={[{ provider: "openai", configured: true, hint: "sk-••••abcd" }]}
+        providerAuth={[
+          {
+            provider: "openai",
+            cli_name: "codex",
+            cli_installed: true,
+            authenticated: true,
+            status_label: "Signed in (ChatGPT subscription)",
+            login_command: "codex login",
+            install_hint: "npm install -g @openai/codex",
+          },
+        ]}
         uiPrefs={makePrefs()}
         agentGrowth={[]}
         personaDocs={[]}
@@ -210,10 +228,10 @@ describe("Jitter-free menu navigation & Secure API setup UX", () => {
       />,
     );
 
-    fireEvent.click(within(openaiCard).getByRole("button", { name: /Remove Key/i }));
+    fireEvent.click(within(openaiCard).getByRole("button", { name: /^Disconnect$/i }));
     expect(onDisableProvider).not.toHaveBeenCalled();
 
-    fireEvent.click(within(openaiCard).getByRole("button", { name: /Confirm Remove/i }));
-    await waitFor(() => expect(onDisableProvider).toHaveBeenCalledWith("openai", true));
+    fireEvent.click(within(openaiCard).getByRole("button", { name: /Confirm Disconnect/i }));
+    await waitFor(() => expect(onDisableProvider).toHaveBeenCalledWith("openai"));
   });
 });

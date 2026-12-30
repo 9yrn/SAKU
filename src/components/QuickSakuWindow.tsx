@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { MotionConfig } from "motion/react";
-import { ArrowUpRight, ClipboardPaste, Compass, FolderPlus, SendHorizontal, Users, X } from "lucide-react";
+import { ArrowUpRight, ClipboardPaste, Compass, FolderPlus, SendHorizontal, X } from "lucide-react";
 import { api } from "../bridge";
 import {
   FRIENDS_CATALOG,
@@ -23,6 +23,7 @@ import {
 import { CharacterAvatar } from "./CharacterAvatar";
 import { MarkdownMessage } from "./MarkdownMessage";
 import { SakuLogoMark } from "./SakuLogoMark";
+import { SquadTagStage } from "./SquadTagStage";
 
 const QUICK_BEHAVIOR: BehaviorConfig = {
   mode: "think",
@@ -48,6 +49,7 @@ export const QuickSakuWindow: React.FC = () => {
   const [streamText, setStreamText] = useState("");
   const [assignedId, setAssignedId] = useState<AvatarId | null>(null);
   const [searchingWeb, setSearchingWeb] = useState(false);
+  const [activeCollabTags, setActiveCollabTags] = useState<CollaborationTurn[]>([]);
   const [collabTurns, setCollabTurns] = useState<CollaborationTurn[]>([]);
   const [lastMessage, setLastMessage] = useState<ChatMessage | null>(null);
   const [statusNote, setStatusNote] = useState<string | null>(null);
@@ -101,8 +103,23 @@ export const QuickSakuWindow: React.FC = () => {
           setAssignedId(normalizeAvatarId(ev.agent_id));
         } else if (ev.state === "searching_web") {
           setSearchingWeb(true);
+        } else if (ev.state === "collab_start" && ev.collab_turn) {
+          setActiveCollabTags((prev) => [...prev, ev.collab_turn!]);
         } else if (ev.state === "collab" && ev.collab_turn) {
-          setCollabTurns((prev) => [...prev, ev.collab_turn!]);
+          const done = ev.collab_turn;
+          setActiveCollabTags((prev) =>
+            prev.filter(
+              (t) =>
+                !(
+                  t.from_avatar === done.from_avatar &&
+                  t.to_avatar === done.to_avatar &&
+                  t.request === done.request
+                ),
+            ),
+          );
+          setCollabTurns((prev) => [...prev, done]);
+        } else if (ev.state === "done" || ev.state === "error") {
+          setActiveCollabTags([]);
         } else if (ev.state === "delta" && ev.delta) {
           setSearchingWeb(false);
           setStreamText((prev) => prev + ev.delta);
@@ -174,6 +191,7 @@ export const QuickSakuWindow: React.FC = () => {
     setStreamText("");
     setAssignedId(null);
     setSearchingWeb(false);
+    setActiveCollabTags([]);
     setCollabTurns([]);
     setLastMessage(null);
     setStatusNote(null);
@@ -324,20 +342,18 @@ export const QuickSakuWindow: React.FC = () => {
             </div>
           )}
 
-          {(collabTurns.length > 0 || (lastMessage?.collab_turns?.length ?? 0) > 0) && (
-            <div className="collab-thread" style={{ marginBottom: "0.55rem" }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: "0.75rem", fontWeight: 600 }}>
-                <Users size={13} /> Autonomous Team Chat
-              </div>
-              {(lastMessage?.collab_turns ?? collabTurns).map((t, idx) => (
-                <div key={idx} className="collab-turn-row">
-                  <strong>
-                    {getFriendProfile(normalizeAvatarId(t.from_avatar)).name} →{" "}
-                    {getFriendProfile(normalizeAvatarId(t.to_avatar)).name}:
-                  </strong>{" "}
-                  <span>{t.response}</span>
-                </div>
-              ))}
+          {(activeCollabTags.length > 0 ||
+            collabTurns.length > 0 ||
+            (lastMessage?.collab_turns?.length ?? 0) > 0) && (
+            <div style={{ marginBottom: "0.55rem" }}>
+              <SquadTagStage
+                activeTags={activeCollabTags}
+                completedTurns={lastMessage?.collab_turns ?? collabTurns}
+                avatarCustomizations={uiPrefs.avatar_customizations}
+                reducedMotion={uiPrefs.reduced_motion}
+                compact
+                defaultOpen={sending}
+              />
             </div>
           )}
 

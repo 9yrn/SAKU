@@ -16,7 +16,6 @@ const { streamHandlers, mockApi } = vi.hoisted(() => {
     deleteDocument: vi.fn(),
     updateBlocklist: vi.fn(),
     saveSettings: vi.fn().mockResolvedValue(undefined),
-    saveApiKey: vi.fn(),
     verifyProvider: vi.fn(),
     disableProvider: vi.fn(),
     getConversationMessages: vi.fn().mockResolvedValue([]),
@@ -101,7 +100,6 @@ function makeBootstrap(overrides?: Partial<BootstrapState>): BootstrapState {
       default_provider: "gemini",
       default_model: "gemini-3.8-flash",
       ollama_url: "http://127.0.0.1:11434",
-      openai_base_url: "https://api.openai.com/v1",
       fast_model: "gemini-3.8-flash",
       reasoning_model: "gemini-3.8-flash",
       heavy_model: "gemini-3.8-flash",
@@ -126,7 +124,7 @@ function makeBootstrap(overrides?: Partial<BootstrapState>): BootstrapState {
       autonomous_handoffs: true,
       allow_vault_writes: true,
     } as BootstrapState["ui_prefs"],
-    api_keys: [{ provider: "gemini", configured: true, hint: "AIz••••1234" }],
+    provider_auth: [],
     blocklist: [".env"],
     agent_growth: [],
     vault_path: "/tmp/saku-vault",
@@ -289,12 +287,15 @@ describe("Streaming Integrity, Auto-Assign, Autonomous Team Chat & Quick SAKU", 
 
     fireEvent.click(screen.getByRole("button", { name: /^Continue$/i }));
 
-    // Step 3: focuses one provider card at a time & switches cleanly to Ollama
-    expect(screen.getByPlaceholderText(/Paste Gemini API key/i)).toBeTruthy();
+    // Step 3: defaults to Built-in Local AI & switches cleanly between Google subscription and Ollama with zero API-key inputs
+    expect(screen.getByRole("button", { name: /Install & Enable Built-in AI/i })).toBeTruthy();
+    fireEvent.click(screen.getByRole("tab", { name: /Google \(agy\)/i }));
+    expect(screen.getByRole("button", { name: /Connect & Enable Google \(agy\)/i })).toBeTruthy();
     expect(screen.queryByRole("button", { name: /Detect Ollama/i })).toBeNull();
+    expect(screen.queryByPlaceholderText(/API key/i)).toBeNull();
     fireEvent.click(screen.getByRole("tab", { name: /Ollama/i }));
     expect(screen.getByRole("button", { name: /Detect Ollama/i })).toBeTruthy();
-    expect(screen.queryByPlaceholderText(/Paste Gemini API key/i)).toBeNull();
+    expect(screen.queryByRole("button", { name: /Connect & Enable Google/i })).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: /^Continue$/i }));
 
@@ -348,5 +349,90 @@ describe("Streaming Integrity, Auto-Assign, Autonomous Team Chat & Quick SAKU", 
 
     fireEvent.keyDown(window, { key: "Escape" });
     expect(mockApi.toggleQuickWindow).toHaveBeenCalled();
+  });
+
+  it("renders live TAG! You're it Pixel Tag Stage on collab_start and settles into Squad Feed on collab", async () => {
+    let resolveChat!: (msg: any) => void;
+    mockApi.getBootstrap.mockResolvedValue(makeBootstrap());
+    mockApi.sendChatMessage.mockImplementation(
+      () =>
+        new Promise((res) => {
+          resolveChat = res;
+        }),
+    );
+
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole("button", { name: /^Workspace$/i })).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: /^Workspace$/i }));
+    await waitFor(() => expect(screen.getByRole("tab", { name: /Auto/i })).toBeTruthy());
+    fireEvent.click(screen.getByRole("tab", { name: /Auto/i }));
+
+    const composer = screen.getByPlaceholderText(/Ask anything — SAKU picks/i);
+    fireEvent.change(composer, { target: { value: "Ask Nori to check the monsoon dates" } });
+    fireEvent.click(screen.getByRole("button", { name: /Send to Auto Crew/i }));
+    await waitFor(() => expect(mockApi.sendChatMessage).toHaveBeenCalled());
+
+    await act(async () => {
+      for (const h of [...streamHandlers]) {
+        h({
+          conversation_id: "auto-conv",
+          state: "collab_start",
+          collab_turn: {
+            from_avatar: "kumo",
+            to_avatar: "nori",
+            request: "Verify monsoon dates",
+            response: "",
+            depth: 0,
+            handoff: false,
+          },
+        });
+      }
+    });
+
+    expect(screen.getByText(/TAG! You're it/i)).toBeTruthy();
+    expect(screen.getByText(/Verify monsoon dates/i)).toBeTruthy();
+    expect(document.querySelector(".squad-tag-shell")?.getAttribute("data-reduced-motion")).toBe("true");
+
+    await act(async () => {
+      for (const h of [...streamHandlers]) {
+        h({
+          conversation_id: "auto-conv",
+          state: "collab",
+          collab_turn: {
+            from_avatar: "kumo",
+            to_avatar: "nori",
+            request: "Verify monsoon dates",
+            response: "Yala May–Sep; Maha Oct–Jan [S1].",
+            depth: 0,
+            handoff: false,
+          },
+        });
+      }
+    });
+
+    expect(screen.queryByText(/TAG! You're it/i)).toBeNull();
+    expect(screen.getByText(/Yala May–Sep; Maha Oct–Jan/i)).toBeTruthy();
+
+    await act(async () => {
+      resolveChat({
+        id: 2,
+        conversation_id: "auto-conv",
+        role: "assistant",
+        content: "Yala May–Sep; Maha Oct–Jan [S1].",
+        citations: [],
+        created_at: 1700000300,
+        agent_id: "kumo",
+        collab_turns: [
+          {
+            from_avatar: "kumo",
+            to_avatar: "nori",
+            request: "Verify monsoon dates",
+            response: "Yala May–Sep; Maha Oct–Jan [S1].",
+          },
+        ],
+      });
+    });
+
+    await waitFor(() => expect(screen.getByText(/Autonomous Team Chat/i)).toBeTruthy());
   });
 });

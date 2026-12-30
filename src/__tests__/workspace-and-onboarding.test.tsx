@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { BootstrapState, StreamEventPayload } from "../types";
 
 const { streamHandlers, mockApi } = vi.hoisted(() => {
@@ -15,7 +15,6 @@ const { streamHandlers, mockApi } = vi.hoisted(() => {
     deleteDocument: vi.fn(),
     updateBlocklist: vi.fn(),
     saveSettings: vi.fn(),
-    saveApiKey: vi.fn(),
     verifyProvider: vi.fn(),
     disableProvider: vi.fn(),
     getConversationMessages: vi.fn(),
@@ -106,7 +105,6 @@ function makeBootstrap(overrides?: Partial<BootstrapState>): BootstrapState {
       default_provider: "openai",
       default_model: "gpt-4o-mini",
       ollama_url: "http://127.0.0.1:11434",
-      openai_base_url: "https://api.openai.com/v1",
       fast_model: "gpt-4o-mini",
       reasoning_model: "gpt-4o-mini",
       heavy_model: "gpt-4o",
@@ -128,10 +126,34 @@ function makeBootstrap(overrides?: Partial<BootstrapState>): BootstrapState {
       default_avatar: "saku",
       workspace_layout: "split",
     },
-    api_keys: [
-      { provider: "openai", configured: true, hint: "sk-••••1234" },
-      { provider: "anthropic", configured: false, hint: "" },
-      { provider: "gemini", configured: true, hint: "AIz••••9999" },
+    provider_auth: [
+      {
+        provider: "openai",
+        cli_name: "codex",
+        cli_installed: true,
+        authenticated: true,
+        status_label: "Signed in (ChatGPT subscription)",
+        login_command: "codex login",
+        install_hint: "npm install -g @openai/codex",
+      },
+      {
+        provider: "anthropic",
+        cli_name: "claude",
+        cli_installed: true,
+        authenticated: false,
+        status_label: "claude CLI detected — click Connect & Load Models",
+        login_command: "claude auth login",
+        install_hint: "npm install -g @anthropic-ai/claude-code",
+      },
+      {
+        provider: "gemini",
+        cli_name: "agy",
+        cli_installed: true,
+        authenticated: true,
+        status_label: "Signed in (Google OAuth)",
+        login_command: "agy login",
+        install_hint: "curl -fsSL https://antigravity.google/install.sh | sh",
+      },
     ],
     blocklist: [".env"],
     agent_growth: [
@@ -159,13 +181,12 @@ describe("Onboarding, Settings Providers & Multi-Pane Workspace", () => {
     const boot = makeBootstrap({
       ui_prefs: { onboarding_completed: false, user_name: "" },
       routing: {
-        default_provider: "ollama",
-        default_model: "llama3.2:latest",
+        default_provider: "local",
+        default_model: "qwen3-4b-q4",
         ollama_url: "http://127.0.0.1:11434",
-        openai_base_url: "https://api.openai.com/v1",
-        fast_model: "llama3.2:latest",
-        reasoning_model: "llama3.2:latest",
-        heavy_model: "llama3.2:latest",
+        fast_model: "qwen3-4b-q4",
+        reasoning_model: "qwen3-4b-q4",
+        heavy_model: "qwen3-4b-q4",
         enabled_providers: [],
         provider_models: {},
         selected_models: {},
@@ -174,20 +195,26 @@ describe("Onboarding, Settings Providers & Multi-Pane Workspace", () => {
     mockApi.getBootstrap.mockResolvedValue(boot);
     mockApi.verifyProvider.mockResolvedValue({
       provider: "gemini",
-      models: ["gemini-2.5-flash", "gemini-2.5-pro"],
-      selected_model: "gemini-2.5-flash",
+      models: ["gemini-4-hydrogen-low", "claude-sonnet-5-5-medium"],
+      selected_model: "gemini-4-hydrogen-low",
       routing: {
         ...boot.routing,
         default_provider: "gemini",
-        default_model: "gemini-2.5-flash",
+        default_model: "gemini-4-hydrogen-low",
         enabled_providers: ["gemini"],
-        provider_models: { gemini: ["gemini-2.5-flash", "gemini-2.5-pro"] },
-        selected_models: { gemini: "gemini-2.5-flash" },
+        provider_models: { gemini: ["gemini-4-hydrogen-low", "claude-sonnet-5-5-medium"] },
+        selected_models: { gemini: "gemini-4-hydrogen-low" },
       },
-      api_keys: [
-        { provider: "openai", configured: false, hint: "" },
-        { provider: "anthropic", configured: false, hint: "" },
-        { provider: "gemini", configured: true, hint: "AIz••••test" },
+      provider_auth: [
+        {
+          provider: "gemini",
+          cli_name: "agy",
+          cli_installed: true,
+          authenticated: true,
+          status_label: "Signed in (Google OAuth)",
+          login_command: "agy login",
+          install_hint: "curl -fsSL https://antigravity.google/install.sh | sh",
+        },
       ],
     });
 
@@ -204,14 +231,13 @@ describe("Onboarding, Settings Providers & Multi-Pane Workspace", () => {
     fireEvent.click(screen.getByRole("button", { name: /Select Mika/i }));
     fireEvent.click(screen.getByRole("button", { name: /^Continue$/i }));
 
-    // Step 3: Provider API setup
-    const geminiInput = screen.getByPlaceholderText(/Paste Gemini API key/i);
-    fireEvent.change(geminiInput, { target: { value: "AIza-test-key" } });
-    fireEvent.click(screen.getByRole("button", { name: /Verify & Enable Gemini/i }));
+    // Step 3: Consumer subscription CLI connect (zero API key)
+    fireEvent.click(screen.getByRole("tab", { name: /Google \(agy\)/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Connect & Enable Google \(agy\)/i }));
 
     await waitFor(() => {
-      expect(mockApi.verifyProvider).toHaveBeenCalledWith("gemini", "AIza-test-key");
-      expect(screen.getByText("gemini-2.5-pro")).toBeTruthy();
+      expect(mockApi.verifyProvider).toHaveBeenCalledWith("gemini");
+      expect(screen.getByText("claude-sonnet-5-5-medium")).toBeTruthy();
     });
 
     fireEvent.click(screen.getByRole("button", { name: /^Continue$/i }));
@@ -248,14 +274,14 @@ describe("Onboarding, Settings Providers & Multi-Pane Workspace", () => {
           anthropic: "claude-3-7-sonnet-latest",
         },
       },
-      api_keys: boot.api_keys,
+      provider_auth: boot.provider_auth,
     });
     const onSaveUiPrefs = vi.fn().mockResolvedValue(undefined);
 
     render(
       <SettingsView
         routing={boot.routing}
-        apiKeys={boot.api_keys}
+        providerAuth={boot.provider_auth}
         uiPrefs={{
           active_theme: "cupertino-daylight",
           custom_themes: [],
@@ -298,12 +324,12 @@ describe("Onboarding, Settings Providers & Multi-Pane Workspace", () => {
       />,
     );
 
-    const antInput = screen.getByPlaceholderText(/Enter anthropic API key/i);
-    fireEvent.change(antInput, { target: { value: "sk-ant-demo" } });
-    fireEvent.click(screen.getByRole("button", { name: /Verify & Enable anthropic/i }));
+    const claudeHeading = screen.getByRole("heading", { name: /Anthropic Claude/i });
+    const claudeCard = claudeHeading.closest("section")!;
+    fireEvent.click(within(claudeCard).getByRole("button", { name: /Connect & Load Models/i }));
 
     await waitFor(() => {
-      expect(onVerifyProvider).toHaveBeenCalledWith("anthropic", "sk-ant-demo");
+      expect(onVerifyProvider).toHaveBeenCalledWith("anthropic");
       expect(screen.getAllByText("claude-3-7-sonnet-latest").length).toBeGreaterThan(0);
     });
 
@@ -402,7 +428,6 @@ describe("Onboarding, Settings Providers & Multi-Pane Workspace", () => {
         default_provider: "gemini",
         default_model: "gemini-3.5-flash-lite",
         ollama_url: "http://127.0.0.1:11434",
-        openai_base_url: "https://api.openai.com/v1",
         fast_model: "llama3.2:latest",
         reasoning_model: "llama3.2:latest",
         heavy_model: "llama3.2:latest",
@@ -499,7 +524,7 @@ describe("Onboarding, Settings Providers & Multi-Pane Workspace", () => {
         provider_models: { gemini: ["gemini-4-hydrogen"] },
         selected_models: { gemini: "gemini-4-hydrogen" },
       },
-      api_keys: boot.api_keys,
+      provider_auth: boot.provider_auth,
     });
     fireEvent.click(screen.getByRole("button", { name: /^Settings$/i }));
     fireEvent.click(screen.getByRole("button", { name: /Refresh gemini/i }));

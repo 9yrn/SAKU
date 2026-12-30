@@ -11,6 +11,7 @@ pub mod mcp;
 pub mod os_adapters;
 pub mod search;
 pub mod secrets;
+pub mod subscription_cli;
 pub mod tools;
 pub mod vault;
 pub mod vault_auth;
@@ -23,18 +24,18 @@ use connectors::{
 };
 use db::{
     delete_agent_memory, delete_document_by_id, delete_document_by_path, get_all_agent_growth,
-    get_api_key_statuses, get_bootstrap_state_with_vault, get_index_stats, get_json_or_default,
-    get_messages, list_documents, list_watched_folders, now_unix, open_db, open_db_fast,
-    set_setting, teach_agent_memory, AgentGrowth, ApiKeyStatus, BehaviorConfig, BootstrapState,
-    ChatMessage, Citation, ContextScope, ConversationSummary, DocumentSummary, IndexStats,
-    RoutingConfig, VaultActionRecord,
+    get_bootstrap_state_with_vault, get_index_stats, get_json_or_default, get_messages,
+    list_documents, list_watched_folders, now_unix, open_db, open_db_fast, set_setting,
+    teach_agent_memory, AgentGrowth, BehaviorConfig, BootstrapState, ChatMessage, Citation,
+    ContextScope, ConversationSummary, DocumentSummary, IndexStats, RoutingConfig,
+    VaultActionRecord,
 };
 use ingest::{
     extract_docx_text, extract_pdf_text, read_os_clipboard_fallback, read_supported_bytes_text,
     read_supported_file_text, sanitize_clipboard_text, spawn_folder_watcher, sync_folder,
     upsert_document, ClipboardSanitizeResult, MAX_INGEST_BYTES,
 };
-use llm::{fetch_provider_models, load_persona_markdown, StreamEventPayload};
+use llm::{fetch_ollama_models, load_persona_markdown, StreamEventPayload};
 use learning::{
     consolidate_playbook, delete_playbook_rule as remove_playbook_rule,
     get_learning_state as fetch_agent_learning_state, load_last_applied_rules,
@@ -103,7 +104,7 @@ pub struct VerifyProviderResult {
     pub models: Vec<String>,
     pub selected_model: String,
     pub routing: RoutingConfig,
-    pub api_keys: Vec<ApiKeyStatus>,
+    pub provider_auth: Vec<subscription_cli::ProviderAuthStatus>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -482,21 +483,14 @@ fn save_settings(
 }
 
 #[tauri::command]
-fn save_api_key(
-    state: State<AppState>,
-    provider: String,
-    api_key: String,
-) -> Result<Vec<ApiKeyStatus>, String> {
-    let clean_provider = provider.trim().to_ascii_lowercase();
-    if !matches!(
-        clean_provider.as_str(),
-        "openai" | "anthropic" | "gemini" | "brave"
-    ) {
-        return Err(format!("Unknown provider: {provider}"));
-    }
-    let conn = open_db_fast(&state.db_path)?;
-    crate::secrets::set_secret(&conn, &format!("api_key:{clean_provider}"), api_key.trim())?;
-    get_api_key_statuses(&conn)
+async fn check_subscription_providers() -> Vec<subscription_cli::ProviderAuthStatus> {
+    subscription_cli::probe_all_subscription_providers().await
+}
+
+#[tauri::command]
+fn launch_subscription_login(provider: String) -> Result<String, String> {
+    let clean = provider.trim().to_ascii_lowercase();
+    subscription_cli::launch_subscription_login_terminal(&clean)
 }
 
 #[tauri::command]
@@ -937,7 +931,6 @@ fn sanitize_clipboard_context(
 async fn verify_provider(
     state: State<'_, AppState>,
     provider: String,
-    api_key: Option<String>,
     base_url: Option<String>,
 ) -> Result<VerifyProviderResult, String> {
     let clean_provider = provider.trim().to_ascii_lowercase();
@@ -973,60 +966,28 @@ async fn verify_provider(
             routing.default_model = sel.clone();
         }
         let routing_json = serde_json::to_string(&routing).map_err(|e| format!("encode routing: {e}"))?;
-        let api_keys = state.with_db(|conn| {
-            set_setting(conn, "routing", &routing_json)?;
-            get_api_key_statuses(conn)
-        })?;
+        state.with_db(|conn| set_setting(conn, "routing", &routing_json))?;
+        let provider_auth = subscription_cli::quick_all_subscription_statuses(&routing);
         return Ok(VerifyProviderResult {
             provider: "local".into(),
             models: installed,
             selected_model: sel,
             routing,
-            api_keys,
+            provider_auth,
         });
     }
 
-    let (mut routing, stored_key) = {
-        let conn = open_db_fast(&state.db_path)?;
-        let routing: RoutingConfig = get_json_or_default(&conn, "routing")?;
-        let stored_key = if clean_provider == "ollama" {
-            None
-        } else {
-            crate::secrets::get_secret(&conn, &format!("api_key:{clean_provider}"))?
-        };
-        (routing, stored_key)
+    let mut routing = state.with_db(|conn| get_json_or_default::<RoutingConfig>(conn, "routing"))?;
+
+    let (models, verified_sub_status) = if clean_provider == "ollama" {
+        if let Some(url) = base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            routing.ollama_url = crate::llm::validate_provider_base_url("ollama", url)?;
+        }
+        (fetch_ollama_models(&routing.ollama_url).await?, None)
+    } else {
+        let (st, list) = subscription_cli::verify_subscription_provider(&clean_provider).await?;
+        (list, Some(st))
     };
-
-    if let Some(url) = base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let valid = crate::llm::validate_provider_base_url(&clean_provider, url)?;
-        if clean_provider == "ollama" {
-            routing.ollama_url = valid;
-        } else if clean_provider == "openai" {
-            routing.openai_base_url = valid;
-        }
-    }
-
-    let supplied_key = api_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let effective_key = supplied_key.clone().or(stored_key);
-
-    let models = fetch_provider_models(
-        &clean_provider,
-        effective_key.as_deref(),
-        &routing.ollama_url,
-        &routing.openai_base_url,
-    )
-    .await?;
-
-    let conn = open_db_fast(&state.db_path)?;
-    if clean_provider != "ollama" {
-        if let Some(k) = supplied_key {
-            crate::secrets::set_secret(&conn, &format!("api_key:{clean_provider}"), &k)?;
-        }
-    }
 
     if !routing.enabled_providers.contains(&clean_provider) {
         routing.enabled_providers.push(clean_provider.clone());
@@ -1056,14 +1017,26 @@ async fn verify_provider(
 
     let routing_json =
         serde_json::to_string(&routing).map_err(|e| format!("encode routing: {e}"))?;
-    set_setting(&conn, "routing", &routing_json)?;
+    state.with_db(|conn| {
+        if clean_provider != "ollama" {
+            let _ = crate::secrets::delete_secret(conn, &format!("api_key:{clean_provider}"));
+        }
+        set_setting(conn, "routing", &routing_json)
+    })?;
+
+    let mut provider_auth = subscription_cli::quick_all_subscription_statuses(&routing);
+    if let Some(st) = verified_sub_status {
+        if let Some(slot) = provider_auth.iter_mut().find(|p| p.provider == clean_provider) {
+            *slot = st;
+        }
+    }
 
     Ok(VerifyProviderResult {
         provider: clean_provider,
         models,
         selected_model,
         routing,
-        api_keys: get_api_key_statuses(&conn)?,
+        provider_auth,
     })
 }
 
@@ -1071,7 +1044,6 @@ async fn verify_provider(
 fn disable_provider(
     state: State<AppState>,
     provider: String,
-    clear_key: bool,
 ) -> Result<BootstrapState, String> {
     let clean_provider = provider.trim().to_ascii_lowercase();
     let conn = open_db_fast(&state.db_path)?;
@@ -1079,8 +1051,8 @@ fn disable_provider(
     routing.enabled_providers.retain(|p| p != &clean_provider);
     routing.provider_models.remove(&clean_provider);
     routing.selected_models.remove(&clean_provider);
-    if clear_key && clean_provider != "ollama" && clean_provider != "local" {
-        crate::secrets::delete_secret(&conn, &format!("api_key:{clean_provider}"))?;
+    if clean_provider != "ollama" && clean_provider != "local" {
+        let _ = crate::secrets::delete_secret(&conn, &format!("api_key:{clean_provider}"));
     }
     if clean_provider == "local" {
         state.local_runtime.stop();
@@ -2157,7 +2129,8 @@ pub fn run() {
             delete_document,
             update_blocklist,
             save_settings,
-            save_api_key,
+            check_subscription_providers,
+            launch_subscription_login,
             verify_provider,
             disable_provider,
             get_conversation_messages,

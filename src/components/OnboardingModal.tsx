@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { motion } from "motion/react";
-import { AlertCircle, CheckCircle2, Eye, EyeOff, FolderPlus, StickyNote } from "lucide-react";
+import { AlertCircle, CheckCircle2, FolderPlus, StickyNote, Terminal } from "lucide-react";
 import { api } from "../bridge";
 import type {
   AvatarCustomization,
@@ -18,11 +18,7 @@ import { SakuLogoMark } from "./SakuLogoMark";
 interface OnboardingModalProps {
   uiPrefs: UiPrefs;
   routing: RoutingConfig;
-  onVerifyProvider: (
-    provider: ProviderId,
-    apiKey?: string,
-    baseUrl?: string,
-  ) => Promise<VerifyProviderResult>;
+  onVerifyProvider: (provider: ProviderId, baseUrl?: string) => Promise<VerifyProviderResult>;
   onSelectProviderModel: (provider: ProviderId, model: string) => Promise<void>;
   onRoutingUpdated?: (next: RoutingConfig) => void;
   onPickFolder: () => Promise<void>;
@@ -35,13 +31,28 @@ const PROVIDERS: Array<{
   id: ProviderId;
   label: string;
   subtitle: string;
-  hint?: string;
+  loginCmd?: string;
 }> = [
   { id: "local", label: "Built-in Local AI", subtitle: "Offline Qwen3 model with zero API key" },
-  { id: "gemini", label: "Gemini", subtitle: "Google AI Studio or Vertex Gemini API key", hint: "AIza..." },
-  { id: "ollama", label: "Ollama", subtitle: "Private local models running on your Mac" },
-  { id: "openai", label: "OpenAI", subtitle: "GPT models using your OpenAI API key", hint: "sk-..." },
-  { id: "anthropic", label: "Anthropic", subtitle: "Claude models using your Anthropic API key", hint: "sk-ant-..." },
+  {
+    id: "gemini",
+    label: "Google (agy)",
+    subtitle: "Personal Google Free, AI Pro, or AI Ultra via agy CLI",
+    loginCmd: "agy login",
+  },
+  { id: "ollama", label: "Ollama", subtitle: "Private local models running on your machine" },
+  {
+    id: "openai",
+    label: "ChatGPT (codex)",
+    subtitle: "ChatGPT Plus or Pro subscription via Codex CLI",
+    loginCmd: "codex login",
+  },
+  {
+    id: "anthropic",
+    label: "Claude (claude)",
+    subtitle: "Claude Pro or Max subscription via Claude CLI",
+    loginCmd: "claude auth login",
+  },
 ];
 
 export const OnboardingModal: React.FC<OnboardingModalProps> = ({
@@ -57,7 +68,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
 }) => {
   const [step, setStep] = useState(0);
   const [direction, setDirection] = useState<1 | -1>(1);
-  const [activeProvider, setActiveProvider] = useState<ProviderId>("gemini");
+  const [activeProvider, setActiveProvider] = useState<ProviderId>("local");
   const [userName, setUserName] = useState(uiPrefs.user_name || "");
   const [profession, setProfession] = useState(uiPrefs.user_profile?.profession || "");
   const [location, setLocation] = useState(uiPrefs.user_profile?.location || "");
@@ -67,9 +78,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
   const [customizations, setCustomizations] = useState<Record<AvatarId, AvatarCustomization>>(
     uiPrefs.avatar_customizations,
   );
-  const [keyDrafts, setKeyDrafts] = useState<Record<string, string>>({});
   const [busyProvider, setBusyProvider] = useState<string | null>(null);
-  const [showKey, setShowKey] = useState(false);
   const [providerFeedback, setProviderFeedback] = useState<{
     kind: "success" | "error";
     text: string;
@@ -97,7 +106,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
     setBusyProvider(prov);
     setProviderFeedback(null);
     try {
-      const res = await onVerifyProvider(prov, keyDrafts[prov]);
+      const res = await onVerifyProvider(prov);
       setProviderFeedback({
         kind: "success",
         text: `Enabled ${prov} (${res.models.length} models ready).`,
@@ -182,7 +191,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                     Meet SAKU
                   </h1>
                   <p className="muted-copy" style={{ margin: 0, textAlign: "center", maxWidth: 460 }}>
-                    Your private, local-first workspace on Mac. Connect notes, pick a companion, and keep your models under your own keys.
+                    Your private, local-first workspace. Connect notes, pick a companion, and run local models or your existing AI subscriptions with zero API keys.
                   </p>
                 </div>
 
@@ -257,7 +266,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
 
                 <div className="onboarding-highlights">
                   <span>Local Vault stays on disk</span>
-                  <span>Bring your own AI keys or Ollama</span>
+                  <span>Local Qwen3, Ollama, or subscription CLIs</span>
                   <span>5 companions share context</span>
                 </div>
               </>
@@ -395,34 +404,39 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                       </button>
                     </div>
                   ) : (
-                    <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", alignItems: "center" }}>
-                      <div className="key-input-wrap" style={{ minWidth: 200 }}>
-                        <input
-                          type={showKey ? "text" : "password"}
-                          className="field-input"
-                          autoComplete="off"
-                          spellCheck={false}
-                          placeholder={`Paste ${currentProviderMeta.label} API key (${currentProviderMeta.hint})`}
-                          value={keyDrafts[activeProvider] ?? ""}
-                          onChange={(e) => setKeyDrafts({ ...keyDrafts, [activeProvider]: e.target.value })}
-                        />
+                    <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between" }}>
+                      <span className="muted-copy" style={{ fontSize: "0.78rem" }}>
+                        Sign in locally with <code className="md-inline-code">{currentProviderMeta.loginCmd}</code>, then connect below.
+                      </span>
+                      <div style={{ display: "flex", gap: "0.45rem", flexWrap: "wrap" }}>
                         <button
                           type="button"
-                          className="btn-ghost key-toggle-btn"
-                          aria-label={`Toggle ${activeProvider} API key visibility`}
-                          onClick={() => setShowKey((v) => !v)}
+                          className="btn-secondary"
+                          onClick={async () => {
+                            try {
+                              const msg = await api.launchSubscriptionLogin(activeProvider);
+                              setProviderFeedback({ kind: "success", text: msg });
+                            } catch (err) {
+                              setProviderFeedback({
+                                kind: "error",
+                                text: err instanceof Error ? err.message : String(err),
+                              });
+                            }
+                          }}
                         >
-                          {showKey ? <EyeOff size={15} /> : <Eye size={15} />}
+                          <Terminal size={14} /> Sign In via Terminal
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-primary"
+                          disabled={busyProvider === activeProvider}
+                          onClick={() => verify(activeProvider)}
+                        >
+                          {busyProvider === activeProvider
+                            ? "Checking..."
+                            : `Connect & Enable ${currentProviderMeta.label}`}
                         </button>
                       </div>
-                      <button
-                        type="button"
-                        className="btn-primary"
-                        disabled={busyProvider === activeProvider}
-                        onClick={() => verify(activeProvider)}
-                      >
-                        {busyProvider === activeProvider ? "Checking..." : `Verify & Enable ${currentProviderMeta.label}`}
-                      </button>
                     </div>
                   )}
 

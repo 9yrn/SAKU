@@ -3,7 +3,6 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AgentGrowth,
   AgentLearningState,
-  ApiKeyStatus,
   BehaviorConfig,
   BenchmarkReport,
   BootstrapState,
@@ -25,6 +24,7 @@ import type {
   OsSyncSummary,
   PendingToolApproval,
   PersonaDoc,
+  ProviderAuthStatus,
   QuickAccessStatus,
   RoutingConfig,
   SemanticEmbeddingStatus,
@@ -61,16 +61,17 @@ export const api = {
     routing?: RoutingConfig;
     uiPrefs?: UiPrefs;
   }) => invoke<void>("save_settings", payload),
-  saveApiKey: (provider: string, apiKey: string) =>
-    invoke<ApiKeyStatus[]>("save_api_key", { provider, apiKey }),
-  verifyProvider: (provider: string, apiKey?: string, baseUrl?: string) =>
+  checkSubscriptionProviders: () =>
+    invoke<ProviderAuthStatus[]>("check_subscription_providers"),
+  launchSubscriptionLogin: (provider: string) =>
+    invoke<string>("launch_subscription_login", { provider }),
+  verifyProvider: (provider: string, baseUrl?: string) =>
     invoke<VerifyProviderResult>("verify_provider", {
       provider,
-      apiKey: apiKey ?? null,
       baseUrl: baseUrl ?? null,
     }),
-  disableProvider: (provider: string, clearKey: boolean) =>
-    invoke<BootstrapState>("disable_provider", { provider, clearKey }),
+  disableProvider: (provider: string) =>
+    invoke<BootstrapState>("disable_provider", { provider }),
   getConversationMessages: (conversationId: string) =>
     invoke<ChatMessage[]>("get_conversation_messages", { conversationId }),
   deleteConversation: (conversationId: string) =>

@@ -149,11 +149,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let conn = open_db(&dir.join("sec.db")).unwrap();
 
-        let key = "api_key:openai";
-        set_setting(&conn, key, "sk-legacy-123456").unwrap();
+        let key = "imap_password:work";
+        set_setting(&conn, key, "app-pwd-legacy-123").unwrap();
 
         let val = get_secret(&conn, key).unwrap();
-        assert_eq!(val.as_deref(), Some("sk-legacy-123456"));
+        assert_eq!(val.as_deref(), Some("app-pwd-legacy-123"));
 
         let residual = get_setting(&conn, key).unwrap().unwrap_or_default();
         assert!(
@@ -161,7 +161,7 @@ mod tests {
             "legacy plaintext SQLite row must be wiped after migration"
         );
 
-        assert_eq!(get_secret(&conn, key).unwrap().as_deref(), Some("sk-legacy-123456"));
+        assert_eq!(get_secret(&conn, key).unwrap().as_deref(), Some("app-pwd-legacy-123"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -171,9 +171,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let conn = open_db(&dir.join("sec.db")).unwrap();
 
-        let key = "api_key:anthropic";
-        set_secret(&conn, key, "sk-ant-987654").unwrap();
-        assert_eq!(get_secret(&conn, key).unwrap().as_deref(), Some("sk-ant-987654"));
+        let key = "mcp_token:github";
+        set_secret(&conn, key, "tok-demo-987654").unwrap();
+        assert_eq!(get_secret(&conn, key).unwrap().as_deref(), Some("tok-demo-987654"));
 
         delete_secret(&conn, key).unwrap();
         assert_eq!(get_secret(&conn, key).unwrap(), None);
@@ -183,19 +183,21 @@ mod tests {
     }
 
     #[test]
-    fn brave_api_key_round_trips_and_appears_in_status_list() {
-        let dir = std::env::temp_dir().join(format!("saku_secret_brave_{}", std::process::id()));
+    fn imap_and_mcp_secrets_round_trip_independently() {
+        let dir = std::env::temp_dir().join(format!("saku_secret_multi_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let conn = open_db(&dir.join("sec.db")).unwrap();
 
-        set_secret(&conn, "api_key:brave", "BSA_test_brave_key_123456").unwrap();
-        let statuses = crate::db::get_api_key_statuses(&conn).unwrap();
-        let brave = statuses
-            .iter()
-            .find(|s| s.provider == "brave")
-            .expect("brave status present");
-        assert!(brave.configured);
-        assert!(brave.hint.contains("BSA"));
+        set_secret(&conn, "imap_password:personal", "imap_pass_123456").unwrap();
+        set_secret(&conn, "mcp_token:notes", "mcp_tok_654321").unwrap();
+        assert_eq!(
+            get_secret(&conn, "imap_password:personal").unwrap().as_deref(),
+            Some("imap_pass_123456")
+        );
+        assert_eq!(
+            get_secret(&conn, "mcp_token:notes").unwrap().as_deref(),
+            Some("mcp_tok_654321")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -6,6 +6,14 @@ use std::collections::HashSet;
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextTier {
+    Instant,
+    MicroFact,
+    FocusedVault,
+    DeepSynthesis,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContextBudget {
     pub max_chunks: usize,
     pub max_history_msgs: usize,
@@ -13,7 +21,111 @@ pub struct ContextBudget {
     pub max_playbook_rules: usize,
     pub max_snippet_chars: usize,
     pub max_memories: usize,
+    pub compact_persona: bool,
+    pub include_user_fact_card: bool,
     pub tier_label: &'static str,
+}
+
+/// Deterministic non-LLM 4-tier context gate (<0.1ms). Keeps minor utility prompts fast
+/// while always promoting personal/vault cues so we never under-retrieve.
+pub fn classify_context_tier(
+    prompt: &str,
+    web_intent: &crate::web::WebIntent,
+    has_explicit_scope: bool,
+    has_delegation: bool,
+    verify_pass: bool,
+) -> ContextTier {
+    let low = prompt.trim().to_ascii_lowercase();
+    let has_personal_cue = [
+        "my ", "our ", "mine", "notes", "note ", "vault", "doc ", "docs", "file",
+        "project", "roadmap", "meeting", "calendar", "reminder", "email", "inbox",
+        "guide", "trip", "#", "00-inbox", "01-daily", "02-projects", "03-knowledge",
+        "04-areas", "05-agents", "spec", "contract", "budget",
+    ]
+    .iter()
+    .any(|kw| low.contains(kw));
+    let has_deep_cue = [
+        "compare", "report", "analyze", "analysis", "synthesize", "audit", "across",
+        "roadmap", "all my", "tradeoff", "pros and cons", "deep dive",
+    ]
+    .iter()
+    .any(|kw| low.contains(kw))
+        || (low.contains("checklist") && low.contains("research"))
+        || prompt.chars().count() > 240;
+
+    if has_delegation || verify_pass || has_deep_cue || (has_explicit_scope && has_deep_cue) {
+        return ContextTier::DeepSynthesis;
+    }
+    if has_explicit_scope || has_personal_cue {
+        return ContextTier::FocusedVault;
+    }
+
+    let is_web_utility = !matches!(web_intent, crate::web::WebIntent::None);
+    let is_local_utility = [
+        "what time", "current time", "what day", "today's date", "date today",
+        "timezone", "time zone", "convert ", "to usd", "to eur", "to lkr", "to gbp",
+        "celsius", "fahrenheit", "km to", "miles to", "kg to", "lbs to",
+    ]
+    .iter()
+    .any(|kw| low.contains(kw));
+    if is_web_utility || is_local_utility {
+        return ContextTier::MicroFact;
+    }
+
+    let short_general = prompt.chars().count() <= 80 && !has_personal_cue && !is_web_utility;
+    let is_greeting = crate::is_trivial_greeting(prompt);
+    let is_simple_math = !low.is_empty()
+        && low.contains(|c: char| c.is_ascii_digit())
+        && low.chars().any(|c| matches!(c, '+' | '-' | '*' | '/' | '%'))
+        && short_general;
+    if is_greeting || is_simple_math {
+        return ContextTier::Instant;
+    }
+
+    ContextTier::FocusedVault
+}
+
+pub fn compute_tiered_context_budget(
+    provider: &str,
+    model: &str,
+    tier: ContextTier,
+) -> ContextBudget {
+    match tier {
+        ContextTier::Instant => ContextBudget {
+            max_chunks: 0,
+            max_history_msgs: 4,
+            max_exemplars: 0,
+            max_playbook_rules: 0,
+            max_snippet_chars: 0,
+            max_memories: 0,
+            compact_persona: true,
+            include_user_fact_card: false,
+            tier_label: "instant",
+        },
+        ContextTier::MicroFact => ContextBudget {
+            max_chunks: 0,
+            max_history_msgs: 4,
+            max_exemplars: 0,
+            max_playbook_rules: 2,
+            max_snippet_chars: 500,
+            max_memories: 0,
+            compact_persona: true,
+            include_user_fact_card: true,
+            tier_label: "micro-fact",
+        },
+        ContextTier::FocusedVault => ContextBudget {
+            max_chunks: 4,
+            max_history_msgs: 6,
+            max_exemplars: 1,
+            max_playbook_rules: 4,
+            max_snippet_chars: 650,
+            max_memories: 2,
+            compact_persona: false,
+            include_user_fact_card: true,
+            tier_label: "focused-vault",
+        },
+        ContextTier::DeepSynthesis => compute_context_budget(provider, model),
+    }
 }
 
 /// Small local models (1B-9B, Ollama, -mini/-lite) suffer sharp accuracy loss on bloated context.
@@ -49,6 +161,8 @@ pub fn compute_context_budget(provider: &str, model: &str) -> ContextBudget {
             max_playbook_rules: 6,
             max_snippet_chars: 480,
             max_memories: 3,
+            compact_persona: false,
+            include_user_fact_card: true,
             tier_label: "compact-local",
         }
     } else {
@@ -59,6 +173,8 @@ pub fn compute_context_budget(provider: &str, model: &str) -> ContextBudget {
             max_playbook_rules: 10,
             max_snippet_chars: 1100,
             max_memories: 6,
+            compact_persona: false,
+            include_user_fact_card: true,
             tier_label: "full-cloud",
         }
     }
@@ -1004,5 +1120,28 @@ mod tests {
         assert_eq!(after_slop_thumb.exemplar_count, 0, "slop reply must not be stored as exemplar");
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn classify_context_tier_routes_instant_microfact_focused_and_deep() {
+        let none = crate::web::WebIntent::None;
+        let weather = crate::web::WebIntent::Weather { location: "Colombo".into() };
+
+        assert_eq!(classify_context_tier("hi", &none, false, false, false), ContextTier::Instant);
+        assert_eq!(classify_context_tier("15% of 240", &none, false, false, false), ContextTier::Instant);
+        assert_eq!(classify_context_tier("what's the weather today?", &weather, false, false, false), ContextTier::MicroFact);
+        assert_eq!(classify_context_tier("convert 100 usd to lkr", &none, false, false, false), ContextTier::MicroFact);
+        // Personal cue promotes weather query so user trip notes are never skipped
+        assert_eq!(classify_context_tier("what's the weather for my trip?", &weather, false, false, false), ContextTier::FocusedVault);
+        assert_eq!(classify_context_tier("check my #travel note", &none, false, false, false), ContextTier::FocusedVault);
+        assert_eq!(classify_context_tier("compare my two backup SSD notes", &none, false, false, false), ContextTier::DeepSynthesis);
+        assert_eq!(classify_context_tier("hi", &none, false, true, false), ContextTier::DeepSynthesis);
+
+        let instant_b = compute_tiered_context_budget("gemini", "gemini-4-neon-high", ContextTier::Instant);
+        assert_eq!(instant_b.max_chunks, 0);
+        assert!(instant_b.compact_persona);
+        let micro_b = compute_tiered_context_budget("gemini", "gemini-4-neon-high", ContextTier::MicroFact);
+        assert_eq!(micro_b.max_chunks, 0);
+        assert!(micro_b.include_user_fact_card);
     }
 }

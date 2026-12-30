@@ -28,7 +28,6 @@ const BASE_ROUTING: RoutingConfig = {
   default_provider: "gemini",
   default_model: "gemini-2.5-flash",
   ollama_url: "http://127.0.0.1:11434",
-  openai_base_url: "https://api.openai.com/v1",
   fast_model: "gemini-2.5-flash",
   reasoning_model: "gemini-2.5-flash",
   heavy_model: "gemini-2.5-pro",

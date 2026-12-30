@@ -1,26 +1,259 @@
 use crate::db::{
     append_message, append_message_full, get_agent_growth, get_json_or_default, get_messages,
-    normalize_avatar_id, now_unix, open_db_fast, record_agent_interaction, BehaviorConfig,
-    ChatMessage, CollaborationTurn, RoutingConfig, VaultActionRecord,
+    normalize_avatar_id, now_unix, record_agent_interaction, BehaviorConfig, ChatMessage,
+    Citation, CollaborationTurn, RoutingConfig, SharedNote, VaultActionRecord,
 };
 use crate::learning::{
-    compute_context_budget, get_top_playbook_rules, retrieve_similar_exemplars,
-    save_last_applied_rules,
+    classify_context_tier, compute_tiered_context_budget, get_top_playbook_rules,
+    retrieve_similar_exemplars, save_last_applied_rules, ContextTier,
 };
 use crate::llm::{
-    self, run_llm_completion, run_llm_completion_with_learning, run_llm_turn_with_tools,
+    self, run_llm_completion_with_learning, run_llm_turn_with_options, LlmPromptOptions,
     StreamEventPayload,
 };
 use crate::vault::{
-    classify_task_agent, extract_vault_save_blocks, plan_friend_delegations, sync_growth_markdown,
+    classify_task_agent, detect_full_handoff_target, extract_agent_delegation_tags,
+    extract_vault_save_blocks, plan_friend_delegations, sync_growth_markdown, DelegationKind,
 };
 use crate::vault_auth::should_shield_ai_vault;
 use crate::{
-    execute_vault_write, is_trivial_greeting, mcp, search, secrets, tools, web, AppState,
-    ContextScope, DROP_SEQ,
+    execute_vault_write, mcp, search, secrets, tools, web, AppState, ContextScope, DROP_SEQ,
 };
+use futures_util::stream::{FuturesUnordered, StreamExt};
+use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use tauri::{AppHandle, Emitter, State};
+
+const MAX_DELEGATE_DEPTH: u8 = 2;
+const MAX_TOTAL_DELEGATES: usize = 4;
+
+fn build_user_fact_card(
+    user_name: Option<&str>,
+    user_location: Option<&str>,
+    os_tz: Option<&str>,
+) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(n) = user_name.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("Name: {n}"));
+    }
+    if let Some(l) = user_location.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("Location: {l}"));
+    }
+    if let Some(tz) = os_tz.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("Timezone: {tz}"));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        let joined = parts.join(" | ");
+        Some(joined.chars().take(140).collect())
+    }
+}
+
+fn resolve_delegate_model(
+    routing: &RoutingConfig,
+    provider: &str,
+    active_model: &str,
+) -> (String, &'static str) {
+    let (candidate, effort) =
+        crate::subscription_cli::select_delegate_model_and_effort(provider, active_model);
+    if provider == "gemini" {
+        let list = routing.provider_models.get("gemini");
+        let pick = match list {
+            Some(models) if !models.is_empty() => {
+                if models.iter().any(|m| m == &candidate) {
+                    candidate
+                } else if models.iter().any(|m| m == "gemini-4-hydrogen-low") {
+                    "gemini-4-hydrogen-low".to_string()
+                } else {
+                    active_model.to_string()
+                }
+            }
+            _ => candidate,
+        };
+        return (pick, effort);
+    }
+    (candidate, effort)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_delegate_batch(
+    app: &AppHandle,
+    state: &State<'_, AppState>,
+    conversation_id: &str,
+    routing: &RoutingConfig,
+    base_behavior: &BehaviorConfig,
+    effective_provider: &str,
+    active_model: &str,
+    citations: &[Citation],
+    shared_notes: &[SharedNote],
+    user_profile: Option<&str>,
+    initial_from: &str,
+    initial_tasks: Vec<(String, String)>,
+    visited: &mut HashSet<String>,
+    collab_turns: &mut Vec<CollaborationTurn>,
+) {
+    let (delegate_model, delegate_effort) =
+        resolve_delegate_model(routing, effective_provider, active_model);
+    let mut wave: Vec<(String, String, String, u8)> = Vec::new();
+    for (target, task) in initial_tasks {
+        let norm_target = normalize_avatar_id(&target).to_string();
+        if collab_turns.len() + wave.len() >= MAX_TOTAL_DELEGATES {
+            break;
+        }
+        if visited.insert(norm_target.clone()) {
+            wave.push((initial_from.to_string(), norm_target, task, 0));
+        }
+    }
+
+    while !wave.is_empty() && collab_turns.len() < MAX_TOTAL_DELEGATES {
+        let current_wave = std::mem::take(&mut wave);
+        let mut futs = FuturesUnordered::new();
+
+        for (from_id, delegate_id, subtask, depth) in current_wave {
+            let start_turn = CollaborationTurn {
+                from_avatar: from_id.clone(),
+                to_avatar: delegate_id.clone(),
+                request: subtask.clone(),
+                response: String::new(),
+                depth,
+                handoff: false,
+            };
+            let _ = app.emit(
+                "saku://chat-stream",
+                StreamEventPayload {
+                    conversation_id: conversation_id.to_string(),
+                    state: "collab_start".into(),
+                    collab_turn: Some(start_turn),
+                    ..Default::default()
+                },
+            );
+
+            let delegate_growth = state
+                .with_db(|conn| get_agent_growth(conn, &delegate_id))
+                .ok();
+            let mut delegate_behavior = base_behavior.clone();
+            delegate_behavior.avatar_id = delegate_id.clone();
+            delegate_behavior.reasoning_effort = delegate_effort.to_string();
+            if llm::is_builtin_catalog_personality_prompt(&delegate_behavior.personality_prompt) {
+                delegate_behavior.personality_prompt.clear();
+            }
+            delegate_behavior.max_tokens_override = Some(320);
+
+            let sub_cites: Vec<Citation> =
+                search::compress_citations_for_query(&subtask, &citations[..citations.len().min(3)], 360);
+            let delegate_history = vec![ChatMessage {
+                id: 0,
+                conversation_id: conversation_id.to_string(),
+                role: "user".into(),
+                content: subtask.clone(),
+                citations: vec![],
+                created_at: now_unix(),
+                agent_id: None,
+                route_reason: None,
+                collab_turns: vec![],
+                vault_actions: vec![],
+            }];
+            let remaining_hops = MAX_DELEGATE_DEPTH.saturating_sub(depth + 1);
+            let squad_proto =
+                llm::build_squad_protocol_block(&delegate_id, remaining_hops > 0, remaining_hops);
+            let model_for_del = delegate_model.clone();
+            let conv_owned = conversation_id.to_string();
+            let prov_owned = effective_provider.to_string();
+            let user_prof_owned = user_profile.map(str::to_string);
+
+            futs.push(async move {
+                let opts = LlmPromptOptions {
+                    compact_persona: true,
+                    user_profile: user_prof_owned.as_deref(),
+                    squad_protocol: if squad_proto.is_empty() {
+                        None
+                    } else {
+                        Some(squad_proto.as_str())
+                    },
+                    suppress_tag_prefix: false,
+                };
+                let res = run_llm_turn_with_options(
+                    app,
+                    &conv_owned,
+                    routing,
+                    &delegate_behavior,
+                    &delegate_history,
+                    &sub_cites,
+                    Some(&prov_owned),
+                    Some(&model_for_del),
+                    shared_notes,
+                    delegate_growth.as_ref(),
+                    false,
+                    &[],
+                    false,
+                    &[],
+                    &[],
+                    360,
+                    2,
+                    &[],
+                    &[],
+                    &opts,
+                )
+                .await;
+                (from_id, delegate_id, subtask, depth, res)
+            });
+        }
+
+        while let Some((from_id, delegate_id, subtask, depth, delegate_res)) = futs.next().await {
+            if let Ok(outcome) = delegate_res {
+                let (clean_reply, nested_tags) =
+                    extract_agent_delegation_tags(&outcome.text, &delegate_id);
+                if let Ok(g) =
+                    state.with_db(|conn| record_agent_interaction(conn, &delegate_id, &subtask))
+                {
+                    let _ = sync_growth_markdown(&state.vault_path, &g);
+                }
+                let final_resp = if clean_reply.is_empty() && !nested_tags.is_empty() {
+                    format!(
+                        "Tagging {} to assist.",
+                        nested_tags
+                            .iter()
+                            .map(|d| d.target.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                } else {
+                    clean_reply
+                };
+                let turn = CollaborationTurn {
+                    from_avatar: from_id,
+                    to_avatar: delegate_id.clone(),
+                    request: subtask,
+                    response: final_resp,
+                    depth,
+                    handoff: false,
+                };
+                let _ = app.emit(
+                    "saku://chat-stream",
+                    StreamEventPayload {
+                        conversation_id: conversation_id.to_string(),
+                        state: "collab".into(),
+                        collab_turn: Some(turn.clone()),
+                        ..Default::default()
+                    },
+                );
+                collab_turns.push(turn);
+
+                if depth + 1 < MAX_DELEGATE_DEPTH {
+                    for d in nested_tags {
+                        if collab_turns.len() + wave.len() >= MAX_TOTAL_DELEGATES {
+                            break;
+                        }
+                        if visited.insert(d.target.clone()) {
+                            wave.push((delegate_id.clone(), d.target, d.task, depth + 1));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 
 pub(crate) async fn execute_send_chat_message(
     app: AppHandle,
@@ -43,7 +276,7 @@ pub(crate) async fn execute_send_chat_message(
     }
 
     let mut effective_behavior = behavior.clone();
-    let (routed_avatar, route_reason) = if auto_route == Some(true) {
+    let (mut routed_avatar, mut route_reason) = if auto_route == Some(true) {
         if llm::is_builtin_catalog_personality_prompt(&effective_behavior.personality_prompt) {
             effective_behavior.personality_prompt.clear();
         }
@@ -86,37 +319,114 @@ pub(crate) async fn execute_send_chat_message(
         (norm, None)
     };
 
-    let (mut routing, effective_provider, active_model, api_key, growth) = state.with_db(|conn| {
-        let routing: RoutingConfig = get_json_or_default(conn, "routing")?;
-        let eff_provider = provider_override
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(routing.default_provider.as_str())
-            .to_string();
-        let active_model = routing.resolve_active_model(&eff_provider, model_override.as_deref());
-        let key = if eff_provider == "ollama" || eff_provider == "local" {
-            None
-        } else {
-            crate::secrets::get_secret(conn, &format!("api_key:{eff_provider}"))?
-        };
-        let growth = get_agent_growth(conn, &routed_avatar)?;
-        append_message(
-            conn,
-            &conversation_id,
-            "user",
-            clean_prompt,
-            &[],
-            &effective_behavior.mode,
-        )?;
-        Ok((routing, eff_provider, active_model, key, growth))
-    })?;
+    let (mut routing, effective_provider, active_model, growth, ui_prefs_json) =
+        state.with_db(|conn| {
+            let routing: RoutingConfig = get_json_or_default(conn, "routing")?;
+            let eff_provider = provider_override
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(routing.default_provider.as_str())
+                .to_string();
+            let active_model =
+                routing.resolve_active_model(&eff_provider, model_override.as_deref());
+            let growth = get_agent_growth(conn, &routed_avatar)?;
+            let ui_prefs: serde_json::Value = get_json_or_default(conn, "ui_prefs")?;
+            append_message(
+                conn,
+                &conversation_id,
+                "user",
+                clean_prompt,
+                &[],
+                &effective_behavior.mode,
+            )?;
+            Ok((routing, eff_provider, active_model, growth, ui_prefs))
+        })?;
     if effective_provider == "local" {
         routing.local_url = state.local_runtime.ensure_running(&active_model).await?;
     }
-    let budget = compute_context_budget(&effective_provider, &active_model);
 
-    if auto_route == Some(true) {
+    let (os_city, os_tz) = web::detect_os_location_and_timezone();
+    let pref_name = ui_prefs_json
+        .get("user_name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let pref_loc = ui_prefs_json
+        .get("user_profile")
+        .and_then(|p| p.get("location"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let effective_location = pref_loc.or(os_city.as_deref());
+    let user_fact_card = build_user_fact_card(pref_name, effective_location, os_tz.as_deref());
+
+    let eff_web_mode = web_mode.as_deref().unwrap_or("auto");
+    let has_explicit_scope = context_scope.as_ref().is_some_and(|s| {
+        s.doc_ids.as_ref().is_some_and(|d| !d.is_empty())
+            || s.folders.as_ref().is_some_and(|f| !f.is_empty())
+            || !s.shared_notes.is_empty()
+    });
+    let web_intent =
+        web::detect_web_intent_with_location(clean_prompt, eff_web_mode, effective_location);
+    let allow_auto_handoffs = autonomous_handoffs.unwrap_or(false);
+
+    let mut collab_turns: Vec<CollaborationTurn> = Vec::new();
+    let mut visited_agents: HashSet<String> = HashSet::new();
+    visited_agents.insert(routed_avatar.clone());
+
+    // Explicit full-ownership handoff (e.g. "let Nori handle this")
+    if let Some(handoff_target) = detect_full_handoff_target(&routed_avatar, clean_prompt) {
+        let prev = routed_avatar.clone();
+        let handoff_turn = CollaborationTurn {
+            from_avatar: prev,
+            to_avatar: handoff_target.clone(),
+            request: clean_prompt.to_string(),
+            response: format!("Handed off directly to {}.", handoff_target),
+            depth: 0,
+            handoff: true,
+        };
+        let _ = app.emit(
+            "saku://chat-stream",
+            StreamEventPayload {
+                conversation_id: conversation_id.clone(),
+                state: "collab_start".into(),
+                collab_turn: Some(handoff_turn.clone()),
+                ..Default::default()
+            },
+        );
+        routed_avatar = handoff_target.clone();
+        route_reason = Some("Direct handoff".into());
+        effective_behavior.avatar_id = handoff_target.clone();
+        if llm::is_builtin_catalog_personality_prompt(&effective_behavior.personality_prompt) {
+            effective_behavior.personality_prompt.clear();
+        }
+        visited_agents.insert(handoff_target);
+        let _ = app.emit(
+            "saku://chat-stream",
+            StreamEventPayload {
+                conversation_id: conversation_id.clone(),
+                state: "collab".into(),
+                collab_turn: Some(handoff_turn.clone()),
+                ..Default::default()
+            },
+        );
+        collab_turns.push(handoff_turn);
+    }
+
+    let handoff_plan = plan_friend_delegations(&routed_avatar, clean_prompt, allow_auto_handoffs);
+    let tier = classify_context_tier(
+        clean_prompt,
+        &web_intent,
+        has_explicit_scope,
+        !handoff_plan.is_empty(),
+        verify_pass == Some(true),
+    );
+    let budget = compute_tiered_context_budget(&effective_provider, &active_model, tier);
+    let skip_vault_search = budget.max_chunks == 0;
+    let want_web = !matches!(web_intent, web::WebIntent::None);
+
+    if auto_route == Some(true) || collab_turns.iter().any(|t| t.handoff) {
         let _ = app.emit(
             "saku://chat-stream",
             StreamEventPayload {
@@ -129,24 +439,17 @@ pub(crate) async fn execute_send_chat_message(
         );
     }
 
-    let _ = app.emit(
-        "saku://chat-stream",
-        StreamEventPayload {
-            conversation_id: conversation_id.clone(),
-            state: "retrieving".into(),
-            ..Default::default()
-        },
-    );
+    if !skip_vault_search {
+        let _ = app.emit(
+            "saku://chat-stream",
+            StreamEventPayload {
+                conversation_id: conversation_id.clone(),
+                state: "retrieving".into(),
+                ..Default::default()
+            },
+        );
+    }
 
-    let eff_web_mode = web_mode.as_deref().unwrap_or("auto");
-    let has_explicit_scope = context_scope.as_ref().is_some_and(|s| {
-        s.doc_ids.as_ref().is_some_and(|d| !d.is_empty())
-            || s.folders.as_ref().is_some_and(|f| !f.is_empty())
-            || !s.shared_notes.is_empty()
-    });
-    let skip_retrieval = is_trivial_greeting(clean_prompt) && !has_explicit_scope;
-
-    let want_web = !skip_retrieval && web::detect_web_intent(clean_prompt, eff_web_mode) != web::WebIntent::None;
     if want_web {
         let _ = app.emit(
             "saku://chat-stream",
@@ -158,31 +461,35 @@ pub(crate) async fn execute_send_chat_message(
         );
     }
 
-    let (has_ollama_chunks, brave_key) = if skip_retrieval {
-        (false, None)
+    let has_ollama_chunks = if skip_vault_search {
+        false
     } else {
-        let has_ol = state.with_db(|conn| Ok(search::db_has_ollama_embeddings(conn)))?;
-        // Read Keychain outside AppState.db mutex so an OS prompt never stalls other panes.
-        let brave = if want_web {
-            let conn = open_db_fast(&state.db_path)?;
-            crate::secrets::get_secret(&conn, "api_key:brave")?
-        } else {
-            None
-        };
-        (has_ol, brave)
+        state.with_db(|conn| Ok(search::db_has_ollama_embeddings(conn)))?
     };
 
-    let (local_embed_res, web_citations) = if skip_retrieval {
+    let (local_embed_res, web_citations) = if skip_vault_search && !want_web {
         ((Vec::new(), "local-hash".to_string()), Vec::new())
     } else {
         tokio::join!(
-            search::embed_query_for_db(has_ollama_chunks, clean_prompt, Some(&routing.ollama_url)),
+            async {
+                if skip_vault_search {
+                    (Vec::new(), "local-hash".to_string())
+                } else {
+                    search::embed_query_for_db(
+                        has_ollama_chunks,
+                        clean_prompt,
+                        Some(&routing.ollama_url),
+                    )
+                    .await
+                }
+            },
             async {
                 if want_web {
-                    web::gather_web_citations_with_key(
+                    web::gather_web_citations_with_location(
                         clean_prompt,
                         eff_web_mode,
-                        brave_key.as_deref(),
+                        None,
+                        effective_location,
                     )
                     .await
                 } else {
@@ -194,16 +501,7 @@ pub(crate) async fn execute_send_chat_message(
     let (qvec, qbackend) = local_embed_res;
     let initial_web_tainted = !web_citations.is_empty();
 
-    let handoff_plan = if skip_retrieval {
-        Vec::new()
-    } else {
-        plan_friend_delegations(
-            &routed_avatar,
-            clean_prompt,
-            autonomous_handoffs.unwrap_or(false),
-        )
-    };
-    let shield_vault = if skip_retrieval {
+    let shield_vault = if skip_vault_search {
         false
     } else {
         state.with_db(|conn| {
@@ -215,8 +513,8 @@ pub(crate) async fn execute_send_chat_message(
         })?
     };
 
-    let (citations, history, playbook_rules, exemplars, delegate_growths) = state.with_db(|conn| {
-        let mut citations = if skip_retrieval {
+    let (citations, history, playbook_rules, exemplars) = state.with_db(|conn| {
+        let mut citations = if skip_vault_search {
             Vec::new()
         } else {
             let mut local_hits = search::hybrid_search_scoped(
@@ -237,20 +535,25 @@ pub(crate) async fn execute_send_chat_message(
         citations.extend(web_citations);
         let all_msgs = get_messages(conn, &conversation_id)?;
         let compact_history = llm::select_epoch_history(&all_msgs, budget.max_history_msgs);
-        let playbook_rules =
-            get_top_playbook_rules(conn, &routed_avatar, budget.max_playbook_rules)?;
-        let exemplars =
-            retrieve_similar_exemplars(conn, &routed_avatar, clean_prompt, budget.max_exemplars)?;
-        let mut del_growths = Vec::with_capacity(handoff_plan.len());
-        for (delegate_id, _) in &handoff_plan {
-            del_growths.push(get_agent_growth(conn, delegate_id)?);
-        }
-        Ok((citations, compact_history, playbook_rules, exemplars, del_growths))
+        let playbook_rules = if budget.max_playbook_rules > 0 {
+            get_top_playbook_rules(conn, &routed_avatar, budget.max_playbook_rules)?
+        } else {
+            Vec::new()
+        };
+        let exemplars = if budget.max_exemplars > 0 {
+            retrieve_similar_exemplars(conn, &routed_avatar, clean_prompt, budget.max_exemplars)?
+        } else {
+            Vec::new()
+        };
+        Ok((citations, compact_history, playbook_rules, exemplars))
     })?;
 
     // Keep full UI citation snippets, pass query-dense compressed snippets to the LLM for fast prefill.
-    let prompt_citations =
-        search::compress_citations_for_query(clean_prompt, &citations, budget.max_snippet_chars);
+    let prompt_citations = if budget.max_snippet_chars > 0 {
+        search::compress_citations_for_query(clean_prompt, &citations, budget.max_snippet_chars)
+    } else {
+        citations.clone()
+    };
 
     let _ = app.emit(
         "saku://chat-stream",
@@ -266,79 +569,30 @@ pub(crate) async fn execute_send_chat_message(
         .as_ref()
         .map(|s| s.shared_notes.as_slice())
         .unwrap_or(&[]);
+    let effective_profile_ref = if budget.include_user_fact_card {
+        user_fact_card.as_deref()
+    } else {
+        None
+    };
 
-    let mut delegate_futs = Vec::with_capacity(handoff_plan.len());
-    for ((delegate_id, subtask), delegate_growth) in handoff_plan.into_iter().zip(delegate_growths) {
-        let mut delegate_behavior = effective_behavior.clone();
-        delegate_behavior.avatar_id = delegate_id.clone();
-        if llm::is_builtin_catalog_personality_prompt(&delegate_behavior.personality_prompt) {
-            delegate_behavior.personality_prompt.clear();
-        }
-        delegate_behavior.max_tokens_override = Some(420);
-        let delegate_history = vec![ChatMessage {
-            id: 0,
-            conversation_id: conversation_id.clone(),
-            role: "user".into(),
-            content: subtask.clone(),
-            citations: vec![],
-            created_at: now_unix(),
-            agent_id: None,
-            route_reason: None,
-            collab_turns: vec![],
-            vault_actions: vec![],
-        }];
-        let app_ref = &app;
-        let conv_ref = &conversation_id;
-        let routing_ref = &routing;
-        let key_ref = api_key.as_deref();
-        let prompt_cites_ref = &prompt_citations;
-        let prov_ref = effective_provider.as_str();
-        let mod_ref = model_override.as_deref();
-        delegate_futs.push(async move {
-            let res = run_llm_completion(
-                app_ref,
-                conv_ref,
-                routing_ref,
-                &delegate_behavior,
-                key_ref,
-                &delegate_history,
-                prompt_cites_ref,
-                Some(prov_ref),
-                mod_ref,
-                shared_notes,
-                Some(&delegate_growth),
-                false,
-                &[],
-                false,
-            )
-            .await;
-            (delegate_id, subtask, res)
-        });
-    }
-    let mut collab_turns: Vec<CollaborationTurn> = Vec::new();
-    let delegate_results = futures_util::future::join_all(delegate_futs).await;
-    for (delegate_id, subtask, delegate_res) in delegate_results {
-        if let Ok(delegate_reply) = delegate_res {
-            if let Ok(g) = state.with_db(|conn| record_agent_interaction(conn, &delegate_id, &subtask)) {
-                let _ = sync_growth_markdown(&state.vault_path, &g);
-            }
-            let turn = CollaborationTurn {
-                from_avatar: routed_avatar.clone(),
-                to_avatar: delegate_id,
-                request: subtask,
-                response: delegate_reply.trim().to_string(),
-            };
-            let _ = app.emit(
-                "saku://chat-stream",
-                StreamEventPayload {
-                    conversation_id: conversation_id.clone(),
-                    state: "collab".into(),
-                    collab_turn: Some(turn.clone()),
-                    ..Default::default()
-                },
-            );
-            collab_turns.push(turn);
-        }
+    if !handoff_plan.is_empty() {
+        run_delegate_batch(
+            &app,
+            &state,
+            &conversation_id,
+            &routing,
+            &effective_behavior,
+            &effective_provider,
+            &active_model,
+            &prompt_citations,
+            shared_notes,
+            effective_profile_ref,
+            &routed_avatar,
+            handoff_plan,
+            &mut visited_agents,
+            &mut collab_turns,
+        )
+        .await;
     }
 
     let allow_writes = allow_vault_writes.unwrap_or(false);
@@ -349,7 +603,6 @@ pub(crate) async fn execute_send_chat_message(
             &conversation_id,
             &routing,
             &effective_behavior,
-            api_key.as_deref(),
             &history,
             &prompt_citations,
             Some(&effective_provider),
@@ -421,7 +674,6 @@ pub(crate) async fn execute_send_chat_message(
                     &conversation_id,
                     &routing,
                     &effective_behavior,
-                    api_key.as_deref(),
                     &verify_history,
                     &prompt_citations,
                     Some(&effective_provider),
@@ -441,7 +693,9 @@ pub(crate) async fn execute_send_chat_message(
             Err(e) => Err(e),
         }
     } else {
-        let available_tools = if skip_retrieval {
+        let supports_native_tools =
+            !crate::subscription_cli::is_subscription_provider(&effective_provider);
+        let available_tools = if skip_vault_search || !supports_native_tools {
             Vec::new()
         } else {
             let mut list = tools::builtin_tool_specs(eff_web_mode != "off", allow_writes);
@@ -450,24 +704,50 @@ pub(crate) async fn execute_send_chat_message(
             }
             list
         };
+        let allow_mid_turn_tags = tier != ContextTier::Instant
+            && collab_turns.len() < MAX_TOTAL_DELEGATES;
+        let squad_proto =
+            llm::build_squad_protocol_block(&routed_avatar, allow_mid_turn_tags, MAX_DELEGATE_DEPTH);
+        // Ponytail fast-path: use the fastest benchmarked tier for Instant/MicroFact utility turns;
+        // preserve the user's exact chosen model for FocusedVault / DeepSynthesis lead replies.
+        let (lead_model_owned, lead_effort_override) =
+            if matches!(tier, ContextTier::Instant | ContextTier::MicroFact) && collab_turns.is_empty() {
+                let (m, eff) = resolve_delegate_model(&routing, &effective_provider, &active_model);
+                (Some(m), Some(eff))
+            } else {
+                (model_override.clone(), None)
+            };
         let mut extra_msgs: Vec<(String, String)> = Vec::new();
         let mut hop = 0usize;
+        let mut used_mid_turn_delegation = false;
         loop {
             let hop_tools: &[tools::ToolSpec] = if tools::run_bounded_tool_loop_check(hop) {
                 &available_tools
             } else {
                 &[]
             };
-            let turn_res = run_llm_turn_with_tools(
+            if let Some(eff) = lead_effort_override {
+                effective_behavior.reasoning_effort = eff.to_string();
+            }
+            let lead_opts = LlmPromptOptions {
+                compact_persona: budget.compact_persona,
+                user_profile: effective_profile_ref,
+                squad_protocol: if !used_mid_turn_delegation && !squad_proto.is_empty() {
+                    Some(squad_proto.as_str())
+                } else {
+                    None
+                },
+                suppress_tag_prefix: allow_mid_turn_tags && !used_mid_turn_delegation,
+            };
+            let turn_res = run_llm_turn_with_options(
                 &app,
                 &conversation_id,
                 &routing,
                 &effective_behavior,
-                api_key.as_deref(),
                 &history,
                 &prompt_citations,
                 Some(&effective_provider),
-                model_override.as_deref(),
+                lead_model_owned.as_deref(),
                 shared_notes,
                 Some(&growth),
                 allow_writes,
@@ -479,17 +759,108 @@ pub(crate) async fn execute_send_chat_message(
                 budget.max_memories,
                 hop_tools,
                 &extra_msgs,
+                &lead_opts,
             )
             .await;
 
             match turn_res {
                 Err(e) => break Err(e),
                 Ok(outcome) => {
+                    // Check for live mid-turn [[TAG:...]] or [[HANDOFF:...]] directives
+                    if allow_mid_turn_tags && !used_mid_turn_delegation {
+                        let (cleaned, directives) =
+                            extract_agent_delegation_tags(&outcome.text, &routed_avatar);
+                        if !directives.is_empty() {
+                            used_mid_turn_delegation = true;
+                            if let Some(ho) =
+                                directives.iter().find(|d| d.kind == DelegationKind::Handoff)
+                            {
+                                let prev = routed_avatar.clone();
+                                let ho_turn = CollaborationTurn {
+                                    from_avatar: prev,
+                                    to_avatar: ho.target.clone(),
+                                    request: ho.task.clone(),
+                                    response: format!("Handed off to {}.", ho.target),
+                                    depth: 0,
+                                    handoff: true,
+                                };
+                                let _ = app.emit(
+                                    "saku://chat-stream",
+                                    StreamEventPayload {
+                                        conversation_id: conversation_id.clone(),
+                                        state: "collab_start".into(),
+                                        collab_turn: Some(ho_turn.clone()),
+                                        ..Default::default()
+                                    },
+                                );
+                                routed_avatar = ho.target.clone();
+                                effective_behavior.avatar_id = ho.target.clone();
+                                if llm::is_builtin_catalog_personality_prompt(
+                                    &effective_behavior.personality_prompt,
+                                ) {
+                                    effective_behavior.personality_prompt.clear();
+                                }
+                                let _ = app.emit(
+                                    "saku://chat-stream",
+                                    StreamEventPayload {
+                                        conversation_id: conversation_id.clone(),
+                                        state: "assigned".into(),
+                                        agent_id: Some(routed_avatar.clone()),
+                                        route_reason: Some("Agent handoff".into()),
+                                        ..Default::default()
+                                    },
+                                );
+                                let _ = app.emit(
+                                    "saku://chat-stream",
+                                    StreamEventPayload {
+                                        conversation_id: conversation_id.clone(),
+                                        state: "collab".into(),
+                                        collab_turn: Some(ho_turn.clone()),
+                                        ..Default::default()
+                                    },
+                                );
+                                collab_turns.push(ho_turn);
+                                continue;
+                            }
+
+                            let tag_tasks: Vec<(String, String)> = directives
+                                .into_iter()
+                                .filter(|d| !visited_agents.contains(&d.target))
+                                .map(|d| (d.target, d.task))
+                                .collect();
+                            if !tag_tasks.is_empty() {
+                                run_delegate_batch(
+                                    &app,
+                                    &state,
+                                    &conversation_id,
+                                    &routing,
+                                    &effective_behavior,
+                                    &effective_provider,
+                                    &active_model,
+                                    &prompt_citations,
+                                    shared_notes,
+                                    effective_profile_ref,
+                                    &routed_avatar,
+                                    tag_tasks,
+                                    &mut visited_agents,
+                                    &mut collab_turns,
+                                )
+                                .await;
+                                continue;
+                            }
+                            if !cleaned.is_empty() {
+                                break Ok(cleaned);
+                            }
+                        }
+                    }
+
                     if outcome.tool_calls.is_empty() || !tools::run_bounded_tool_loop_check(hop) {
-                        let final_text = if outcome.text.trim().is_empty() {
+                        let (cleaned_final, _) =
+                            extract_agent_delegation_tags(&outcome.text, &routed_avatar);
+                        let final_text = if cleaned_final.trim().is_empty() {
                             "I ran the requested checks but did not generate a final summary. Please try rephrasing your question.".to_string()
                         } else {
-                            outcome.text
+                            cleaned_final
                         };
                         break Ok(final_text);
                     }
@@ -555,10 +926,11 @@ pub(crate) async fn execute_send_chat_message(
                                         .get("query")
                                         .and_then(|v| v.as_str())
                                         .unwrap_or(clean_prompt);
-                                    let w_hits = web::gather_web_citations_with_key(
+                                    let w_hits = web::gather_web_citations_with_location(
                                         q,
                                         "on",
-                                        brave_key.as_deref(),
+                                        None,
+                                        effective_location,
                                     )
                                     .await;
                                     let text = w_hits
@@ -574,7 +946,13 @@ pub(crate) async fn execute_send_chat_message(
                                 } else if tc.name == "fetch_url" {
                                     turn_tainted = true;
                                     let u = tc.arguments.get("url").and_then(|v| v.as_str()).unwrap_or("");
-                                    let w_hits = web::gather_web_citations_with_key(u, "on", None).await;
+                                    let w_hits = web::gather_web_citations_with_location(
+                                        u,
+                                        "on",
+                                        None,
+                                        effective_location,
+                                    )
+                                    .await;
                                     let text = w_hits
                                         .iter()
                                         .map(|c| format!("{} [{}]: {}", c.doc_title, c.path_or_ref, c.snippet))

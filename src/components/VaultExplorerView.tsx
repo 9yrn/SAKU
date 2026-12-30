@@ -1,5 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertCircle,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Clock,
@@ -23,6 +25,7 @@ import {
   Trash2,
   Unlock,
   Upload,
+  X,
 } from "lucide-react";
 import { api } from "../bridge";
 import type {
@@ -756,16 +759,6 @@ export const VaultExplorerView: React.FC<VaultExplorerViewProps> = ({
         ]}
       />
 
-      {(errorMsg || statusMsg) && (
-        <div
-          role={errorMsg ? "alert" : "status"}
-          className={errorMsg ? "pane-error" : "bento-card"}
-          style={{ padding: "0.55rem 0.85rem" }}
-        >
-          {errorMsg ?? statusMsg}
-        </div>
-      )}
-
       {creating && (
         <div className="bento-card" style={{ display: "grid", gap: "0.5rem" }}>
           <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
@@ -1291,6 +1284,32 @@ export const VaultExplorerView: React.FC<VaultExplorerViewProps> = ({
               )}
             </section>
           </aside>
+        </div>
+      )}
+
+      {(errorMsg || statusMsg) && (
+        <div
+          role={errorMsg ? "alert" : "status"}
+          aria-live="polite"
+          className={`settings-toast ${errorMsg ? "is-error" : ""}`}
+        >
+          {errorMsg ? (
+            <AlertCircle size={15} style={{ color: "var(--warning)", flexShrink: 0 }} />
+          ) : (
+            <CheckCircle2 size={15} style={{ color: "var(--accent)", flexShrink: 0 }} />
+          )}
+          <span>{errorMsg ?? statusMsg}</span>
+          <button
+            type="button"
+            className="btn-ghost settings-toast-close"
+            aria-label="Dismiss notification"
+            onClick={() => {
+              setErrorMsg(null);
+              setStatusMsg(null);
+            }}
+          >
+            <X size={14} />
+          </button>
         </div>
       )}
     </div>
